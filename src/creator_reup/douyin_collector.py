@@ -164,6 +164,9 @@ class PlaywrightDouyinSource:
                                 sc = int(data.get("status_code") or 0)
                                 if sc in (10000, 20000):
                                     blocked_reason = "captcha_required"
+                            else:
+                                # Clean 200 API response clears any earlier transient 403/401 pre-hydration error
+                                blocked_reason = None
                             for item in data.get("aweme_list") or []:
                                 if isinstance(item, dict):
                                     captured_posts.append(item)

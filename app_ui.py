@@ -8083,6 +8083,9 @@ HTML_TEMPLATE = """
               </button>
               <button type="button" @click="saveReupCookies()" :disabled="reup.isSavingCookies"
                 class="px-3 py-1 rounded-lg text-xs datta-btn-teal cursor-pointer">Lưu và sử dụng</button>
+              <button type="button" @click="clearReupCookies()" :disabled="reup.isSavingCookies"
+                class="px-2.5 py-1 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 font-semibold text-xs cursor-pointer"
+                title="Xóa sạch toàn bộ cookie cũ trước khi nạp cookie mới">🗑️ Xóa cookie cũ</button>
             </div>
           </div>
           <p v-if="reup.cookieStatus?.has_invalid_cookies && reup.cookieStatus?.warning" class="p-2 rounded bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-300">
@@ -12344,16 +12347,18 @@ HTML_TEMPLATE = """
         },
         async startCreatorCookieCrawl() {
           const url = (this.creatorCrawler.form.profileUrl || '').trim();
-          const ck = (this.creatorCrawler.form.cookiesText || '').trim();
+          const ck = (this.creatorCrawler.form.cookiesText || this.sharedReupCookiesText || '').trim();
+          const hasSavedCookies = Boolean(this.reup.cookieStatus && this.reup.cookieStatus.has_cookies);
           if (!url) {
             this.notify('Vui lòng nhập Profile URL Douyin hoặc Bilibili.', 'error');
             return;
           }
-          if (!ck) {
-            this.notify('Vui lòng dán Cookie cho lượt crawl này.', 'error');
+          if (!ck && !hasSavedCookies) {
+            this.notify('Vui lòng dán Cookie hoặc bấm "Mở Chrome đăng nhập Douyin" trước khi Crawl.', 'error');
             return;
           }
           this.creatorCrawler.isRunningCookieCrawl = true;
+          this.creatorCrawler.isCookieCrawling = true;
           try {
             const res = await fetch('/api/creator_reup/crawl_with_cookie', {
               method: 'POST',
@@ -12368,6 +12373,7 @@ HTML_TEMPLATE = """
             });
             const data = await res.json();
             this.creatorCrawler.form.cookiesText = '';
+            this.sharedReupCookiesText = '';
             if (data.ok) {
               this._scopeCreatorQueryToProfile(url, data.platform, data.creator_id || '');
               await this.loadCreatorCrawlerAll();
@@ -12380,6 +12386,7 @@ HTML_TEMPLATE = """
             this.notify('Lỗi crawl: ' + e, 'error');
           } finally {
             this.creatorCrawler.isRunningCookieCrawl = false;
+            this.creatorCrawler.isCookieCrawling = false;
           }
         },
         async createCreatorCrawlRequest() {
@@ -12733,14 +12740,36 @@ HTML_TEMPLATE = """
               this.reup.browserCookies = 'manual';
               this.reup.customCookiesText = '';
               this.sharedReupCookiesText = '';
+              if (this.creatorCrawler && this.creatorCrawler.form) this.creatorCrawler.form.cookiesText = '';
               this.reup.crawlError = '';
               await this.loadReupCookieStatus(false);
-              this.notify('✅ Đã lưu cookie theo nền tảng và sẵn sàng sử dụng.', 'success');
+              this.notify('✅ Đã lưu cookie mới (ghi đè sạch cookie cũ của nền tảng này) và sẵn sàng sử dụng.', 'success');
             } else {
               this.notify(data.error || 'Không lưu được cookie.', 'error');
             }
           } catch (e) {
             this.notify('Lỗi lưu cookie: ' + e, 'error');
+          } finally {
+            this.reup.isSavingCookies = false;
+          }
+        },
+        async clearReupCookies() {
+          if (!confirm('Xóa sạch toàn bộ cookie nền tảng cũ đang lưu (Douyin, Bilibili...)?')) return;
+          this.reup.isSavingCookies = true;
+          try {
+            const res = await fetch('/api/reup/cookies', { method: 'DELETE' });
+            const data = await res.json();
+            if (data.success) {
+              this.reup.customCookiesText = '';
+              this.sharedReupCookiesText = '';
+              if (this.creatorCrawler && this.creatorCrawler.form) this.creatorCrawler.form.cookiesText = '';
+              await this.loadReupCookieStatus(false);
+              this.notify('🗑️ Đã xóa sạch toàn bộ cookie cũ! Hãy đăng nhập hoặc dán cookie mới.', 'success');
+            } else {
+              this.notify(data.error || 'Không xóa được cookie.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi xóa cookie: ' + e, 'error');
           } finally {
             this.reup.isSavingCookies = false;
           }
@@ -12771,9 +12800,12 @@ HTML_TEMPLATE = """
               if (st.message) this.reup.browserLoginMessage = st.message;
               if (st.status === 'completed') {
                 this.reup.browserCookies = 'manual';
+                this.reup.customCookiesText = '';
+                this.sharedReupCookiesText = '';
+                if (this.creatorCrawler && this.creatorCrawler.form) this.creatorCrawler.form.cookiesText = '';
                 this.reup.crawlError = '';
                 await this.loadReupCookieStatus(false);
-                this.notify(`✅ Đã lấy & lưu cookie ${platform} thành công!`, 'success');
+                this.notify(`✅ Đã lấy & lưu cookie ${platform} mới thành công!`, 'success');
                 break;
               }
               if (st.status === 'error') {
@@ -17725,7 +17757,21 @@ def api_creator_reup_crawl_with_cookie():
     if plat not in ("douyin", "bilibili"):
         return jsonify({"ok": False, "error": "URL hoặc nền tảng phải là Douyin hoặc Bilibili."}), 400
     if not cookies_text:
-        return jsonify({"ok": False, "error": "Vui lòng nhập Cookie cho lượt crawl này."}), 400
+        try:
+            reup_mod = load_mod("reup_pipeline", "reup_pipeline.py")
+            plat_cookie_file = reup_mod._platform_cookie_path(plat)
+            if not os.path.exists(plat_cookie_file) and not os.path.exists(reup_mod.REUP_MANUAL_COOKIES_PATH):
+                reup_mod._hydrate_cookies_from_supabase()
+            for cand_path in (plat_cookie_file, reup_mod.REUP_MANUAL_COOKIES_PATH):
+                if cand_path and os.path.isfile(cand_path):
+                    txt_loaded = open(cand_path, "r", encoding="utf-8", errors="ignore").read().strip()
+                    if txt_loaded:
+                        cookies_text = txt_loaded
+                        break
+        except Exception:
+            pass
+    if not cookies_text:
+        return jsonify({"ok": False, "error": "Vui lòng nhập hoặc lưu Cookie nền tảng cho lượt crawl này."}), 400
     try:
         requested_count = int(body.get("requested_count") if body.get("requested_count") is not None else 20)
     except (TypeError, ValueError):

@@ -32,6 +32,7 @@ class PlaywrightSessionManager:
         self.cookies = list(cookies or [])
         self.platform = str(platform or "").strip().lower()
         self.headless = bool(headless)
+        self._explicit_user_agent = user_agent
         self.user_agent = user_agent or self.DEFAULT_USER_AGENT
         self._playwright_factory = playwright_factory
         self.timeout_ms = int(timeout_ms or 30000)
@@ -49,6 +50,7 @@ class PlaywrightSessionManager:
             self._pw_cm = sync_playwright()
         self._pw = self._pw_cm.__enter__()
         launch_args = ["--disable-blink-features=AutomationControlled", "--no-sandbox"]
+        launched_channel: Optional[str] = None
         if self._playwright_factory is not None:
             self._browser = self._pw.chromium.launch(headless=self.headless)
         else:
@@ -59,6 +61,7 @@ class PlaywrightSessionManager:
                     if channel:
                         kwargs["channel"] = channel
                     self._browser = self._pw.chromium.launch(**kwargs)
+                    launched_channel = channel
                     break
                 except Exception:
                     continue
@@ -66,10 +69,12 @@ class PlaywrightSessionManager:
                 self._browser = self._pw.chromium.launch(headless=self.headless)
 
         ctx_kwargs: Dict[str, Any] = {
-            "user_agent": self.user_agent,
             "viewport": {"width": 1280, "height": 900},
             "locale": "zh-CN",
         }
+        # Native Chrome/Edge sends its authentic User-Agent matching Sec-CH-UA & TLS fingerprint (avoids Douyin 403 WAF).
+        if self._explicit_user_agent is not None or self._playwright_factory is not None or launched_channel not in ("chrome", "msedge"):
+            ctx_kwargs["user_agent"] = self.user_agent
         if self._playwright_factory is None:
             ctx_kwargs["timezone_id"] = "Asia/Shanghai"
         self.context = self._browser.new_context(**ctx_kwargs)

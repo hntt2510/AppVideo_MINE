@@ -87,7 +87,7 @@ def _parse_raw_cookie_entries(raw_text: str, default_domain: str) -> tuple[str, 
                     if not name:
                         continue
                     dom = str(obj.get("domain") or default_domain).strip() or default_domain
-                    if not dom.startswith(".") and "." in dom:
+                    if not dom.startswith(".") and dom.count(".") == 1:
                         dom = "." + dom
                     exp_raw = obj.get("expires", obj.get("expirationDate", -1))
                     try:
@@ -218,6 +218,13 @@ def parse_cookies_for_playwright(
             pw_cookie["expires"] = int(exp)
         valid_cookies.append(pw_cookie)
         seen_names.add(entry["name"])
+
+    # Deduplicate by (domain, path, name) keeping latest entry so fresh cookies override stale duplicates
+    dedup_map: Dict[tuple, Dict[str, Any]] = {}
+    for c in valid_cookies:
+        key = (str(c.get("domain") or "").lower(), str(c.get("path") or "/"), str(c.get("name") or ""))
+        dedup_map[key] = c
+    valid_cookies = list(dedup_map.values())
 
     if not valid_cookies:
         if expired_count > 0:
