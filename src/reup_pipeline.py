@@ -2052,6 +2052,62 @@ def _hex_to_ass_color(hex_color: str, default_ass: str = "&H00FFFFFF") -> str:
     return default_ass
 
 
+def _build_kinetic_dialogue_text(text: str, start_ms: int, end_ms: int, max_line_chars: int = 34) -> str:
+    """
+    Chuyển câu thoại thành hiệu ứng Kinetic Typography (.ass):
+    - Line pop-in overshoot (124% -> 100%)
+    - Word-level karaoke (\\k) + nảy to/nhỏ từng từ
+    - Nhấn mạnh tối đa ~15% từ khóa dài/đắt giá bằng phóng to 132% + đổi màu Cyan/Vàng + nghiêng nhẹ
+    """
+    wrapped = _wrap_2_lines(text, max_line_chars)
+    lines = wrapped.split("\\N")
+    all_tokens = [tok for ln in lines for tok in ln.split() if tok]
+    if not all_tokens:
+        return wrapped
+
+    total_ms = max(250, int(end_ms) - int(start_ms))
+    step_ms = total_ms / len(all_tokens)
+    max_key = max(1, int(len(all_tokens) * 0.15))
+    # Pick longest words as key emphasis words (capped at 15%)
+    ranked = sorted(range(len(all_tokens)), key=lambda i: len(all_tokens[i].strip(".,!?\"'()")), reverse=True)
+    key_indices = set(ranked[:max_key])
+
+    line_prefix = "{\\fad(55,75)\\fscx124\\fscy124\\t(0,95,0.4,\\fscx100\\fscy100)}"
+    out_lines: List[str] = []
+    global_idx = 0
+    offset_ms = 0
+    for ln in lines:
+        parts: List[str] = []
+        for tok in ln.split():
+            dur_ms = max(60, int(round(step_ms)))
+            dur_cs = max(5, dur_ms // 10)
+            t0 = offset_ms
+            t_peak = t0 + min(85, dur_ms // 2)
+            t1 = t0 + dur_ms
+
+            if global_idx in key_indices:
+                color = "\\1c&H00F0FF&" if global_idx % 2 == 0 else "\\1c&H00D7FF&"
+                tilt = -3 if global_idx % 2 == 0 else 3
+                parts.append(
+                    f"{{\\k{dur_cs}\\be1{color}\\fscx95\\fscy95"
+                    f"\\t({t0},{t_peak},0.4,\\fscx136\\fscy136\\frz{tilt})"
+                    f"\\t({t_peak},{t1},0.7,\\fscx118\\fscy118\\frz0)}}"
+                    f"{tok}{{\\r}}"
+                )
+            else:
+                parts.append(
+                    f"{{\\k{dur_cs}\\fscx92\\fscy92"
+                    f"\\t({t0},{t_peak},0.5,\\fscx112\\fscy112)"
+                    f"\\t({t_peak},{t1},\\fscx100\\fscy100)}}"
+                    f"{tok}{{\\r}}"
+                )
+            offset_ms += dur_ms
+            global_idx += 1
+        out_lines.append(" ".join(parts))
+
+    return line_prefix + "\\N".join(out_lines)
+
+
 def write_reup_ass_subtitles(
     segments: List[Dict],
     ass_path: str,
@@ -2065,6 +2121,7 @@ def write_reup_ass_subtitles(
     play_res_y: int = 1920,
     margin_l: int = 60,
     margin_r: int = 60,
+    kinetic: bool = True,
 ) -> str:
     """Xuất file phụ đề ASS sắc nét, tùy biến vị trí/cỡ chữ/màu/căn lề theo Reup Settings."""
     prim = _hex_to_ass_color(subtitle_color, "&H00FFFFFF")
@@ -2097,8 +2154,11 @@ def write_reup_ass_subtitles(
 
     if subtitles_enabled:
         for s in segments:
-            wrapped = _wrap_2_lines(s["vi_text"], 34)
-            events.append(f"Dialogue: 0,{_ms_to_ass_time(s['start_ms'])},{_ms_to_ass_time(s['end_ms'])},Sub,,0,0,0,,{wrapped}")
+            if kinetic:
+                payload = _build_kinetic_dialogue_text(s["vi_text"], s["start_ms"], s["end_ms"], 34)
+            else:
+                payload = _wrap_2_lines(s["vi_text"], 34)
+            events.append(f"Dialogue: 0,{_ms_to_ass_time(s['start_ms'])},{_ms_to_ass_time(s['end_ms'])},Sub,,0,0,0,,{payload}")
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(header + "\n".join(events) + "\n")
