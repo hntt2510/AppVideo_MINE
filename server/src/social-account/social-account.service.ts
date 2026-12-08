@@ -9,7 +9,9 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { EncryptionService } from '../common/services/encryption.service';
+import { ProxyAgentService } from '../common/services/proxy-agent.service';
 import { SettingsService } from '../settings/settings.service';
+import { ProxyService } from '../proxies/proxy.service';
 import { SocialAccount } from '@prisma/client';
 import { Platform, AccountStatus, parseJson, stringifyJson } from '../common/enums';
 import axios from 'axios';
@@ -25,6 +27,8 @@ export class SocialAccountService {
     private readonly encryptionService: EncryptionService,
     private readonly configService: ConfigService,
     @Optional() private readonly settingsService?: SettingsService,
+    @Optional() private readonly proxyService?: ProxyService,
+    @Optional() private readonly proxyAgentService?: ProxyAgentService,
   ) { }
 
   private async resolveAppCredentials(userId: string, platform: Platform) {
@@ -60,6 +64,24 @@ export class SocialAccountService {
     };
   }
 
+  private formatAccountSafe(acc: any) {
+    const { proxy, ...rest } = acc;
+    let safeProxy: any = null;
+    if (proxy) {
+      const { usernameEncrypted, passwordEncrypted, ...pSafe } = proxy;
+      safeProxy = {
+        ...pSafe,
+        hasAuth: Boolean(usernameEncrypted || passwordEncrypted),
+        maskedUrl: this.proxyAgentService ? this.proxyAgentService.maskProxyUrl(proxy) : `${proxy.protocol}://${proxy.host}:${proxy.port}`,
+      };
+    }
+    return {
+      ...rest,
+      metadata: parseJson(acc.metadata, null),
+      proxy: safeProxy,
+    };
+  }
+
   /**
    * Retrieves all connected social accounts for a user.
    * Strips all encrypted tokens before returning to client.
@@ -79,14 +101,32 @@ export class SocialAccountService {
         scopes: true,
         status: true,
         metadata: true,
+        proxyId: true,
+        proxyMode: true,
+        proxy: {
+          select: {
+            id: true,
+            label: true,
+            protocol: true,
+            host: true,
+            port: true,
+            usernameEncrypted: true,
+            passwordEncrypted: true,
+            country: true,
+            ispName: true,
+            ispType: true,
+            maxAccountsPerPlatform: true,
+            isActive: true,
+            lastCheckStatus: true,
+            lastResolvedIp: true,
+            lastLatencyMs: true,
+          },
+        },
         createdAt: true,
         updatedAt: true,
       },
     });
-    return accounts.map((acc) => ({
-      ...acc,
-      metadata: parseJson(acc.metadata, null),
-    }));
+    return accounts.map((acc) => this.formatAccountSafe(acc));
   }
 
   async getAccountById(userId: string, id: string) {
@@ -103,6 +143,27 @@ export class SocialAccountService {
         scopes: true,
         status: true,
         metadata: true,
+        proxyId: true,
+        proxyMode: true,
+        proxy: {
+          select: {
+            id: true,
+            label: true,
+            protocol: true,
+            host: true,
+            port: true,
+            usernameEncrypted: true,
+            passwordEncrypted: true,
+            country: true,
+            ispName: true,
+            ispType: true,
+            maxAccountsPerPlatform: true,
+            isActive: true,
+            lastCheckStatus: true,
+            lastResolvedIp: true,
+            lastLatencyMs: true,
+          },
+        },
         createdAt: true,
         updatedAt: true,
       },
@@ -110,10 +171,53 @@ export class SocialAccountService {
     if (!account) {
       throw new NotFoundException(`Social account with id '${id}' not found.`);
     }
-    return {
-      ...account,
-      metadata: parseJson(account.metadata, null),
-    };
+    return this.formatAccountSafe(account);
+  }
+
+  async updateAccountProxy(
+    userId: string,
+    accountId: string,
+    payload: { proxyId?: string | null; proxyMode?: string; forceOverride?: boolean },
+  ) {
+    const account = await this.prisma.socialAccount.findFirst({
+      where: { id: accountId, userId },
+    });
+    if (!account) {
+      throw new NotFoundException(`Social account with id '${accountId}' not found.`);
+    }
+
+    const rawProxyId = payload?.proxyId ? String(payload.proxyId).trim() : '';
+    const requestedMode = String(payload?.proxyMode || (rawProxyId ? 'PROXY_ALL' : 'DIRECT'))
+      .trim()
+      .toUpperCase();
+
+    if (!rawProxyId || requestedMode === 'DIRECT') {
+      await this.prisma.socialAccount.update({
+        where: { id: accountId },
+        data: { proxyId: null, proxyMode: 'DIRECT' },
+      });
+      return this.getAccountById(userId, accountId);
+    }
+
+    if (requestedMode !== 'PROXY_ALL') {
+      throw new BadRequestException(`proxyMode không hợp lệ '${requestedMode}'. Chỉ hỗ trợ DIRECT hoặc PROXY_ALL.`);
+    }
+
+    if (this.proxyService) {
+      await this.proxyService.checkCapacityForPlatform(
+        userId,
+        rawProxyId,
+        account.platform,
+        account.id,
+        Boolean(payload?.forceOverride),
+      );
+    }
+
+    await this.prisma.socialAccount.update({
+      where: { id: accountId },
+      data: { proxyId: rawProxyId, proxyMode: 'PROXY_ALL' },
+    });
+    return this.getAccountById(userId, accountId);
   }
 
   /**
@@ -1048,10 +1152,12 @@ export class SocialAccountService {
   async refreshAccountToken(accountId: string): Promise<string> {
     const account = await this.prisma.socialAccount.findUnique({
       where: { id: accountId },
+      include: { proxy: true },
     });
     if (!account) {
       throw new NotFoundException(`Social account ${accountId} not found.`);
     }
+    const proxyCfg = this.proxyAgentService ? this.proxyAgentService.createAxiosConfigForAccount(account as any) : {};
 
     if (account.platform === Platform.YOUTUBE) {
       if (!account.refreshTokenEncrypted) {
@@ -1112,6 +1218,7 @@ export class SocialAccountService {
         params.append('refresh_token', refreshToken);
 
         const tokenRes = await axios.post(tokenUrl, params.toString(), {
+          ...proxyCfg,
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
           },

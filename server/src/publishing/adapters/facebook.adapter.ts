@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SocialAccount, Content, Media } from '@prisma/client';
 import { Platform } from '../../common/enums';
@@ -8,8 +8,9 @@ import {
   ValidationResult,
 } from './social-platform.adapter.interface';
 import { EncryptionService } from '../../common/services/encryption.service';
+import { ProxyAgentService } from '../../common/services/proxy-agent.service';
 import { StorageService } from '../../storage/storage.service';
-import axios from 'axios';
+import axios, { AxiosRequestConfig } from 'axios';
 import * as FormData from 'form-data';
 
 @Injectable()
@@ -21,6 +22,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     private readonly configService: ConfigService,
     private readonly encryptionService: EncryptionService,
     private readonly storageService: StorageService,
+    @Optional() private readonly proxyAgentService?: ProxyAgentService,
   ) {}
 
   async validateContent(content: Content, media?: Media[]): Promise<ValidationResult> {
@@ -49,6 +51,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     const apiVersion = this.configService.get<string>('META_API_VERSION', 'v21.0');
     const pageId = account.platformAccountId;
     const pageAccessToken = this.encryptionService.decrypt(account.accessTokenEncrypted);
+    const proxyCfg = this.proxyAgentService ? this.proxyAgentService.createAxiosConfigForAccount(account as any) : {};
 
     // Prepare full text message
     let messageText = content.caption || content.title || '';
@@ -73,19 +76,19 @@ export class FacebookAdapter implements SocialPlatformAdapter {
           videoMedia.height >= videoMedia.width;
 
         if (isReelEligible) {
-          return await this.publishFacebookReel(apiVersion, pageId, pageAccessToken, messageText, videoMedia);
+          return await this.publishFacebookReel(apiVersion, pageId, pageAccessToken, messageText, videoMedia, proxyCfg);
         } else {
-          return await this.publishFacebookRegularVideo(apiVersion, pageId, pageAccessToken, messageText, videoMedia, content.title);
+          return await this.publishFacebookRegularVideo(apiVersion, pageId, pageAccessToken, messageText, videoMedia, content.title, proxyCfg);
         }
       }
 
       // ─── 2. PHOTO POST ─────────────────────────────────────────────────────
       if (imageMedia) {
-        return await this.publishFacebookPhoto(apiVersion, pageId, pageAccessToken, messageText, imageMedia);
+        return await this.publishFacebookPhoto(apiVersion, pageId, pageAccessToken, messageText, imageMedia, proxyCfg);
       }
 
       // ─── 3. TEXT-ONLY POST ─────────────────────────────────────────────────
-      return await this.publishFacebookText(apiVersion, pageId, pageAccessToken, messageText);
+      return await this.publishFacebookText(apiVersion, pageId, pageAccessToken, messageText, proxyCfg);
     } catch (err) {
       const metaErr = err.response?.data?.error;
       const errorCode = metaErr?.code?.toString() || err.code || 'FB_API_ERROR';
@@ -101,9 +104,10 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     }
   }
 
-  private async publishFacebookText(apiVersion: string, pageId: string, pageAccessToken: string, message: string): Promise<PublishResult> {
+  private async publishFacebookText(apiVersion: string, pageId: string, pageAccessToken: string, message: string, proxyCfg: AxiosRequestConfig = {}): Promise<PublishResult> {
     const url = `https://graph.facebook.com/${apiVersion}/${pageId}/feed`;
     const res = await axios.post(url, null, {
+      ...proxyCfg,
       params: {
         access_token: pageAccessToken,
         message,
@@ -125,6 +129,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     pageAccessToken: string,
     caption: string,
     media: Media,
+    proxyCfg: AxiosRequestConfig = {},
   ): Promise<PublishResult> {
     const url = `https://graph.facebook.com/${apiVersion}/${pageId}/photos`;
     const buffer = await this.storageService.getFileBuffer(media.storageKey);
@@ -138,6 +143,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     });
 
     const res = await axios.post(url, form, {
+      ...proxyCfg,
       headers: form.getHeaders(),
       maxContentLength: Infinity,
       maxBodyLength: Infinity,
@@ -160,6 +166,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     description: string,
     media: Media,
     title?: string,
+    proxyCfg: AxiosRequestConfig = {},
   ): Promise<PublishResult> {
     const url = `https://graph-video.facebook.com/${apiVersion}/${pageId}/videos`;
     const buffer = await this.storageService.getFileBuffer(media.storageKey);
@@ -176,6 +183,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     });
 
     const res = await axios.post(url, form, {
+      ...proxyCfg,
       headers: form.getHeaders(),
       maxContentLength: Infinity,
       maxBodyLength: Infinity,
@@ -203,6 +211,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     pageAccessToken: string,
     description: string,
     media: Media,
+    proxyCfg: AxiosRequestConfig = {},
   ): Promise<PublishResult> {
     this.logger.log(`Initiating Facebook Reel publishing workflow for page ${pageId}`);
 
@@ -211,6 +220,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
       `https://graph.facebook.com/${apiVersion}/${pageId}/video_reels`,
       null,
       {
+        ...proxyCfg,
         params: {
           access_token: pageAccessToken,
           upload_phase: 'start',
@@ -224,6 +234,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
     // Step 2: Upload binary video data to upload_url
     const buffer = await this.storageService.getFileBuffer(media.storageKey);
     await axios.post(uploadUrl, buffer, {
+      ...proxyCfg,
       headers: {
         Authorization: `OAuth ${pageAccessToken}`,
         offset: '0',
@@ -240,6 +251,7 @@ export class FacebookAdapter implements SocialPlatformAdapter {
       `https://graph.facebook.com/${apiVersion}/${pageId}/video_reels`,
       null,
       {
+        ...proxyCfg,
         params: {
           access_token: pageAccessToken,
           upload_phase: 'finish',

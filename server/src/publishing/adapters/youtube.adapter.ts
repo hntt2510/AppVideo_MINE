@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SocialAccount, Content, Media } from '@prisma/client';
 import { Platform } from '../../common/enums';
@@ -9,6 +9,7 @@ import {
   TokenRefreshResult,
 } from './social-platform.adapter.interface';
 import { EncryptionService } from '../../common/services/encryption.service';
+import { ProxyAgentService } from '../../common/services/proxy-agent.service';
 import { StorageService } from '../../storage/storage.service';
 import { google } from 'googleapis';
 import { Readable } from 'stream';
@@ -22,6 +23,7 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
     private readonly configService: ConfigService,
     private readonly encryptionService: EncryptionService,
     private readonly storageService: StorageService,
+    @Optional() private readonly proxyAgentService?: ProxyAgentService,
   ) {}
 
   async validateContent(content: Content, media?: Media[]): Promise<ValidationResult> {
@@ -66,11 +68,15 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
       ? this.encryptionService.decrypt(account.refreshTokenEncrypted)
       : undefined;
 
+    const proxyAgent = this.proxyAgentService ? this.proxyAgentService.createAgentForAccount(account as any) : undefined;
     const oauth2Client = new google.auth.OAuth2(clientId, clientSecret);
     oauth2Client.setCredentials({
       access_token: accessToken,
       refresh_token: refreshToken,
     });
+    if (proxyAgent && (oauth2Client as any).transporter?.instance?.defaults) {
+      (oauth2Client as any).transporter.instance.defaults.agent = proxyAgent;
+    }
 
     const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
 
@@ -134,7 +140,7 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
 
       this.logger.log(`Starting YouTube video upload: "${title}" (${(videoBuffer.length / 1024 / 1024).toFixed(2)} MB)`);
 
-      const res = await youtube.videos.insert({
+      const insertParams = {
         part: ['snippet', 'status'],
         requestBody: {
           snippet: {
@@ -153,7 +159,10 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
           mimeType: video.mimeType,
           body: mediaStream,
         },
-      });
+      };
+      const res: any = proxyAgent
+        ? await youtube.videos.insert(insertParams, { agent: proxyAgent } as any)
+        : await youtube.videos.insert(insertParams);
 
       const videoId = res.data.id;
       if (!videoId) {
@@ -201,8 +210,12 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
     const clientSecret = this.configService.get<string>('GOOGLE_CLIENT_SECRET');
     const refreshToken = this.encryptionService.decrypt(account.refreshTokenEncrypted);
 
+    const proxyAgent = this.proxyAgentService ? this.proxyAgentService.createAgentForAccount(account as any) : undefined;
     const oauth2Client = new google.auth.OAuth2(clientId, clientSecret);
     oauth2Client.setCredentials({ refresh_token: refreshToken });
+    if (proxyAgent && (oauth2Client as any).transporter?.instance?.defaults) {
+      (oauth2Client as any).transporter.instance.defaults.agent = proxyAgent;
+    }
 
     try {
       const { credentials } = await oauth2Client.refreshAccessToken();

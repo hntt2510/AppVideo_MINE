@@ -87,6 +87,22 @@
             busy: false
           },
 
+          // Proxy Pool (per-account routing + max 2 acc/platform/proxy cap)
+          proxies: [],
+          proxiesLoading: false,
+          testingProxyId: '',
+          assigningAccountId: '',
+          proxyForm: {
+            raw: '',
+            label: '',
+            protocol: 'http',
+            ispType: 'residential_isp',
+            maxAccountsPerPlatform: 2,
+            bulkOpen: false,
+            bulkText: '',
+            busy: false
+          },
+
           // Create Post
           createForm: {
             selectedPlatforms: ['FACEBOOK', 'THREADS', 'TIKTOK', 'YOUTUBE'],
@@ -644,10 +660,224 @@
         } catch (e) { }
       },
 
-      // --- Accounts ---
+      // --- Accounts & Proxy Pool ---
       async loadAutopubAccounts() {
         const list = await this.apFetch('/social-accounts');
         this.autopub.accounts = Array.isArray(list) ? list : (list?.accounts || list?.data || []);
+        this.loadAutopubProxies().catch(() => {});
+      },
+
+      async loadAutopubProxies() {
+        this.autopub.proxiesLoading = true;
+        try {
+          const list = await this.apFetch('/proxies');
+          this.autopub.proxies = Array.isArray(list) ? list : (list?.data || []);
+        } catch (e) {
+          this.autopub.proxies = this.autopub.proxies || [];
+        } finally {
+          this.autopub.proxiesLoading = false;
+        }
+      },
+
+      async apAddProxy() {
+        const pf = this.autopub.proxyForm;
+        const raw = String(pf.raw || '').trim();
+        if (!raw) {
+          this.notify('Vui lòng nhập chuỗi Proxy (vd: user:pass:ip:port hoặc http://user:pass@ip:port).', 'error');
+          return;
+        }
+        pf.busy = true;
+        try {
+          const res = await this.apFetch('/proxies', {
+            method: 'POST',
+            body: JSON.stringify({
+              raw,
+              label: String(pf.label || '').trim() || undefined,
+              protocol: pf.protocol || 'http',
+              ispType: pf.ispType || 'residential_isp',
+              maxAccountsPerPlatform: Number(pf.maxAccountsPerPlatform || 2),
+              autoTest: true
+            })
+          });
+          pf.raw = '';
+          pf.label = '';
+          await this.loadAutopubProxies();
+          const tr = res && res.testResult;
+          if (tr && tr.ok) {
+            this.notify(`✅ Đã thêm Proxy ${res.label} (${tr.country || '?'} · ${tr.resolvedIp} · ${tr.latencyMs}ms)!`, 'success');
+          } else if (tr && !tr.ok) {
+            this.notify(`⚠️ Đã lưu Proxy nhưng Test IP lỗi: ${tr.error || 'Không kết nối được'}`, 'error');
+          } else {
+            this.notify('✅ Đã thêm Proxy mới!', 'success');
+          }
+        } catch (e) {
+          this.notify('Lỗi thêm Proxy: ' + e.message, 'error');
+        } finally {
+          pf.busy = false;
+        }
+      },
+
+      async apBulkImportProxies() {
+        const pf = this.autopub.proxyForm;
+        const lines = String(pf.bulkText || '')
+          .split(/\r?\n/)
+          .map(s => s.trim())
+          .filter(Boolean);
+        if (!lines.length) {
+          this.notify('Hãy dán ít nhất 1 dòng proxy.', 'error');
+          return;
+        }
+        pf.busy = true;
+        try {
+          const res = await this.apFetch('/proxies/bulk-import', {
+            method: 'POST',
+            body: JSON.stringify({
+              lines,
+              defaultProtocol: pf.protocol || 'http',
+              ispType: pf.ispType || 'residential_isp',
+              maxAccountsPerPlatform: Number(pf.maxAccountsPerPlatform || 2),
+              labelPrefix: String(pf.label || '').trim() || 'VN-ISP'
+            })
+          });
+          pf.bulkText = '';
+          pf.bulkOpen = false;
+          await this.loadAutopubProxies();
+          this.notify(
+            `📥 Nhập xong: ${res.createdCount || 0} thêm mới, ${res.skippedCount || 0} trùng, ${res.errorCount || 0} lỗi.`,
+            (res.createdCount || 0) > 0 ? 'success' : 'error'
+          );
+        } catch (e) {
+          this.notify('Lỗi nhập hàng loạt Proxy: ' + e.message, 'error');
+        } finally {
+          pf.busy = false;
+        }
+      },
+
+      async apTestProxy(proxyId) {
+        this.autopub.testingProxyId = proxyId;
+        try {
+          const res = await this.apFetch(`/proxies/${encodeURIComponent(proxyId)}/test`, { method: 'POST' });
+          await this.loadAutopubProxies();
+          const tr = res && res.testResult;
+          if (tr && tr.ok) {
+            this.notify(`🛡️ ${res.label}: IP ${tr.resolvedIp} (${tr.country || '?'}${tr.ispName ? ' · ' + tr.ispName : ''}) · ${tr.latencyMs}ms`, 'success');
+          } else {
+            this.notify(`❌ Proxy lỗi: ${(tr && tr.error) || 'Không kết nối được'}`, 'error');
+          }
+        } catch (e) {
+          this.notify('Lỗi Test Proxy: ' + e.message, 'error');
+        } finally {
+          this.autopub.testingProxyId = '';
+        }
+      },
+
+      async apToggleProxyActive(proxy) {
+        if (!proxy || !proxy.id) return;
+        try {
+          await this.apFetch(`/proxies/${encodeURIComponent(proxy.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ isActive: !proxy.isActive })
+          });
+          await Promise.all([this.loadAutopubProxies(), this.loadAutopubAccounts()]);
+          this.notify(proxy.isActive ? `⏸️ Đã tạm tắt Proxy ${proxy.label}` : `▶️ Đã bật Proxy ${proxy.label}`, 'info');
+        } catch (e) {
+          this.notify('Lỗi cập nhật Proxy: ' + e.message, 'error');
+        }
+      },
+
+      async apDeleteProxy(proxyId, label = '') {
+        if (!window.confirm(`Xóa Proxy ${label || proxyId}? Các tài khoản đang gắn sẽ chuyển về Direct.`)) return;
+        try {
+          await this.apFetch(`/proxies/${encodeURIComponent(proxyId)}`, { method: 'DELETE' });
+          await Promise.all([this.loadAutopubProxies(), this.loadAutopubAccounts()]);
+          this.notify(`Đã xóa Proxy ${label || ''}.`, 'success');
+        } catch (e) {
+          this.notify('Lỗi xóa Proxy: ' + e.message, 'error');
+        }
+      },
+
+      async apAssignAccountProxy(acc, proxyId, forceOverride = false) {
+        if (!acc || !acc.id) return;
+        const pid = String(proxyId || '').trim();
+        this.autopub.assigningAccountId = acc.id;
+        try {
+          await this.apFetch(`/social-accounts/${encodeURIComponent(acc.id)}/proxy`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              proxyId: pid || null,
+              proxyMode: pid ? 'PROXY_ALL' : 'DIRECT',
+              forceOverride
+            })
+          });
+          await Promise.all([this.loadAutopubAccounts(), this.loadAutopubProxies()]);
+          this.notify(pid ? `🛡️ Đã gắn Proxy cho ${this.apAccountDisplayName(acc)}!` : `🌐 Đã chuyển ${this.apAccountDisplayName(acc)} sang Direct.`, 'success');
+        } catch (e) {
+          const msg = String(e.message || '');
+          if (!forceOverride && msg.includes('giới hạn') && window.confirm(msg + '\n\nBạn có chắc chắn muốn ghi đè giới hạn này không?')) {
+            await this.apAssignAccountProxy(acc, proxyId, true);
+            return;
+          }
+          this.notify('Không gắn được Proxy: ' + msg, 'error');
+          await this.loadAutopubAccounts();
+        } finally {
+          this.autopub.assigningAccountId = '';
+        }
+      },
+
+      async apAutoAssignProxies(platforms = ['THREADS', 'FACEBOOK', 'TIKTOK', 'YOUTUBE']) {
+        this.autopub.proxyForm.busy = true;
+        try {
+          const res = await this.apFetch('/proxies/auto-assign', {
+            method: 'POST',
+            body: JSON.stringify({ platforms })
+          });
+          await Promise.all([this.loadAutopubAccounts(), this.loadAutopubProxies()]);
+          this.notify(
+            `⚡ Đã tự động gắn Proxy cho ${res.assignedCount || 0} tài khoản${res.unassignedCount ? ` (${res.unassignedCount} acc chưa có slot trống)` : ''}!`,
+            (res.assignedCount || 0) > 0 ? 'success' : 'info'
+          );
+        } catch (e) {
+          this.notify('Lỗi tự chia Proxy: ' + e.message, 'error');
+        } finally {
+          this.autopub.proxyForm.busy = false;
+        }
+      },
+
+      async apImportStudioProxies() {
+        if (this.autopub.standalone && !(window.__studioHasBackend && window.__studioHasBackend())) {
+          this.notify('Cần mở Studio Backend cục bộ để lấy danh sách Proxy Studio.', 'error');
+          return;
+        }
+        this.autopub.proxyForm.busy = true;
+        try {
+          const r = await fetch('/api/proxies');
+          const d = await r.json();
+          const lines = ((d && d.proxies) || []).filter(p => p.proxy_url).map(p => p.proxy_url);
+          if (!lines.length) {
+            this.notify('Kho Proxy trong tab Hệ Thống đang trống.', 'info');
+            return;
+          }
+          const res = await this.apFetch('/proxies/bulk-import', {
+            method: 'POST',
+            body: JSON.stringify({ lines, labelPrefix: 'Studio-PRX', maxAccountsPerPlatform: 2 })
+          });
+          await this.loadAutopubProxies();
+          this.notify(`📥 Đồng bộ xong ${res.createdCount || 0} Proxy từ Studio (${res.skippedCount || 0} trùng)!`, 'success');
+        } catch (e) {
+          this.notify('Lỗi đồng bộ Proxy Studio: ' + e.message, 'error');
+        } finally {
+          this.autopub.proxyForm.busy = false;
+        }
+      },
+
+      apAccountProxyLabel(acc) {
+        if (!acc || String(acc.proxyMode || 'DIRECT').toUpperCase() !== 'PROXY_ALL' || !acc.proxy) {
+          return '🌐 Direct';
+        }
+        const pr = acc.proxy;
+        const statusFlag = pr.isActive === false ? '⚠️ Tắt: ' : '🛡️ ';
+        const geo = pr.country ? ` · ${pr.country}` : '';
+        return `${statusFlag}${pr.label || pr.host}${geo}`;
       },
 
       async connectAutopubPlatform(platform) {

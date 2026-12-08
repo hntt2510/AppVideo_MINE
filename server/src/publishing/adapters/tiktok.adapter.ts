@@ -1,4 +1,4 @@
-import { Injectable, Logger, BadRequestException, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, Optional, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SocialAccount, Content, Media } from '@prisma/client';
 import { Platform } from '../../common/enums';
@@ -8,8 +8,9 @@ import {
   ValidationResult,
 } from './social-platform.adapter.interface';
 import { EncryptionService } from '../../common/services/encryption.service';
+import { ProxyAgentService } from '../../common/services/proxy-agent.service';
 import { StorageService } from '../../storage/storage.service';
-import axios from 'axios';
+import axios, { AxiosRequestConfig } from 'axios';
 
 @Injectable()
 export class TikTokAdapter implements SocialPlatformAdapter {
@@ -20,6 +21,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
     private readonly configService: ConfigService,
     private readonly encryptionService: EncryptionService,
     private readonly storageService: StorageService,
+    @Optional() private readonly proxyAgentService?: ProxyAgentService,
   ) {}
 
   async validateContent(content: Content, media?: Media[]): Promise<ValidationResult> {
@@ -47,6 +49,12 @@ export class TikTokAdapter implements SocialPlatformAdapter {
 
   async publishPost(account: SocialAccount, content: Content, media?: Media[]): Promise<PublishResult> {
     const userAccessToken = this.encryptionService.decrypt(account.accessTokenEncrypted);
+    const proxyCfg = this.proxyAgentService ? this.proxyAgentService.createAxiosConfigForAccount(account as any) : {};
+    const proxyInfo = (account as any)?.proxy;
+    const proxyMeta =
+      String((account as any)?.proxyMode || '').toUpperCase() === 'PROXY_ALL' && proxyInfo
+        ? { proxyLabel: proxyInfo.label, proxyResolvedIp: proxyInfo.lastResolvedIp || undefined }
+        : {};
 
     if (!media || media.length === 0) {
       throw new BadRequestException('No video media provided for TikTok publish.');
@@ -95,6 +103,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
             },
           },
           {
+            ...proxyCfg,
             headers: {
               Authorization: `Bearer ${userAccessToken}`,
               'Content-Type': 'application/json; charset=UTF-8',
@@ -113,6 +122,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
         this.logger.log(`Uploading video binary to TikTok upload_url (publish_id: ${publishId})...`);
 
         await axios.put(uploadUrl, videoBuffer, {
+          ...proxyCfg,
           headers: {
             'Content-Range': `bytes 0-${videoSize - 1}/${videoSize}`,
             'Content-Type': 'video/mp4',
@@ -124,7 +134,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
 
         this.logger.log(`Video uploaded to TikTok successfully. Polling publish status...`);
 
-        const finalStatus = await this.pollPublishStatus(publishId, userAccessToken);
+        const finalStatus = await this.pollPublishStatus(publishId, userAccessToken, proxyCfg);
 
         return {
           success: true,
@@ -133,6 +143,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
           metadata: {
             publishId,
             status: finalStatus,
+            ...proxyMeta,
             publishedAt: new Date().toISOString(),
           },
         };
@@ -157,6 +168,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
             },
           },
           {
+            ...proxyCfg,
             headers: {
               Authorization: `Bearer ${userAccessToken}`,
               'Content-Type': 'application/json; charset=UTF-8',
@@ -171,7 +183,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
           throw new Error(`Failed to initialize TikTok PULL_FROM_URL: ${JSON.stringify(initRes.data)}`);
         }
 
-        const finalStatus = await this.pollPublishStatus(publishId, userAccessToken);
+        const finalStatus = await this.pollPublishStatus(publishId, userAccessToken, proxyCfg);
 
         return {
           success: true,
@@ -180,6 +192,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
           metadata: {
             publishId,
             status: finalStatus,
+            ...proxyMeta,
             publishedAt: new Date().toISOString(),
           },
         };
@@ -199,7 +212,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
     }
   }
 
-  private async pollPublishStatus(publishId: string, accessToken: string): Promise<string> {
+  private async pollPublishStatus(publishId: string, accessToken: string, proxyCfg: AxiosRequestConfig = {}): Promise<string> {
     let attempts = 0;
     const maxAttempts = 15;
 
@@ -212,6 +225,7 @@ export class TikTokAdapter implements SocialPlatformAdapter {
           'https://open.tiktokapis.com/v2/post/publish/status/fetch/',
           { publish_id: publishId },
           {
+            ...proxyCfg,
             headers: {
               Authorization: `Bearer ${accessToken}`,
               'Content-Type': 'application/json; charset=UTF-8',

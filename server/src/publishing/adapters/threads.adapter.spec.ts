@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { BadRequestException, UnauthorizedException } from '@nestjs/common';
 import { ThreadsAdapter } from './threads.adapter';
 import { EncryptionService } from '../../common/services/encryption.service';
+import { ProxyAgentService } from '../../common/services/proxy-agent.service';
 import { StorageService } from '../../storage/storage.service';
 import { Content, SocialAccount, Media } from '@prisma/client';
 import { Platform } from '../../common/enums';
@@ -93,6 +94,7 @@ describe('ThreadsAdapter (Meta Graph Threads API)', () => {
             decrypt: jest.fn().mockReturnValue('mock_threads_user_access_token'),
           },
         },
+        ProxyAgentService,
         {
           provide: StorageService,
           useValue: {
@@ -194,6 +196,49 @@ describe('ThreadsAdapter (Meta Graph Threads API)', () => {
         }),
       }),
     );
+  });
+
+  it('should route container and publish through HTTPS/SOCKS proxy when PROXY_ALL is enabled and fail-closed when proxy is inactive', async () => {
+    const proxiedAccount: any = {
+      ...mockAccount,
+      proxyId: 'prx-1',
+      proxyMode: 'PROXY_ALL',
+      proxy: {
+        id: 'prx-1',
+        label: 'VN-ISP-01',
+        protocol: 'http',
+        host: '103.10.20.30',
+        port: 8000,
+        lastResolvedIp: '103.10.20.30',
+        isActive: true,
+      },
+    };
+
+    mockedAxios.post
+      .mockResolvedValueOnce({ data: { id: 'c_prx' } })
+      .mockResolvedValueOnce({ data: { id: 'p_prx' } });
+
+    const res = await adapter.publishPost(proxiedAccount, mockTextContent, []);
+    expect(res.success).toBe(true);
+    expect(res.metadata?.proxyLabel).toBe('VN-ISP-01');
+    expect(mockedAxios.post).toHaveBeenNthCalledWith(
+      1,
+      expect.any(String),
+      null,
+      expect.objectContaining({
+        proxy: false,
+        httpsAgent: expect.anything(),
+      }),
+    );
+
+    // Fail-Closed when assigned proxy is disabled
+    const disabledProxyAcc: any = {
+      ...proxiedAccount,
+      proxy: { ...proxiedAccount.proxy, isActive: false },
+    };
+    mockedAxios.post.mockReset();
+    await expect(adapter.publishPost(disabledProxyAcc, mockTextContent, [])).rejects.toThrow(BadRequestException);
+    expect(mockedAxios.post).not.toHaveBeenCalled();
   });
 
   // ─── Image Post Publish ──────────────────────────────────────────────────────

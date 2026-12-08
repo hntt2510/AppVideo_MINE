@@ -29,7 +29,7 @@ export class PublishingProcessor extends WorkerHost {
       where: { id: taskId },
       include: {
         content: { include: { mediaItems: true } },
-        socialAccount: true,
+        socialAccount: { include: { proxy: true } },
       },
     });
 

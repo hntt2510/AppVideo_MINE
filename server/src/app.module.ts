@@ -12,6 +12,7 @@ import { ContentModule } from './content/content.module';
 import { MediaModule } from './media/media.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { HealthModule } from './health/health.module';
+import { ProxyModule } from './proxies/proxy.module';
 
 function buildRedisConnection(config: ConfigService) {
   const redisUrl = config.get<string>('REDIS_URL');
@@ -62,6 +63,7 @@ function buildRedisConnection(config: ConfigService) {
     MediaModule,
     DashboardModule,
     HealthModule,
+    ProxyModule,
   ],
 })
 export class AppModule implements NestModule {

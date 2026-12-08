@@ -1,4 +1,4 @@
-import { Injectable, Logger, BadRequestException, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, Optional, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SocialAccount, Content, Media } from '@prisma/client';
 import { Platform } from '../../common/enums';
@@ -8,6 +8,7 @@ import {
   ValidationResult,
 } from './social-platform.adapter.interface';
 import { EncryptionService } from '../../common/services/encryption.service';
+import { ProxyAgentService } from '../../common/services/proxy-agent.service';
 import { StorageService } from '../../storage/storage.service';
 import axios from 'axios';
 
@@ -20,6 +21,7 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
     private readonly configService: ConfigService,
     private readonly encryptionService: EncryptionService,
     private readonly storageService: StorageService,
+    @Optional() private readonly proxyAgentService?: ProxyAgentService,
   ) {}
 
   async validateContent(content: Content, media?: Media[]): Promise<ValidationResult> {
@@ -63,6 +65,12 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
 
     const firstMedia = media && media.length > 0 ? media[0] : null;
     let mediaPublicUrl = '';
+    const proxyCfg = this.proxyAgentService ? this.proxyAgentService.createAxiosConfigForAccount(account as any) : {};
+    const proxyInfo = (account as any)?.proxy;
+    const proxyMeta =
+      String((account as any)?.proxyMode || '').toUpperCase() === 'PROXY_ALL' && proxyInfo
+        ? { proxyLabel: proxyInfo.label, proxyResolvedIp: proxyInfo.lastResolvedIp || undefined }
+        : {};
 
     try {
       // Step 1: Create Media Container on Threads
@@ -99,7 +107,7 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
       const containerRes = await axios.post(
         `https://graph.threads.net/v1.0/${threadsUserId}/threads`,
         null,
-        { params: containerParams },
+        { ...proxyCfg, params: containerParams },
       );
 
       const containerId = containerRes.data?.id;
@@ -123,6 +131,7 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
 
           try {
             const statusRes = await axios.get(`https://graph.threads.net/v1.0/${containerId}`, {
+              ...proxyCfg,
               params: {
                 fields: 'status,error_message',
                 access_token: userAccessToken,
@@ -161,6 +170,7 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
             `https://graph.threads.net/v1.0/${threadsUserId}/threads_publish`,
             null,
             {
+              ...proxyCfg,
               params: {
                 creation_id: containerId,
                 access_token: userAccessToken,
@@ -185,6 +195,7 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
           await new Promise((r) => setTimeout(r, 3000));
           const recheck = await axios
             .get(`https://graph.threads.net/v1.0/${containerId}`, {
+              ...proxyCfg,
               params: { fields: 'status,error_message', access_token: userAccessToken },
             })
             .catch(() => null);
@@ -196,6 +207,7 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
               `https://graph.threads.net/v1.0/${threadsUserId}/threads_publish`,
               null,
               {
+                ...proxyCfg,
                 params: {
                   creation_id: containerId,
                   access_token: userAccessToken,
@@ -220,6 +232,7 @@ export class ThreadsAdapter implements SocialPlatformAdapter {
           containerId,
           postId,
           mediaPublicUrl: mediaPublicUrl || undefined,
+          ...proxyMeta,
           publishedAt: new Date().toISOString(),
         },
       };

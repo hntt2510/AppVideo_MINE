@@ -19,6 +19,7 @@ model User {
   contents              Content[]
   platformAppConfigs    PlatformAppConfig[]
   googleDriveCredential GoogleDriveCredential?
+  proxyProfiles         ProxyProfile[]
 
   @@map("users")
 }
@@ -57,16 +58,20 @@ model SocialAccount {
   scopes                String?   // Space-separated or JSON list of authorized scopes
   status                String    @default("CONNECTED")
   metadata              String?   // JSON string (e.g. category, subscriberCount)
+  proxyId               String?
+  proxyMode             String    @default("DIRECT") // DIRECT | PROXY_ALL
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  proxy           ProxyProfile?    @relation(fields: [proxyId], references: [id], onDelete: SetNull)
   publishingTasks PublishingTask[]
 
   @@unique([userId, platform, platformAccountId])
   @@index([userId])
   @@index([platform])
   @@index([status])
+  @@index([proxyId])
   @@map("social_accounts")
 }
 
@@ -172,4 +177,35 @@ model OAuthState {
   @@index([state])
   @@index([expiresAt])
   @@map("oauth_states")
+}
+
+model ProxyProfile {
+  id                     String    @id @default(uuid())
+  userId                 String
+  label                  String
+  protocol               String    @default("http") // http | https | socks5
+  host                   String
+  port                   Int
+  usernameEncrypted      String?
+  passwordEncrypted      String?
+  country                String?
+  ispName                String?
+  ispType                String    @default("residential_isp") // residential_isp | mobile_4g | datacenter
+  maxAccountsPerPlatform Int       @default(2)
+  notes                  String?
+  isActive               Boolean   @default(true)
+  lastCheckedAt          DateTime?
+  lastCheckStatus        String?   // ok | error
+  lastResolvedIp         String?
+  lastLatencyMs          Int?
+  lastError              String?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  socialAccounts SocialAccount[]
+
+  @@index([userId])
+  @@index([userId, isActive])
+  @@map("proxy_profiles")
 }

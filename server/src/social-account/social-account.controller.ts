@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Delete,
+  Patch,
   Post,
   Body,
   Param,
@@ -189,6 +190,22 @@ export class SocialAccountController {
   ) {
     const userId = userIdHeader || DEFAULT_USER_ID;
     return this.socialAccountService.connectTikTokWithToken(userId, token);
+  }
+
+  @Patch(':id/proxy')
+  @ApiOperation({ summary: 'Assign or unassign a proxy profile to a social account (enforces per-platform cap)' })
+  async assignProxy(
+    @Param('id') id: string,
+    @Body()
+    body: {
+      proxyId?: string | null;
+      proxyMode?: string;
+      forceOverride?: boolean;
+    },
+    @Headers('x-user-id') userIdHeader?: string,
+  ) {
+    const userId = userIdHeader || DEFAULT_USER_ID;
+    return this.socialAccountService.updateAccountProxy(userId, id, body);
   }
 
   @Post(':id/refresh')

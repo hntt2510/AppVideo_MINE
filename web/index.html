@@ -1546,33 +1546,161 @@
 
         <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div v-for="acc in autopub.accounts" :key="'acc-card-' + acc.id"
-            class="p-3.5 rounded-xl border border-slate-500/25 flex items-center justify-between gap-3">
-            <div class="flex items-center gap-3 min-w-0">
-              <div class="relative shrink-0">
-                <img :src="acc.avatarUrl || 'https://via.placeholder.com/64?text=' + apPlatformMeta(acc.platform).short"
-                  class="w-11 h-11 rounded-full object-cover border border-slate-500/30">
-                <span :class="['absolute -bottom-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold', apPlatformMeta(acc.platform).bg]">
-                  {{ apPlatformMeta(acc.platform).icon }}
-                </span>
+            class="p-3.5 rounded-xl border border-slate-500/25 flex flex-col gap-2.5">
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3 min-w-0">
+                <div class="relative shrink-0">
+                  <img :src="acc.avatarUrl || 'https://via.placeholder.com/64?text=' + apPlatformMeta(acc.platform).short"
+                    class="w-11 h-11 rounded-full object-cover border border-slate-500/30">
+                  <span :class="['absolute -bottom-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold', apPlatformMeta(acc.platform).bg]">
+                    {{ apPlatformMeta(acc.platform).icon }}
+                  </span>
+                </div>
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-bold truncate">{{ acc.accountName }}</span>
+                    <span :class="['px-2 py-0.5 rounded-full text-[10px] font-bold', apStatusBadge(acc.status)]">{{ acc.status }}</span>
+                  </div>
+                  <div class="text-[11px] opacity-70 truncate">ID: <code>{{ acc.platformAccountId }}</code></div>
+                  <div v-if="acc.metadata?.subscriberCount" class="text-[11px] opacity-70">
+                    Subscribers: {{ Number(acc.metadata.subscriberCount).toLocaleString() }} • Videos: {{ acc.metadata.videoCount || 0 }}
+                  </div>
+                </div>
               </div>
-              <div class="min-w-0">
-                <div class="flex items-center gap-2">
-                  <span class="font-bold truncate">{{ acc.accountName }}</span>
-                  <span :class="['px-2 py-0.5 rounded-full text-[10px] font-bold', apStatusBadge(acc.status)]">{{ acc.status }}</span>
-                </div>
-                <div class="text-[11px] opacity-70 truncate">ID: <code>{{ acc.platformAccountId }}</code></div>
-                <div v-if="acc.metadata?.subscriberCount" class="text-[11px] opacity-70">
-                  Subscribers: {{ Number(acc.metadata.subscriberCount).toLocaleString() }} • Videos: {{ acc.metadata.videoCount || 0 }}
-                </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" @click="refreshAutopubAccount(acc.id)" :disabled="autopub.refreshingAccountId === acc.id"
+                  title="Làm mới OAuth Token" class="px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer">
+                  <i :class="['fa-solid fa-rotate', autopub.refreshingAccountId === acc.id ? 'fa-spin' : '']"></i>
+                </button>
+                <button type="button" @click="disconnectAutopubAccount(acc.id, acc.accountName)"
+                  class="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer">Ngắt</button>
               </div>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <button type="button" @click="refreshAutopubAccount(acc.id)" :disabled="autopub.refreshingAccountId === acc.id"
-                title="Làm mới OAuth Token" class="px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer">
-                <i :class="['fa-solid fa-rotate', autopub.refreshingAccountId === acc.id ? 'fa-spin' : '']"></i>
+            <!-- Proxy Binding Row -->
+            <div class="pt-2 border-t border-slate-500/20 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span :class="['px-2 py-0.5 rounded-md font-semibold border', acc.proxyMode === 'PROXY_ALL' && acc.proxy ? (acc.proxy.isActive === false ? 'bg-rose-500/15 text-rose-300 border-rose-500/40' : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35') : 'bg-slate-800/70 text-slate-300 border-slate-700']">
+                {{ apAccountProxyLabel(acc) }}
+              </span>
+              <select :value="acc.proxyMode === 'PROXY_ALL' && acc.proxyId ? acc.proxyId : ''"
+                :disabled="autopub.assigningAccountId === acc.id"
+                @change="apAssignAccountProxy(acc, $event.target.value)"
+                class="glass-input rounded-lg px-2 py-1 text-[11px] max-w-[230px]">
+                <option value="">🌐 Direct (Không Proxy · FB Reels / YT)</option>
+                <option v-for="pr in (autopub.proxies || [])" :key="'opt-pr-' + pr.id" :value="pr.id">
+                  🛡️ {{ pr.label }} ({{ pr.lastResolvedIp || pr.host }}) · {{ (pr.usageByPlatform && pr.usageByPlatform[acc.platform]) || 0 }}/{{ pr.maxAccountsPerPlatform }} {{ acc.platform }}
+                </option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Cluster & Per-Account Proxy Pool Manager -->
+        <div class="mt-4 pt-4 border-t border-slate-500/25 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 class="text-sm font-bold flex items-center gap-2">
+                <span>🛡️ Proxy Pool theo Cụm Danh Tính</span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">
+                  {{ (autopub.proxies || []).length }} Proxy • Tối đa 2 acc/nền tảng/proxy
+                </span>
+              </h4>
+              <p class="opacity-70 text-[11px]">
+                1 Proxy gánh tối đa 2 cụm (vd: 2 Threads + 2 FB + 2 TikTok + 2 YouTube). Acc đã gắn Proxy sẽ bị chặn đăng nếu Proxy chết để chống lộ IP Railway.
+              </p>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <button type="button" @click="autopub.proxyForm.bulkOpen = !autopub.proxyForm.bulkOpen"
+                class="px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer">
+                📋 {{ autopub.proxyForm.bulkOpen ? 'Đóng dán nhiều' : 'Dán nhiều dòng' }}
               </button>
-              <button type="button" @click="disconnectAutopubAccount(acc.id, acc.accountName)"
-                class="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer">Ngắt</button>
+              <button type="button" @click="apImportStudioProxies()" :disabled="autopub.proxyForm.busy"
+                class="px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer">
+                📥 Nhập từ Proxy Studio
+              </button>
+              <button type="button" @click="apAutoAssignProxies(['THREADS', 'FACEBOOK', 'TIKTOK', 'YOUTUBE'])" :disabled="autopub.proxyForm.busy"
+                class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer">
+                ⚡ Tự chia 2 acc/proxy
+              </button>
+            </div>
+          </div>
+
+          <!-- Single-line Add Proxy -->
+          <div class="grid grid-cols-1 md:grid-cols-12 gap-2">
+            <input type="text" v-model="autopub.proxyForm.raw"
+              placeholder="user:pass:ip:port hoặc http://user:pass@ip:port (vd: usr_0082:pass:23.172.120.194:10000)"
+              class="md:col-span-5 glass-input rounded-lg px-3 py-1.5 text-xs">
+            <input type="text" v-model="autopub.proxyForm.label"
+              placeholder="Nhãn cụm (vd: VN-ISP-01)"
+              class="md:col-span-2 glass-input rounded-lg px-2.5 py-1.5 text-xs">
+            <select v-model="autopub.proxyForm.protocol" class="md:col-span-1 glass-input rounded-lg px-2 py-1.5 text-xs">
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+              <option value="socks5">SOCKS5</option>
+            </select>
+            <select v-model="autopub.proxyForm.ispType" class="md:col-span-2 glass-input rounded-lg px-2 py-1.5 text-xs">
+              <option value="residential_isp">Static ISP / Dân cư</option>
+              <option value="mobile_4g">Mobile 4G/5G</option>
+              <option value="datacenter">Datacenter (Cảnh báo)</option>
+            </select>
+            <button type="button" @click="apAddProxy()" :disabled="autopub.proxyForm.busy"
+              class="md:col-span-2 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold cursor-pointer">
+              {{ autopub.proxyForm.busy ? 'Đang kiểm tra...' : '+ Thêm & Test IP' }}
+            </button>
+          </div>
+
+          <!-- Bulk Import Box -->
+          <div v-if="autopub.proxyForm.bulkOpen" class="p-3 rounded-xl border border-slate-500/30 space-y-2">
+            <textarea v-model="autopub.proxyForm.bulkText" rows="4"
+              placeholder="Mỗi dòng 1 proxy:&#10;usr_0082:PUpiafppZ!:103.x.x.x:10000&#10;http://user:pass@14.x.x.x:8080"
+              class="w-full glass-input rounded-lg p-2.5 text-xs font-mono"></textarea>
+            <div class="flex justify-end gap-2">
+              <button type="button" @click="autopub.proxyForm.bulkOpen = false" class="px-3 py-1 rounded-lg border cursor-pointer">Hủy</button>
+              <button type="button" @click="apBulkImportProxies()" :disabled="autopub.proxyForm.busy"
+                class="px-3 py-1 rounded-lg bg-indigo-600 text-white font-bold cursor-pointer">Nhập danh sách</button>
+            </div>
+          </div>
+
+          <!-- Proxy Pool List -->
+          <div v-if="(autopub.proxies || []).length" class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div v-for="pr in autopub.proxies" :key="'pr-card-' + pr.id"
+              :class="['p-3 rounded-xl border text-xs space-y-2', pr.isActive ? 'border-slate-500/30' : 'border-rose-500/40 opacity-75']">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    <span class="font-bold">{{ pr.label }}</span>
+                    <span :class="['px-1.5 py-0.5 rounded text-[10px] font-bold', pr.isActive ? (pr.lastCheckStatus === 'error' ? 'bg-amber-500/20 text-amber-300' : 'bg-emerald-500/20 text-emerald-300') : 'bg-rose-500/20 text-rose-300']">
+                      {{ !pr.isActive ? 'ĐÃ TẮT' : (pr.lastCheckStatus === 'ok' ? 'SỐNG' : (pr.lastCheckStatus === 'error' ? 'LỖI' : 'CHƯA TEST')) }}
+                    </span>
+                    <span v-if="pr.country" class="px-1.5 py-0.5 rounded text-[10px] border border-slate-500/30 font-mono">
+                      {{ pr.country }}{{ pr.ispName ? ' · ' + pr.ispName : '' }}
+                    </span>
+                  </div>
+                  <div class="text-[11px] font-mono opacity-75 truncate mt-0.5">
+                    {{ pr.maskedUrl }}
+                    <span v-if="pr.lastResolvedIp"> • IP ra: {{ pr.lastResolvedIp }}</span>
+                    <span v-if="pr.lastLatencyMs"> ({{ pr.lastLatencyMs }}ms)</span>
+                  </div>
+                  <div v-if="pr.lastError" class="text-[10px] text-rose-400 mt-0.5 truncate">❌ {{ pr.lastError }}</div>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button type="button" @click="apTestProxy(pr.id)" :disabled="autopub.testingProxyId === pr.id"
+                    title="Kiểm tra IP & GeoIP thật" class="px-2 py-1 rounded border font-semibold cursor-pointer">
+                    <i :class="['fa-solid', autopub.testingProxyId === pr.id ? 'fa-spinner fa-spin' : 'fa-stethoscope']"></i>
+                  </button>
+                  <button type="button" @click="apToggleProxyActive(pr)" class="px-2 py-1 rounded border font-semibold cursor-pointer">
+                    {{ pr.isActive ? 'Tắt' : 'Bật' }}
+                  </button>
+                  <button type="button" @click="apDeleteProxy(pr.id, pr.label)" class="px-2 py-1 rounded bg-rose-600/80 text-white font-semibold cursor-pointer">
+                    Xóa
+                  </button>
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                <span class="px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-200 border border-slate-700">@ Threads: {{ pr.usageByPlatform?.THREADS || 0 }}/{{ pr.maxAccountsPerPlatform }}</span>
+                <span class="px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-200 border border-slate-700">FB: {{ pr.usageByPlatform?.FACEBOOK || 0 }}/{{ pr.maxAccountsPerPlatform }}</span>
+                <span class="px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-200 border border-slate-700">♪ TikTok: {{ pr.usageByPlatform?.TIKTOK || 0 }}/{{ pr.maxAccountsPerPlatform }}</span>
+                <span class="px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-200 border border-slate-700">▶ YT: {{ pr.usageByPlatform?.YOUTUBE || 0 }}/{{ pr.maxAccountsPerPlatform }}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -2897,6 +3025,7 @@
                 :class="['inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer', threadsWriter.publishForm.account_ids.includes(acc.id) ? 'bg-emerald-950/60 border-emerald-400 text-emerald-200' : 'bg-slate-950 border-slate-700 text-slate-300']">
                 <input type="checkbox" :value="acc.id" v-model="threadsWriter.publishForm.account_ids" class="accent-emerald-500">
                 <span>{{ apAccountDisplayName(acc) }}</span>
+                <span class="text-[10px] opacity-75">({{ apAccountProxyLabel(acc) }})</span>
               </label>
             </div>
 
