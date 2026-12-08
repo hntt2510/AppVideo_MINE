@@ -551,13 +551,15 @@
                           <div v-for="(box, bIdx) in (selectedReupJob.mask_boxes || []).slice(0, 3)" :key="'ocrb-' + bIdx"
                             :style="{ left: ((box.x_percent || 0.03) * 100) + '%', width: ((box.width_percent || 0.94) * 100) + '%', top: ((box.y_percent || 0.72) * 100) + '%', height: ((box.height_percent || 0.14) * 100) + '%' }"
                             :title="box.sample_text || ('AI OCR #' + (bIdx + 1))"
-                            class="absolute border-2 border-dashed border-emerald-400 bg-emerald-500/20 pointer-events-none flex items-center justify-center text-[10px] font-bold text-white px-1 text-center">
+                            :class="['absolute pointer-events-none flex items-center justify-center text-[10px] font-bold text-white px-1 text-center',
+                              reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md bg-white/10 border border-dashed border-emerald-300/70' : 'border-2 border-dashed border-emerald-400 bg-emerald-500/20']">
                             AI OCR {{ box.region || ('#' + (bIdx + 1)) }}
                           </div>
                         </template>
                         <div v-else
                           :style="{ left: ((reupSettings.mask_x_percent || 0.04) * 100) + '%', width: ((reupSettings.mask_width_percent || 0.92) * 100) + '%', top: ((reupSettings.mask_y_percent || 0.72) * 100) + '%', height: ((reupSettings.mask_height_percent || 0.14) * 100) + '%' }"
-                          class="absolute border-2 border-dashed border-emerald-400 bg-emerald-500/20 pointer-events-none flex items-center justify-center text-[10px] font-bold text-white">
+                          :class="['absolute pointer-events-none flex items-center justify-center text-[10px] font-bold text-white',
+                            reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md bg-white/10 border border-dashed border-emerald-300/70' : 'border-2 border-dashed border-emerald-400 bg-emerald-500/20']">
                           AI OCR tự che khi render
                         </div>
                       </template>
@@ -567,7 +569,8 @@
                         <div v-for="(mbox, mIdx) in activeManualMaskBoxes" :key="'mbox-' + mIdx"
                           @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'move')"
                           :style="{ left: ((mbox.x_percent ?? 0.04) * 100) + '%', width: ((mbox.width_percent ?? 0.92) * 100) + '%', top: ((mbox.y_percent ?? 0.72) * 100) + '%', height: ((mbox.height_percent ?? 0.14) * 100) + '%' }"
-                          class="reup-manual-mask-box absolute border-2 border-rose-400 bg-rose-500/25 cursor-move select-none flex items-center justify-center group shadow">
+                          :class="['reup-manual-mask-box absolute cursor-move select-none flex items-center justify-center group shadow',
+                            reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md border border-rose-300/85 bg-white/10' : 'border-2 border-rose-400 bg-rose-500/25']">
                           <span class="text-[10px] font-bold text-white bg-black/70 px-1.5 py-0.5 rounded pointer-events-none">
                             ✋ Che #{{ mIdx + 1 }} ({{ Math.round((mbox.width_percent ?? 0.92) * 100) }}%×{{ Math.round((mbox.height_percent ?? 0.14) * 100) }}%)
                           </span>
@@ -601,9 +604,10 @@
 
                 <!-- Công cụ nhanh dưới Preview Frame -->
                 <div class="space-y-2 text-[11px]">
-                  <div v-if="(selectedReupJob.mask_mode || 'auto_ocr') === 'manual'" class="flex items-center justify-between gap-2">
+                  <div v-if="(selectedReupJob.mask_mode || 'auto_ocr') === 'manual'" class="flex items-center justify-between gap-1.5">
                     <button type="button" @click="addManualMaskBox()" class="flex-1 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 font-semibold cursor-pointer">+ Thêm vùng che</button>
-                    <button type="button" @click="resetManualMaskBoxes()" class="px-3 py-1.5 rounded-lg border border-slate-500/30 font-semibold cursor-pointer">Đặt lại</button>
+                    <button type="button" @click="saveManualMaskToActiveProfile()" class="px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 font-semibold cursor-pointer" title="Lưu tọa độ khung che cố định cho toàn bộ Profile Creator này">💾 Lưu cho Profile</button>
+                    <button type="button" @click="resetManualMaskBoxes()" class="px-2.5 py-1.5 rounded-lg border border-slate-500/30 font-semibold cursor-pointer">Đặt lại</button>
                   </div>
                   <div v-else class="flex items-center justify-between gap-2">
                     <button type="button" @click="detectSelectedJobOcr()" :disabled="isDetectingJobOcr"
@@ -765,6 +769,9 @@
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button v-if="hasLegacyReupFiles" type="button" @click="migrateLegacyVault('reup')" class="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 font-semibold cursor-pointer">📦 Gom video Reup cũ</button>
+            <button v-if="reupDripSelectedFiles.length" type="button" @click="deleteSelectedReupVaultVideos()" class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-rose-400 font-semibold cursor-pointer">
+              🗑️ Xóa đã chọn ({{ reupDripSelectedFiles.length }})
+            </button>
             <button type="button" @click="openProfileModal('reup')" class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">+ Tạo Profile Reup</button>
             <button type="button" @click="openDripModal('reup')" class="px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-400 font-semibold cursor-pointer">
               📅 Lên lịch nhỏ giọt ({{ reupDripSelectedFiles.length || reupVaultOutputs.filter(v => !v.local_deleted && v.lifecycle_status !== 'published').length }})
@@ -814,7 +821,7 @@
           <div v-for="item in reupVaultOutputs" :key="'rv-' + (item.rel_video || item.folder)"
             class="p-3.5 rounded-xl border border-slate-500/25 space-y-2.5 sage-card-interactive">
             <div class="flex items-start gap-2.5">
-              <input v-if="!item.local_deleted" type="checkbox" :value="item.rel_video" v-model="reupDripSelectedFiles" class="mt-1 accent-[#789575]">
+              <input type="checkbox" :value="item.rel_video || item.folder" v-model="reupDripSelectedFiles" class="mt-1 accent-[#789575]">
               <div class="w-14 aspect-[9/16] rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-slate-500/30">
                 <img v-if="item.rel_thumbnail && !item.local_deleted" :src="'/api/video/' + encodeURI(item.rel_thumbnail) + '?t=' + (item.mtime || 1)" class="w-full h-full object-cover" alt="Thumb">
                 <div v-else class="w-full h-full flex items-center justify-center text-[10px] text-slate-400">{{ item.drive_url ? '☁️' : '9:16' }}</div>
@@ -847,7 +854,11 @@
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
               <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive</a>
+              <button v-if="!item.local_deleted && item.folder" type="button" @click="regenerateVideoThumbnail(item.folder)" :disabled="regeneratingThumbFolder === item.folder" class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Tạo lại ảnh bìa (Cắt frame + Nhãn vàng)">
+                {{ regeneratingThumbFolder === item.folder ? '⏳' : '🖼️ Tạo bìa' }}
+              </button>
               <button v-if="!item.local_deleted" type="button" @click="sendOutputToAutopub(item)" class="px-2.5 py-1 rounded datta-btn-purple text-[11px] font-semibold cursor-pointer">🚀 Đăng 1-Click</button>
+              <button type="button" @click="deleteReupVaultVideo(item)" class="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px] font-semibold cursor-pointer" title="Xóa video rác (chặn đẩy Drive &amp; mở khóa Reup lại)">🗑️ Xóa</button>
             </div>
           </div>
         </div>
@@ -995,12 +1006,13 @@
           </div>
 
           <div class="p-4 rounded-lg border border-slate-200/80 space-y-3">
-            <h3 class="font-bold text-rose-600 uppercase tracking-wider">3. Che Sub Cũ &amp; Đè Sub Mới</h3>
+            <h3 class="font-bold text-rose-600 uppercase tracking-wider">3. Che Sub Cũ, Sub Mới &amp; Ảnh Bìa</h3>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block opacity-70 mb-1">Chế độ che sub cũ</label>
+                <label class="block opacity-70 mb-1">Chế độ che sub cũ (dùng chung Thủ công &amp; OCR)</label>
                 <select v-model="reupSettings.subtitle_cover_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
-                  <option value="blur_band">Làm mờ (Blur Band)</option>
+                  <option value="feathered_blur">🌫️ Mờ mềm tan viền (Kiểu Anh Chàng Bán Cá)</option>
+                  <option value="blur_band">Làm mờ hộp (Blur Band cũ)</option>
                   <option value="solid_box">Hộp đen (Solid Box)</option>
                   <option value="none">Không che</option>
                 </select>
@@ -1008,6 +1020,27 @@
               <div>
                 <label class="block opacity-70 mb-1">Vị trí che Y (0-0.9)</label>
                 <input v-model.number="reupSettings.mask_y_percent" type="number" step="0.02" min="0" max="0.9" class="w-full glass-input rounded-lg px-2.5 py-1.5">
+              </div>
+              <div v-if="reupSettings.subtitle_cover_mode === 'feathered_blur'">
+                <label class="block opacity-70 mb-1">Độ mờ khung che (4-35)</label>
+                <input v-model.number="reupSettings.mask_blur_strength" type="number" step="1" min="4" max="35" class="w-full glass-input rounded-lg px-2.5 py-1.5">
+              </div>
+              <div v-if="reupSettings.subtitle_cover_mode === 'feathered_blur'">
+                <label class="block opacity-70 mb-1">Độ tan viền mềm (px)</label>
+                <input v-model.number="reupSettings.mask_feather_px" type="number" step="2" min="6" max="96" class="w-full glass-input rounded-lg px-2.5 py-1.5">
+              </div>
+              <div>
+                <label class="block opacity-70 mb-1">Kiểu hiển thị Sub Việt</label>
+                <select v-model="reupSettings.subtitle_display_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
+                  <option value="progressive_1line">⚡ 1 dòng — TTS đọc tới đâu hiện tới đó</option>
+                  <option value="karaoke_1line">🎤 1 dòng — Karaoke chạy chữ theo TTS</option>
+                  <option value="static_1line">▬ 1 dòng tĩnh (Kiểu Anh Chàng Bán Cá)</option>
+                  <option value="kinetic_2line">✨ 2 dòng Kinetic (Kiểu cũ)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block opacity-70 mb-1">Giới hạn ký tự / dòng (18-44)</label>
+                <input v-model.number="reupSettings.subtitle_max_chars_per_line" type="number" step="2" min="18" max="44" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
               <div>
                 <label class="block opacity-70 mb-1">Cỡ chữ Sub mới (px)</label>
@@ -1020,8 +1053,8 @@
               <div>
                 <label class="block opacity-70 mb-1">Chế độ xác định vị trí chữ</label>
                 <select v-model="reupSettings.mask_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
-                  <option value="auto_ocr">🤖 Tự động AI OCR (Không chọn tay sẽ tự quét &amp; che)</option>
-                  <option value="manual">✋ Cố định theo tọa độ Thủ công</option>
+                  <option value="auto_ocr">🤖 Tự động AI OCR</option>
+                  <option value="manual">✋ Cố định theo Profile Thủ công (0s OCR - khuyên dùng)</option>
                 </select>
               </div>
               <div>
@@ -1034,8 +1067,8 @@
               <div class="col-span-2">
                 <label class="block opacity-70 mb-1">Chế độ theo dõi AI OCR (Tracking phụ đề)</label>
                 <select v-model="reupSettings.ocr_tracking_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
-                  <option value="dynamic_sub_only">🎯 Tracking phụ đề động (Sub tới đâu che tới đó, hết sub hết che)</option>
-                  <option value="static_sub_only">▬ Che cố định đúng dải phụ đề (bỏ qua logo/watermark góc)</option>
+                  <option value="static_sub_only">⚡ Quét 1 lần che cố định dải sub (Nhanh ~3-5s, kín 100%, bỏ qua logo)</option>
+                  <option value="dynamic_sub_only">🎯 Tracking động theo từng câu (Chậm hơn ~25-60s/video)</option>
                   <option value="all_text">🔲 Quét che mọi vùng chữ trên màn hình</option>
                 </select>
               </div>
@@ -1045,6 +1078,31 @@
                   <option value="at_old_sub">📍 Đặt ngay trên vùng che sub cũ</option>
                   <option value="below_video">⬇️ Đặt phía dưới khung video (khi video ngang blur_bg)</option>
                 </select>
+              </div>
+              <div class="col-span-2 pt-2 border-t border-slate-500/20 grid grid-cols-3 gap-2">
+                <div>
+                  <label class="block opacity-70 mb-1">Kiểu ảnh bìa (Cover)</label>
+                  <select v-model="reupSettings.cover_style" class="w-full glass-input rounded-lg px-2 py-1.5">
+                    <option value="yellow_pill">🏷️ Cắt Frame + Nhãn Vàng</option>
+                    <option value="raw_frame">🎞️ Cắt Frame gốc</option>
+                    <option value="gemini_ai">🎨 Vẽ AI Gemini</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block opacity-70 mb-1">Vị trí nhãn bìa</label>
+                  <select v-model="reupSettings.cover_label_position" class="w-full glass-input rounded-lg px-2 py-1.5">
+                    <option value="upper">⬆️ 1/3 phía trên</option>
+                    <option value="center">🎯 Chính giữa</option>
+                    <option value="lower_mid">⬇️ Giữa-dưới</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block opacity-70 mb-1">Màu nhãn bìa</label>
+                  <div class="flex items-center gap-1.5">
+                    <input v-model="reupSettings.cover_label_bg_color" type="color" class="h-8 w-10 rounded border border-slate-500/30 bg-transparent cursor-pointer">
+                    <input v-model="reupSettings.cover_label_bg_color" type="text" class="w-full glass-input rounded-lg px-2 py-1 text-xs font-mono">
+                  </div>
+                </div>
               </div>
               <label class="col-span-2 flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" v-model="reupSettings.mask_ignore_watermarks" class="accent-emerald-600">
@@ -4553,7 +4611,11 @@
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
               <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive</a>
+              <button v-if="!item.local_deleted && item.folder" type="button" @click="regenerateVideoThumbnail(item.folder)" :disabled="regeneratingThumbFolder === item.folder" class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Tạo lại ảnh bìa (Cắt frame + Nhãn vàng)">
+                {{ regeneratingThumbFolder === item.folder ? '⏳' : '🖼️ Tạo bìa' }}
+              </button>
               <button v-if="!item.local_deleted" type="button" @click="sendOutputToAutopub(item)" class="px-2.5 py-1 rounded datta-btn-purple text-[11px] font-semibold cursor-pointer">🚀 Đăng 1-Click</button>
+              <button type="button" @click="deleteReupVaultVideo(item)" class="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px] font-semibold cursor-pointer" title="Xóa video rác (chặn đẩy Drive &amp; mở khóa Reup lại)">🗑️ Xóa</button>
             </div>
           </div>
         </div>
@@ -8043,20 +8105,28 @@
             bgm_volume: 0.30,
             mask_mode: 'auto_ocr',
             ocr_engine: 'auto',
-            ocr_tracking_mode: 'dynamic_sub_only',
+            ocr_tracking_mode: 'static_sub_only',
             mask_ignore_watermarks: true,
             auto_detect_sub_box: true,
-            subtitle_cover_mode: 'blur_band',
+            subtitle_cover_mode: 'feathered_blur',
+            mask_blur_strength: 14,
+            mask_feather_px: 32,
             mask_x_percent: 0.04,
             mask_width_percent: 0.92,
             mask_y_percent: 0.72,
             mask_height_percent: 0.14,
             mask_bg_opacity: 0.75,
+            manual_mask_boxes: [],
             auto_sync_manual_mask_to_settings: true,
             subtitles_enabled: true,
+            subtitle_display_mode: 'progressive_1line',
+            subtitle_max_chars_per_line: 30,
             subtitle_position_mode: 'at_old_sub',
             subtitle_y_percent: 0.76,
             subtitle_font_size: 58,
+            cover_style: 'yellow_pill',
+            cover_label_position: 'upper',
+            cover_label_bg_color: '#FFE135',
             enable_meme_inserts: false,
             meme_mode: 'auto',
             meme_volume: 0.85,
@@ -12584,6 +12654,46 @@
           this.reupMaskDirty = true;
           this.saveReupJobMaskConfig({ syncToSettings: true });
         },
+        async saveManualMaskToActiveProfile() {
+          const targetProf = (this.selectedReupJob && this.selectedReupJob.profile_slug)
+            || this.activeReupSettingsProfile
+            || '__global__';
+          const boxes = this.activeManualMaskBoxes.map((b, idx) => ({
+            x_percent: Number((b.x_percent ?? 0.04).toFixed(3)),
+            y_percent: Number((b.y_percent ?? 0.72).toFixed(3)),
+            width_percent: Number((b.width_percent ?? 0.92).toFixed(3)),
+            height_percent: Number((b.height_percent ?? 0.14).toFixed(3)),
+            region: String(b.region || ('manual_' + (idx + 1)))
+          }));
+          const primary = boxes[0] || {};
+          this.reupSettings.mask_mode = 'manual';
+          this.reupSettings.manual_mask_boxes = boxes;
+          if (primary.x_percent !== undefined) this.reupSettings.mask_x_percent = primary.x_percent;
+          if (primary.y_percent !== undefined) this.reupSettings.mask_y_percent = primary.y_percent;
+          if (primary.width_percent !== undefined) this.reupSettings.mask_width_percent = primary.width_percent;
+          if (primary.height_percent !== undefined) this.reupSettings.mask_height_percent = primary.height_percent;
+          try {
+            const res = await fetch('/api/reup/settings', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ...this.reupSettings,
+                profile_slug: targetProf,
+                mask_mode: 'manual',
+                manual_mask_boxes: boxes
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              if (Array.isArray(data.customized_profiles)) this.reupCustomizedProfiles = data.customized_profiles;
+              this.notify('✅ Đã lưu khung che cố định (' + boxes.length + ' vùng) cho Profile: ' + targetProf, 'success');
+            } else {
+              this.notify(data.error || 'Không lưu được khung che Profile.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi lưu khung che Profile: ' + e, 'error');
+          }
+        },
         startMaskBoxDrag(ev, boxIdx, handle) {
           if (!this.selectedReupJob || !this.$refs.reupPreviewStage) return;
           if (!Array.isArray(this.selectedReupJob.manual_mask_boxes) || !this.selectedReupJob.manual_mask_boxes.length) {
@@ -12871,15 +12981,76 @@
             });
             const data = await res.json();
             if (data.success) {
-              this.notify(`🎨 Đã tạo lại Thumbnail AI (${data.source}) cho ${folder}!`, 'success');
-              await this.loadDashboardOverview();
+              this.notify(`🎨 Đã tạo lại ảnh bìa (${data.source}) cho ${folder}!`, 'success');
+              await Promise.all([this.loadDashboardOverview(), this.loadVaultVideos()]);
             } else {
-              this.notify(data.error || 'Không tạo được Thumbnail AI.', 'error');
+              this.notify(data.error || 'Không tạo được ảnh bìa.', 'error');
             }
           } catch (e) {
-            this.notify('Lỗi tạo Thumbnail AI: ' + e, 'error');
+            this.notify('Lỗi tạo ảnh bìa: ' + e, 'error');
           } finally {
             this.regeneratingThumbFolder = '';
+          }
+        },
+        async deleteReupVaultVideo(item) {
+          if (!item) return;
+          const label = item.title || item.folder || item.rel_video || 'video này';
+          if (!confirm('Xóa "' + label + '" khỏi máy & kho? Video sẽ không bao giờ đẩy lên Google Drive và sẽ được mở khóa để Reup lại nếu cần.')) return;
+          try {
+            const res = await fetch('/api/vault/videos/delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: [{ rel_video: item.rel_video || '', folder: item.folder || '' }],
+                unlock_dedup: true
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              const key = item.rel_video || item.folder;
+              this.reupDripSelectedFiles = (this.reupDripSelectedFiles || []).filter(x => x !== key);
+              this.notify('🗑️ Đã xóa video rác & mở khóa dedup!', 'success');
+              await this.loadVaultVideos();
+              if (this.creatorCrawler) await this.loadCreatorCrawlerAll();
+            } else {
+              this.notify(data.error || 'Không xóa được video.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi xóa video: ' + e, 'error');
+          }
+        },
+        async deleteSelectedReupVaultVideos() {
+          const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
+          if (!sel.length) return;
+          if (!confirm('Xóa ' + sel.length + ' video đã chọn khỏi máy & kho? Các video này sẽ không đẩy lên Drive và sẽ mở khóa dedup.')) return;
+          const byKey = new Map();
+          for (const v of (this.reupVaultOutputs || [])) {
+            const k = v.rel_video || v.folder;
+            if (k) byKey.set(k, v);
+          }
+          const items = sel.map(k => {
+            const found = byKey.get(k);
+            return found
+              ? { rel_video: found.rel_video || '', folder: found.folder || '' }
+              : { rel_video: String(k).endsWith('.mp4') ? k : '', folder: String(k).endsWith('.mp4') ? '' : k };
+          });
+          try {
+            const res = await fetch('/api/vault/videos/delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ items, unlock_dedup: true })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.reupDripSelectedFiles = [];
+              this.notify('🗑️ Đã xóa ' + (data.deleted_count || items.length) + ' video rác & mở khóa dedup!', 'success');
+              await this.loadVaultVideos();
+              if (this.creatorCrawler) await this.loadCreatorCrawlerAll();
+            } else {
+              this.notify(data.error || 'Không xóa hàng loạt được.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi xóa hàng loạt: ' + e, 'error');
           }
         },
         async syncDriveMemes() {

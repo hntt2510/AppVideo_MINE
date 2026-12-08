@@ -2052,6 +2052,145 @@ def _hex_to_ass_color(hex_color: str, default_ass: str = "&H00FFFFFF") -> str:
     return default_ass
 
 
+def _split_single_line_chunks(
+    text: str,
+    start_ms: int,
+    end_ms: int,
+    max_chars: int = 30,
+) -> List[Tuple[str, int, int]]:
+    """Split a long Vietnamese sentence into clean 1-line chunks aligned with [start_ms, end_ms]."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return []
+    s_ms = max(0, int(start_ms))
+    e_ms = max(s_ms + 250, int(end_ms))
+    limit = max(16, min(int(max_chars or 30), 46))
+
+    words = clean.split()
+    chunks: List[str] = []
+    cur: List[str] = []
+    for idx, w in enumerate(words):
+        cand = " ".join(cur + [w])
+        if len(cand) <= limit or not cur:
+            cur.append(w)
+            # Soft clause break on strong punctuation if already a comfortable chunk
+            if w[-1] in (",", ";", ".", "!", "?", ":") and len(cand) >= max(10, int(limit * 0.45)) and idx < len(words) - 1:
+                chunks.append(" ".join(cur))
+                cur = []
+        else:
+            chunks.append(" ".join(cur))
+            cur = [w]
+    if cur:
+        chunks.append(" ".join(cur))
+
+    # Avoid an orphan single-word tail by merging/rebalancing with previous chunk when reasonable
+    if len(chunks) >= 2 and len(chunks[-1].split()) == 1 and len(chunks[-2]) + 1 + len(chunks[-1]) <= limit + 5:
+        chunks[-2] = f"{chunks[-2]} {chunks[-1]}"
+        chunks.pop()
+
+    if len(chunks) == 1:
+        return [(chunks[0], s_ms, e_ms)]
+
+    weights = [max(2, len(c.replace(" ", ""))) for c in chunks]
+    total_w = float(sum(weights))
+    total_dur = e_ms - s_ms
+    out: List[Tuple[str, int, int]] = []
+    cursor = s_ms
+    for i, c in enumerate(chunks):
+        if i == len(chunks) - 1:
+            c_end = e_ms
+        else:
+            share = int(round(total_dur * (weights[i] / total_w)))
+            c_end = min(e_ms - 180 * (len(chunks) - 1 - i), max(cursor + 220, cursor + share))
+        out.append((c, cursor, max(cursor + 180, c_end)))
+        cursor = out[-1][2]
+    return out
+
+
+def _build_progressive_1line_dialogue(
+    chunk_text: str,
+    start_ms: int,
+    end_ms: int,
+    *,
+    kinetic_pop: bool = True,
+) -> str:
+    """Progressive word-by-word reveal synchronized to TTS duration (1-line only, zero pre-dump)."""
+    tokens = [tok for tok in str(chunk_text or "").split() if tok]
+    if not tokens:
+        return ""
+
+    total_ms = max(240, int(end_ms) - int(start_ms))
+    weights = [max(2, len(tok)) for tok in tokens]
+    total_w = float(sum(weights))
+
+    parts: List[str] = []
+    offset_ms = 0
+    for idx, tok in enumerate(tokens):
+        if idx == len(tokens) - 1:
+            dur_ms = max(60, total_ms - offset_ms)
+        else:
+            dur_ms = max(60, int(round(total_ms * (weights[idx] / total_w))))
+        t0 = max(0, offset_ms)
+        fade_end = t0 + min(40, max(20, dur_ms // 3))
+        if idx == 0:
+            # First word appears immediately on chunk start
+            if kinetic_pop:
+                t_peak = min(80, max(35, dur_ms // 2))
+                parts.append(
+                    f"{{\\fscx92\\fscy92\\t(0,{t_peak},0.45,\\fscx110\\fscy110)"
+                    f"\\t({t_peak},{max(t_peak + 30, dur_ms)},\\fscx100\\fscy100)}}"
+                    f"{tok}{{\\r}}"
+                )
+            else:
+                parts.append(tok)
+        else:
+            # Remaining words start hidden (alpha FF) and snap/pop in right when TTS reaches them
+            if kinetic_pop:
+                t_peak = fade_end + min(65, max(25, dur_ms // 3))
+                t_settle = t_peak + min(90, max(40, dur_ms // 2))
+                parts.append(
+                    f"{{\\alpha&HFF&\\3a&HFF&\\4a&HFF&\\fscx90\\fscy90"
+                    f"\\t({t0},{fade_end},\\alpha&H00&\\3a&H00&\\4a&H00&)"
+                    f"\\t({t0},{t_peak},0.45,\\fscx110\\fscy110)"
+                    f"\\t({t_peak},{t_settle},\\fscx100\\fscy100)}}"
+                    f"{tok}{{\\r}}"
+                )
+            else:
+                parts.append(
+                    f"{{\\alpha&HFF&\\3a&HFF&\\4a&HFF&"
+                    f"\\t({t0},{fade_end},\\alpha&H00&\\3a&H00&\\4a&H00&)}}"
+                    f"{tok}{{\\r}}"
+                )
+        offset_ms += dur_ms
+    return " ".join(parts)
+
+
+def _build_karaoke_1line_dialogue(chunk_text: str, start_ms: int, end_ms: int) -> str:
+    """1-line chunk with karaoke highlight sweep synced to TTS."""
+    tokens = [tok for tok in str(chunk_text or "").split() if tok]
+    if not tokens:
+        return ""
+    total_ms = max(240, int(end_ms) - int(start_ms))
+    weights = [max(2, len(tok)) for tok in tokens]
+    total_w = float(sum(weights))
+    parts: List[str] = []
+    offset_ms = 0
+    for idx, tok in enumerate(tokens):
+        dur_ms = max(60, total_ms - offset_ms) if idx == len(tokens) - 1 else max(60, int(round(total_ms * (weights[idx] / total_w))))
+        dur_cs = max(5, dur_ms // 10)
+        t0 = offset_ms
+        t_peak = t0 + min(75, max(25, dur_ms // 2))
+        t1 = t0 + dur_ms
+        parts.append(
+            f"{{\\k{dur_cs}\\fscx96\\fscy96"
+            f"\\t({t0},{t_peak},0.5,\\fscx110\\fscy110)"
+            f"\\t({t_peak},{t1},\\fscx100\\fscy100)}}"
+            f"{tok}{{\\r}}"
+        )
+        offset_ms += dur_ms
+    return " ".join(parts)
+
+
 def _build_kinetic_dialogue_text(text: str, start_ms: int, end_ms: int, max_line_chars: int = 34) -> str:
     """
     Chuyển câu thoại thành hiệu ứng Kinetic Typography (.ass):
@@ -2122,6 +2261,8 @@ def write_reup_ass_subtitles(
     margin_l: int = 60,
     margin_r: int = 60,
     kinetic: bool = True,
+    subtitle_display_mode: str = "progressive_1line",
+    subtitle_max_chars_per_line: int = 30,
 ) -> str:
     """Xuất file phụ đề ASS sắc nét, tùy biến vị trí/cỡ chữ/màu/căn lề theo Reup Settings."""
     prim = _hex_to_ass_color(subtitle_color, "&H00FFFFFF")
@@ -2131,12 +2272,20 @@ def write_reup_ass_subtitles(
     ml = max(40, min(int(margin_l or 60), 340))
     mr = max(40, min(int(margin_r or 60), 340))
 
+    dmode = str(subtitle_display_mode or "progressive_1line").strip().lower()
+    if dmode not in ("progressive_1line", "karaoke_1line", "static_1line", "kinetic_2line"):
+        dmode = "progressive_1line"
+    if not kinetic and dmode == "kinetic_2line":
+        dmode = "static_1line"
+    max_chars = max(18, min(int(subtitle_max_chars_per_line or 30), 44))
+    wrap_style = "2" if dmode in ("progressive_1line", "karaoke_1line", "static_1line") else "0"
+
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
         "PlayResX: 1080\n"
         f"PlayResY: {play_res_y}\n"
-        "WrapStyle: 0\n\n"
+        f"WrapStyle: {wrap_style}\n\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
@@ -2154,11 +2303,27 @@ def write_reup_ass_subtitles(
 
     if subtitles_enabled:
         for s in segments:
-            if kinetic:
-                payload = _build_kinetic_dialogue_text(s["vi_text"], s["start_ms"], s["end_ms"], 34)
+            s_ms = int(s.get("start_ms") or 0)
+            e_ms = max(s_ms + 250, int(s.get("end_ms") or (s_ms + 1000)))
+            vtxt = str(s.get("vi_text") or "").strip()
+            if not vtxt:
+                continue
+            if dmode in ("progressive_1line", "karaoke_1line", "static_1line"):
+                chunks = _split_single_line_chunks(vtxt, s_ms, e_ms, max_chars=max_chars)
+                for chunk_txt, cs_ms, ce_ms in chunks:
+                    if dmode == "progressive_1line":
+                        payload = _build_progressive_1line_dialogue(chunk_txt, cs_ms, ce_ms, kinetic_pop=kinetic)
+                    elif dmode == "karaoke_1line":
+                        payload = _build_karaoke_1line_dialogue(chunk_txt, cs_ms, ce_ms)
+                    else:
+                        payload = chunk_txt
+                    events.append(f"Dialogue: 0,{_ms_to_ass_time(cs_ms)},{_ms_to_ass_time(ce_ms)},Sub,,0,0,0,,{payload}")
             else:
-                payload = _wrap_2_lines(s["vi_text"], 34)
-            events.append(f"Dialogue: 0,{_ms_to_ass_time(s['start_ms'])},{_ms_to_ass_time(s['end_ms'])},Sub,,0,0,0,,{payload}")
+                if kinetic:
+                    payload = _build_kinetic_dialogue_text(vtxt, s_ms, e_ms, 34)
+                else:
+                    payload = _wrap_2_lines(vtxt, 34)
+                events.append(f"Dialogue: 0,{_ms_to_ass_time(s_ms)},{_ms_to_ass_time(e_ms)},Sub,,0,0,0,,{payload}")
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(header + "\n".join(events) + "\n")
@@ -2313,7 +2478,7 @@ def compute_effective_subtitle_layout(
             mask_width_percent=float(target_box.get("width_percent") if target_box.get("width_percent") is not None else mask_width_percent),
             mirror_video=mirror_video,
         )
-        eff_y = max(0.08, min(0.94, (by + bh * 0.85) / float(out_h)))
+        eff_y = max(0.08, min(0.94, (by + bh * 0.68) / float(out_h)))
         # Keep subtitles balanced & centered; only hug mask edges when mask is centered & >= 55% wide
         is_centered_wide = bw >= (out_w * 0.55) and abs((bx + bw / 2.0) - (out_w / 2.0)) <= (out_w * 0.14)
         if is_centered_wide:
@@ -2336,6 +2501,31 @@ def compute_effective_subtitle_layout(
     return {"subtitle_y_percent": round(eff_y, 3), "margin_l": 60, "margin_r": 60, "mode": "below_video"}
 
 
+def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, out_path: str) -> str:
+    """Create a soft-edge feathered grayscale alpha mask PNG for `alphamerge`."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    w = max(32, int(width))
+    h = max(32, int(height))
+    pad_x = max(6, min(int(feather_px or 28), w // 4))
+    pad_y = max(6, min(int(round((feather_px or 28) * 0.72)), h // 3))
+    # Keep a solid opaque center (>=45% width/height) so underlying text is 100% hidden
+    if (w - 2 * pad_x) < int(w * 0.45):
+        pad_x = max(4, int(w * 0.22))
+    if (h - 2 * pad_y) < int(h * 0.45):
+        pad_y = max(4, int(h * 0.22))
+
+    mask = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(mask)
+    rad = max(8, min(pad_x, pad_y, 28))
+    draw.rounded_rectangle([pad_x, pad_y, max(pad_x + 4, w - pad_x - 1), max(pad_y + 4, h - pad_y - 1)], radius=rad, fill=255)
+    blur_r = max(3.5, min(float(max(pad_x, pad_y)) * 0.55, 22.0))
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=blur_r))
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    mask.save(out_path, format="PNG")
+    return out_path
+
+
 def render_reup_video(
     source_video: str,
     mixed_audio_wav: str,
@@ -2347,10 +2537,12 @@ def render_reup_video(
     mirror_video: bool = False,
     duration_sec: float = 0.0,
     *,
-    subtitle_cover_mode: str = "blur_band",
+    subtitle_cover_mode: str = "feathered_blur",
     mask_y_percent: float = 0.76,
     mask_height_percent: float = 0.18,
     mask_bg_opacity: float = 0.75,
+    mask_blur_strength: int = 14,
+    mask_feather_px: int = 32,
     mask_boxes: Optional[List[Dict]] = None,
     zoom_percent: int = 102,
     meme_inserts: Optional[List[Dict]] = None,
@@ -2360,7 +2552,7 @@ def render_reup_video(
     """
     Render video Reup (9:16 1080x1920 hoặc 4:5 1080x1350 @ 30fps):
     - Hỗ trợ nền mờ / fill crop / 4:5 + zoom anti-reup + mirror
-    - Che phụ đề cũ (blur_band / solid_box / none) theo tọa độ ánh xạ đúng vùng video gốc
+    - Che phụ đề cũ (feathered_blur / blur_band / solid_box / none) theo tọa độ ánh xạ đúng vùng video gốc
     - Burn phụ đề ASS mới + chèn Meme overlay + Logo tùy chọn
     """
     ffmpeg_exe = get_ffmpeg_exe()
@@ -2371,12 +2563,22 @@ def render_reup_video(
     src_h = int(src_info.get("height") or 1920)
     vid_dur = src_info.get("duration") or 0.0
 
+    aud_dur = probe_video_info(mixed_audio_wav).get("duration") or 0.0
+    if vid_dur > 0 and aud_dur > 0:
+        target_dur = min(vid_dur, aud_dur)
+    else:
+        target_dur = vid_dur or aud_dur or duration_sec
+    if duration_sec <= 0 and target_dur > 0:
+        duration_sec = target_dur
+
     out_w = 1080
     out_h = 1350 if frame_mode == "ratio_4x5" else 1920
     zoom_val = max(100, min(int(zoom_percent or (104 if anti_reup else 100)), 125))
     crop_ratio = 1.0 / (zoom_val / 100.0) if (anti_reup or zoom_val > 100) else 1.0
     crop_expr = f"crop=iw*{crop_ratio:.3f}:ih*{crop_ratio:.3f}:(iw-iw*{crop_ratio:.3f})/2:(ih-ih*{crop_ratio:.3f})/2," if crop_ratio < 0.999 else ""
 
+    extra_inputs: List[str] = []
+    next_idx = 2
     filters = []
     # 1. Tạo khung hình đầu ra
     if frame_mode in ("fill_crop", "crop_fill", "ratio_4x5"):
@@ -2403,8 +2605,10 @@ def render_reup_video(
         filters.append(f"{cur}{','.join(anti_ops)}[anti_v]")
         cur = "[anti_v]"
 
-    # 3. Che chữ / phụ đề cũ (hỗ trợ cả che động enable='between(t,s,e)' lẫn tĩnh)
-    cover_mode = (subtitle_cover_mode or "blur_band").lower()
+    # 3. Che chữ / phụ đề cũ (hỗ trợ feathered_blur mềm viền, blur_band, solid_box; cả động lẫn tĩnh)
+    cover_mode = (subtitle_cover_mode or "feathered_blur").lower()
+    if cover_mode not in ("feathered_blur", "blur_band", "solid_box", "none"):
+        cover_mode = "feathered_blur"
     if mask_old_sub and cover_mode != "none":
         raw_boxes = [
             b for b in (mask_boxes or [])
@@ -2437,6 +2641,83 @@ def render_reup_video(
                 )
                 out_lbl = f"[masked_v_{idx_b}]"
                 filters.append(f"{cur}drawbox=x={band_x}:y={band_y}:w={band_w}:h={band_h}:color=black@{op:.2f}:t=fill{en_part}{out_lbl}")
+                cur = out_lbl
+        elif cover_mode == "feathered_blur":
+            n_boxes = len(raw_boxes)
+            blur_strength = max(4, min(int(mask_blur_strength or 14), 35))
+            feather_px = max(6, min(int(mask_feather_px or 32), 96))
+            sigma = max(4.0, min(26.0, blur_strength * 0.72))
+
+            filters.append(f"{cur}split=2[cur_unblurred][cur_for_blur]")
+            blur_out_lbl = "[fb_0]" if n_boxes == 1 else "[full_blur_src]"
+            # Preserve natural luminance/hue (no eq=-0.22 darkening) so feathered edges blend invisibly
+            filters.append(
+                f"[cur_for_blur]scale=270:480,gblur=sigma={sigma:.1f},scale={out_w}:{out_h}:flags=bicubic{blur_out_lbl}"
+            )
+            if n_boxes > 1:
+                fb_outs = "".join(f"[fb_{i}]" for i in range(n_boxes))
+                filters.append(f"[full_blur_src]split={n_boxes}{fb_outs}")
+
+            mask_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
+            os.makedirs(mask_dir, exist_ok=True)
+            resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], int, int, int, int]] = []
+            size_counts: Dict[Tuple[int, int], int] = {}
+            exp_x_pad = min(feather_px, 28)
+            exp_y_pad = min(max(8, feather_px // 2), 20)
+            for box in raw_boxes:
+                bx, by, bw, bh = _compute_subtitle_mask_rect(
+                    src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
+                    float(box.get("y_percent") or mask_y_percent),
+                    float(box.get("height_percent") or mask_height_percent),
+                    mask_x_percent=float(box.get("x_percent") if box.get("x_percent") is not None else 0.03),
+                    mask_width_percent=float(box.get("width_percent") if box.get("width_percent") is not None else 0.94),
+                    mirror_video=mirror_video,
+                )
+                ex1 = max(0, bx - exp_x_pad)
+                ey1 = max(0, by - exp_y_pad)
+                ex2 = min(out_w, bx + bw + exp_x_pad)
+                ey2 = min(out_h, by + bh + exp_y_pad)
+                ew = max(32, ex2 - ex1)
+                eh = max(32, ey2 - ey1)
+                if ex1 + ew > out_w:
+                    ex1 = max(0, out_w - ew)
+                if ey1 + eh > out_h:
+                    ey1 = max(0, out_h - eh)
+                size_counts[(ew, eh)] = size_counts.get((ew, eh), 0) + 1
+                resolved_rects.append((ex1, ey1, ew, eh, box.get("start_sec"), box.get("end_sec"), bx, by, bw, bh))
+
+            # Attach ONE input per unique mask dimension and split if reused across boxes
+            mask_stream_pool: Dict[Tuple[int, int], List[str]] = {}
+            loop_dur = max(1.0, float(target_dur or duration_sec or 10.0) + 1.0)
+            for (ew, eh), cnt in size_counts.items():
+                mpng = os.path.join(mask_dir, f"feather_mask_{ew}x{eh}_{feather_px}.png")
+                _create_feathered_alpha_mask_png(ew, eh, feather_px, mpng)
+                extra_inputs.extend(["-loop", "1", "-framerate", "30", "-t", f"{loop_dur:.2f}", "-i", mpng])
+                raw_lbl = f"[{next_idx}:v]"
+                next_idx += 1
+                if cnt == 1:
+                    lbl = f"[fmask_{ew}x{eh}_0]"
+                    filters.append(f"{raw_lbl}format=gray{lbl}")
+                    mask_stream_pool[(ew, eh)] = [lbl]
+                else:
+                    split_lbls = [f"[fmask_{ew}x{eh}_{k}]" for k in range(cnt)]
+                    filters.append(f"{raw_lbl}format=gray,split={cnt}{''.join(split_lbls)}")
+                    mask_stream_pool[(ew, eh)] = split_lbls
+
+            cur = "[cur_unblurred]"
+            for idx_b, (ex1, ey1, ew, eh, s_t, e_t, _bx, _by, _bw, _bh) in enumerate(resolved_rects):
+                en_ov = (
+                    f":enable='between(t,{float(s_t):.2f},{float(e_t):.2f})'"
+                    if (s_t is not None and e_t is not None and float(e_t) > float(s_t))
+                    else ""
+                )
+                f_lbl = f"[fblur_{idx_b}]"
+                p_lbl = f"[fpatch_{idx_b}]"
+                out_lbl = f"[masked_v_{idx_b}]"
+                mask_in = mask_stream_pool[(ew, eh)].pop(0)
+                filters.append(f"[fb_{idx_b}]crop={ew}:{eh}:{ex1}:{ey1},format=rgba{f_lbl}")
+                filters.append(f"{f_lbl}{mask_in}alphamerge{p_lbl}")
+                filters.append(f"{cur}{p_lbl}overlay={ex1}:{ey1}:shortest=0{en_ov}{out_lbl}")
                 cur = out_lbl
         else:
             # Build ONE downscaled blurred canvas and split for all temporal/static blur boxes (fast & low RAM)
@@ -2473,8 +2754,6 @@ def render_reup_video(
                 cur = out_lbl
 
     # 4. Chuẩn bị input phụ (meme overlays + logo)
-    extra_inputs: List[str] = []
-    next_idx = 2
     for idx_m, m in enumerate(meme_inserts or []):
         vis_p = m.get("visual_path")
         if not vis_p or not os.path.exists(vis_p):
@@ -2523,15 +2802,7 @@ def render_reup_video(
     elif encoder == "h264_amf":
         enc_args.extend(["-quality", "speed"])
 
-    # Tính -t chính xác (min giữa video và audio) để tránh lỗi -shortest tràn RAM (-12 ENOMEM) trên FFmpeg 9.x
-    aud_dur = probe_video_info(mixed_audio_wav).get("duration") or 0.0
-    if vid_dur > 0 and aud_dur > 0:
-        target_dur = min(vid_dur, aud_dur)
-    else:
-        target_dur = vid_dur or aud_dur or duration_sec
-    if duration_sec <= 0 and target_dur > 0:
-        duration_sec = target_dur
-
+    # target_dur & duration_sec already resolved before Section 3 above so loop inputs know stream length
     filter_str = ";".join(filters)
     if len(filters) > 10 or len(filter_str) > 1500:
         script_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
@@ -2913,7 +3184,8 @@ def run_reup_pipeline(
             _emit_log(f"⚠️ AI OCR nhận diện chữ bỏ qua ({det_exc}), dùng tọa độ mặc định.", level="WARN")
 
     if mask_mode == "manual":
-        render_boxes = [
+        prof_boxes = [b for b in (cfg.get("manual_mask_boxes") or []) if isinstance(b, dict)]
+        render_boxes = prof_boxes or [
             {
                 "x_percent": float(cfg.get("mask_x_percent", 0.04)),
                 "y_percent": float(cfg.get("mask_y_percent", 0.72)),
@@ -2960,6 +3232,8 @@ def run_reup_pipeline(
         play_res_y=out_h,
         margin_l=int(sub_layout["margin_l"]),
         margin_r=int(sub_layout["margin_r"]),
+        subtitle_display_mode=str(cfg.get("subtitle_display_mode") or "progressive_1line"),
+        subtitle_max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 30),
     )
     if not output_filename:
         p_slug = str(profile_slug or "default").strip() or "default"
@@ -2992,10 +3266,12 @@ def run_reup_pipeline(
         anti_reup=anti_reup,
         mirror_video=mirror_video,
         duration_sec=dur_sec,
-        subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "blur_band")),
+        subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "feathered_blur")),
         mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
         mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
         mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
+        mask_blur_strength=int(cfg.get("mask_blur_strength", 14)),
+        mask_feather_px=int(cfg.get("mask_feather_px", 32)),
         mask_boxes=render_boxes,
         zoom_percent=int(cfg.get("zoom_percent", 102)),
         meme_inserts=meme_inserts,
@@ -3006,11 +3282,34 @@ def run_reup_pipeline(
 
     default_tracker.start_step("export", "Đang đóng gói video Reup, thumbnail & caption SEO...", percent=96)
     thumb_path = os.path.join(out_dir, "thumbnail.jpg")
+    thumb_meta: Dict = {}
+    cover_style = str(cfg.get("cover_style") or "yellow_pill").lower()
     try:
-        from reup_studio.service import _extract_preview_frame
-        _extract_preview_frame(get_ffmpeg_exe(), out_mp4, thumb_path, float(dur_sec or 0.0))
+        if cover_style == "gemini_ai":
+            import thumbnail_ai
+            thumb_meta = thumbnail_ai.generate_gemini_thumbnail(
+                str(script_data.get("video_title") or ""),
+                thumb_path,
+                video_path=out_mp4,
+            )
+        else:
+            import reup_cover
+            thumb_meta = reup_cover.generate_reup_cover(
+                out_mp4,
+                str(script_data.get("video_title") or ""),
+                thumb_path,
+                cover_style=cover_style,
+                label_position=str(cfg.get("cover_label_position") or "upper"),
+                label_bg_color=str(cfg.get("cover_label_bg_color") or "#FFE135"),
+                ffmpeg_exe=get_ffmpeg_exe(),
+                duration_sec=float(dur_sec or 0.0),
+            )
     except Exception:
-        thumb_path = ""
+        try:
+            from reup_studio.service import _extract_preview_frame
+            _extract_preview_frame(get_ffmpeg_exe(), out_mp4, thumb_path, float(dur_sec or 0.0))
+        except Exception:
+            thumb_path = ""
 
     caption_full = f"{script_data.get('video_caption', '')}\n\n{script_data.get('hashtags', '')}".strip()
     try:

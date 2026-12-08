@@ -34,22 +34,31 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "mask_old_sub": True,
     "mask_mode": "auto_ocr",  # auto_ocr | manual | none
     "ocr_engine": "auto",  # auto (Gemini Vision -> EasyOCR -> OpenCV) | easyocr
-    "ocr_tracking_mode": "dynamic_sub_only",  # dynamic_sub_only | static_sub_only | all_text
+    "ocr_tracking_mode": "static_sub_only",  # static_sub_only | dynamic_sub_only | all_text
     "mask_ignore_watermarks": True,
     "auto_detect_sub_box": True,
-    "subtitle_cover_mode": "blur_band",  # blur_band | solid_box | none
+    "subtitle_cover_mode": "feathered_blur",  # feathered_blur | blur_band | solid_box | none
+    "mask_blur_strength": 14,
+    "mask_feather_px": 32,
     "mask_x_percent": 0.04,
     "mask_width_percent": 0.92,
     "mask_y_percent": 0.72,
     "mask_height_percent": 0.14,
     "mask_bg_opacity": 0.75,
+    "manual_mask_boxes": [],  # Per-profile saved manual boxes
     "auto_sync_manual_mask_to_settings": True,
     "subtitles_enabled": True,
+    "subtitle_display_mode": "progressive_1line",  # progressive_1line | karaoke_1line | static_1line | kinetic_2line
+    "subtitle_max_chars_per_line": 30,
     "subtitle_position_mode": "at_old_sub",  # at_old_sub | below_video
     "subtitle_y_percent": 0.76,
     "subtitle_font_size": 58,
     "subtitle_color": "#FFFFFF",
     "subtitle_outline_color": "#000000",
+    # 3b. Ảnh bìa (Cover Thumbnail)
+    "cover_style": "yellow_pill",  # yellow_pill | raw_frame | gemini_ai
+    "cover_label_position": "upper",  # upper | center | lower_mid
+    "cover_label_bg_color": "#FFE135",
     # 4. Chèn Meme tùy ý (kèm âm thanh)
     "enable_meme_inserts": False,
     "meme_mode": "auto",  # auto | manual
@@ -110,8 +119,15 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     merged["mask_y_percent"] = max(0.0, min(float(merged["mask_y_percent"]), 0.92))
     merged["mask_height_percent"] = max(0.04, min(float(merged["mask_height_percent"]), 0.45))
     merged["mask_bg_opacity"] = max(0.0, min(float(merged["mask_bg_opacity"]), 1.0))
+    merged["mask_blur_strength"] = max(4, min(int(merged.get("mask_blur_strength") or 14), 35))
+    merged["mask_feather_px"] = max(6, min(int(merged.get("mask_feather_px") or 32), 96))
+    if merged.get("subtitle_cover_mode") not in ("feathered_blur", "blur_band", "solid_box", "none"):
+        merged["subtitle_cover_mode"] = "feathered_blur"
     merged["subtitle_y_percent"] = max(0.05, min(float(merged["subtitle_y_percent"]), 0.95))
     merged["subtitle_font_size"] = max(24, min(int(merged["subtitle_font_size"]), 120))
+    if merged.get("subtitle_display_mode") not in ("progressive_1line", "karaoke_1line", "static_1line", "kinetic_2line"):
+        merged["subtitle_display_mode"] = "progressive_1line"
+    merged["subtitle_max_chars_per_line"] = max(18, min(int(merged.get("subtitle_max_chars_per_line") or 30), 44))
     if merged.get("subtitle_position_mode") not in ("at_old_sub", "below_video"):
         merged["subtitle_position_mode"] = "at_old_sub"
     merged["zoom_percent"] = max(100, min(int(merged["zoom_percent"]), 125))
@@ -119,9 +135,36 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     merged["max_workers"] = max(1, min(int(merged.get("max_workers") or 2), 3))
     if merged.get("mask_mode") not in ("auto_ocr", "manual", "none"):
         merged["mask_mode"] = "auto_ocr" if merged.get("auto_detect_sub_box", True) else "manual"
-    if merged.get("ocr_tracking_mode") not in ("dynamic_sub_only", "static_sub_only", "all_text"):
-        merged["ocr_tracking_mode"] = "dynamic_sub_only"
+    if merged.get("ocr_tracking_mode") not in ("static_sub_only", "dynamic_sub_only", "all_text"):
+        merged["ocr_tracking_mode"] = "static_sub_only"
     merged["mask_ignore_watermarks"] = bool(merged.get("mask_ignore_watermarks", True))
+    clean_boxes = []
+    for box in (merged.get("manual_mask_boxes") or []):
+        if not isinstance(box, dict):
+            continue
+        try:
+            bx = max(0.0, min(float(box.get("x_percent", 0.04)), 0.90))
+            by = max(0.0, min(float(box.get("y_percent", 0.72)), 0.92))
+            bw = max(0.06, min(float(box.get("width_percent", 0.92)), 1.0 - bx))
+            bh = max(0.04, min(float(box.get("height_percent", 0.14)), 1.0 - by))
+            clean_boxes.append({
+                "x_percent": round(bx, 3),
+                "y_percent": round(by, 3),
+                "width_percent": round(bw, 3),
+                "height_percent": round(bh, 3),
+                "region": str(box.get("region") or "manual")[:24],
+            })
+        except (TypeError, ValueError):
+            continue
+    merged["manual_mask_boxes"] = clean_boxes
+    if merged.get("cover_style") not in ("yellow_pill", "raw_frame", "gemini_ai"):
+        merged["cover_style"] = "yellow_pill"
+    if merged.get("cover_label_position") not in ("upper", "center", "lower_mid"):
+        merged["cover_label_position"] = "upper"
+    bg_hex = str(merged.get("cover_label_bg_color") or "#FFE135").strip()
+    if not (bg_hex.startswith("#") and len(bg_hex) == 7):
+        bg_hex = "#FFE135"
+    merged["cover_label_bg_color"] = bg_hex.upper()
     return merged
 
 

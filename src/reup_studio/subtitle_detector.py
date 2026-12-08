@@ -141,11 +141,11 @@ def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if h <= 0.015 or h > 0.55 or w <= 0.04 or y < 0.0 or y >= 0.98:
         return None
 
-    # Gentle padding so font stroke/shadow edges are completely covered
-    x_pad = max(0.0, x - 0.025)
-    y_pad = max(0.0, y - 0.018)
-    w_pad = min(1.0 - x_pad, w + 0.05)
-    h_pad = min(1.0 - y_pad, max(0.06, min(0.40, h + 0.036)))
+    # Generous padding so font stroke/shadow edges & multi-line variants never leak
+    x_pad = max(0.0, x - 0.04)
+    y_pad = max(0.0, y - 0.025)
+    w_pad = min(1.0 - x_pad, w + 0.08)
+    h_pad = min(1.0 - y_pad, max(0.08, min(0.42, h + 0.055)))
     yc = y_pad + h_pad / 2.0
     default_region = "top_title" if yc < 0.34 else ("mid_text" if yc < 0.56 else "bottom_sub")
     return {
@@ -634,10 +634,10 @@ def _detect_sub_in_strip_numpy(
                 gy1 = min(h[1] for h in valid_hits)
                 gx2 = max(h[2] for h in valid_hits)
                 gy2 = max(h[3] for h in valid_hits)
-                x_pad = max(0.0, gx1 - 0.02)
-                y_pad = max(0.0, gy1 - 0.014)
-                w_pad = min(1.0 - x_pad, (gx2 - gx1) + 0.04)
-                h_pad = min(1.0 - y_pad, max(0.05, min(0.32, (gy2 - gy1) + 0.028)))
+                x_pad = max(0.0, gx1 - 0.04)
+                y_pad = max(0.0, gy1 - 0.024)
+                w_pad = min(1.0 - x_pad, (gx2 - gx1) + 0.08)
+                h_pad = min(1.0 - y_pad, max(0.075, min(0.36, (gy2 - gy1) + 0.048)))
                 sample = " ".join(h[4] for h in valid_hits)[:60]
                 return {
                     "x_percent": round(x_pad, 3),
@@ -701,7 +701,7 @@ def _merge_adjacent_dynamic_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[st
         dy = abs(float(cur["y_percent"]) - float(prev["y_percent"]))
         dw = abs(float(cur["width_percent"]) - float(prev["width_percent"]))
         dh = abs(float(cur["height_percent"]) - float(prev["height_percent"]))
-        if gap <= 0.35 and dx <= 0.06 and dy <= 0.03 and dw <= 0.12 and dh <= 0.04:
+        if gap <= 0.90 and dx <= 0.12 and dy <= 0.05 and dw <= 0.25 and dh <= 0.06:
             x1 = min(float(prev["x_percent"]), float(cur["x_percent"]))
             y1 = min(float(prev["y_percent"]), float(cur["y_percent"]))
             x2 = max(float(prev["x_percent"]) + float(prev["width_percent"]), float(cur["x_percent"]) + float(cur["width_percent"]))
@@ -735,6 +735,8 @@ def _track_dynamic_subtitles(
 
     ay = float(anchor_box.get("y_percent") or 0.72)
     ah = float(anchor_box.get("height_percent") or 0.14)
+    aw = max(0.72, float(anchor_box.get("width_percent") or 0.78))
+    ax = min(0.14, float(anchor_box.get("x_percent") if anchor_box.get("x_percent") is not None else 0.06))
     strip_y0 = max(0.42, ay - 0.08)
     strip_y1 = min(0.99, ay + ah + 0.08)
     if strip_y1 - strip_y0 < 0.16:
@@ -753,6 +755,11 @@ def _track_dynamic_subtitles(
         strip_rgb = rgb[py0:py1, :]
         det = _detect_sub_in_strip_numpy(strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr)
         if det is not None:
+            # Ensure dynamic mask never shrinks narrower than the safe bottom_sub anchor band
+            dx1 = min(ax, float(det.get("x_percent") or ax))
+            dx2 = max(ax + aw, float(det.get("x_percent") or 0.0) + float(det.get("width_percent") or 0.0))
+            det["x_percent"] = round(max(0.0, dx1), 3)
+            det["width_percent"] = round(min(1.0 - det["x_percent"], dx2 - det["x_percent"]), 3)
             tracks.append({
                 "start_sec": round(ws, 2),
                 "end_sec": round(we, 2),
@@ -791,9 +798,11 @@ def detect_subtitle_band(
         return {"detected": False, "source": "no_frames", "mask_boxes": [], "dynamic_mask_tracks": []}
 
     eng = (ocr_engine or "auto").strip().lower()
-    tmode = (tracking_mode or "auto").strip().lower()
+    tmode = (tracking_mode or "static_sub_only").strip().lower()
     if tmode not in ("auto", "dynamic_sub_only", "static_sub_only", "all_text"):
-        tmode = "dynamic_sub_only" if segments else "auto"
+        tmode = "static_sub_only"
+    elif tmode == "auto":
+        tmode = "static_sub_only"
 
     discovery: Optional[Dict[str, Any]] = None
     if eng == "easyocr" and use_easyocr:
@@ -875,8 +884,21 @@ def detect_subtitle_band(
             use_easyocr=use_easyocr,
         )
 
-    # Summary boxes for UI Preview: if dynamic tracks exist, collapse to clean envelope bottom_sub box
+    # Summary boxes: collapse dynamic tracks or widen static bottom_sub Union box so wide/short subs stay 100% covered
     summary_boxes = raw_boxes
+    if tmode == "static_sub_only" and raw_boxes:
+        widened_boxes: List[Dict[str, Any]] = []
+        for b in raw_boxes:
+            nb = dict(b)
+            reg_l = str(nb.get("region") or "").lower()
+            yc = float(nb.get("y_percent") or 0.0) + float(nb.get("height_percent") or 0.0) / 2.0
+            if reg_l == "bottom_sub" or yc >= 0.48:
+                bx1 = min(0.06, float(nb.get("x_percent") or 0.06))
+                bx2 = max(0.94, float(nb.get("x_percent") or 0.0) + float(nb.get("width_percent") or 0.0))
+                nb["x_percent"] = round(bx1, 3)
+                nb["width_percent"] = round(min(1.0 - bx1, bx2 - bx1), 3)
+            widened_boxes.append(nb)
+        summary_boxes = widened_boxes
     if dynamic_tracks:
         ex1 = min(float(t["x_percent"]) for t in dynamic_tracks)
         ey1 = min(float(t["y_percent"]) for t in dynamic_tracks)

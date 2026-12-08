@@ -332,6 +332,70 @@ def upsert_lifecycle_record(
         return updated
 
 
+def delete_lifecycle_records(
+    file_names: Iterable[str],
+    *,
+    folders: Iterable[str] = (),
+    registry_path: Optional[Path | str] = None,
+    sync_db: bool = True,
+) -> Dict[str, Any]:
+    """Remove deleted vault items from lifecycle registry (local + DB) so they stay gone & unlock dedup."""
+    norm_files = {
+        str(fn or "").strip().replace("\\", "/").lstrip("/")
+        for fn in (file_names or [])
+        if str(fn or "").strip()
+    }
+    norm_folders = {
+        str(fd or "").strip().replace("\\", "/").strip("/")
+        for fd in (folders or [])
+        if str(fd or "").strip()
+    }
+    if not norm_files and not norm_folders:
+        return {"removed_count": 0, "removed_source_ids": [], "removed_post_urls": [], "removed_files": []}
+
+    removed_source_ids: List[str] = []
+    removed_post_urls: List[str] = []
+    removed_files: List[str] = []
+    removed_keys: List[str] = []
+
+    with _LOCK:
+        reg = load_lifecycle_registry(registry_path, sync_db=sync_db)
+        items = reg.get("items") or {}
+        for k, rec in list(items.items()):
+            rec_fn = str(rec.get("file_name") or "").strip().replace("\\", "/").lstrip("/")
+            rec_dir = rec_fn.rsplit("/", 1)[0] if "/" in rec_fn else ""
+            matched = False
+            if rec_fn and rec_fn in norm_files:
+                matched = True
+            elif rec_dir and rec_dir in norm_folders:
+                matched = True
+            elif rec_fn and any(rec_fn.startswith(fd + "/") for fd in norm_folders):
+                matched = True
+            if matched:
+                removed_keys.append(k)
+                if rec_fn:
+                    removed_files.append(rec_fn)
+                sid = str(rec.get("source_post_id") or "").strip()
+                if sid:
+                    removed_source_ids.append(sid)
+                purl = str(rec.get("post_url") or "").strip()
+                if purl:
+                    removed_post_urls.append(purl)
+
+        if removed_keys:
+            for k in removed_keys:
+                items.pop(k, None)
+            reg["items"] = items
+            save_lifecycle_registry(reg, registry_path, sync_db=sync_db)
+
+    return {
+        "removed_count": len(removed_keys),
+        "removed_source_ids": list(dict.fromkeys(removed_source_ids)),
+        "removed_post_urls": list(dict.fromkeys(removed_post_urls)),
+        "removed_files": list(dict.fromkeys(removed_files)),
+    }
+
+
 def find_duplicate_match(
     *,
     source_post_id: str = "",

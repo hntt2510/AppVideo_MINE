@@ -1045,3 +1045,130 @@ def migrate_legacy_videos_to_vaults(
                     pass
 
     return {"moved": len(moved_items), "items": moved_items, "errors": errors}
+
+
+def delete_vault_video(
+    final_dir: Path | str,
+    *,
+    rel_video: str = "",
+    folder: str = "",
+    unlock_dedup: bool = True,
+    sync_db: bool = True,
+    registry_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Safely delete a vault video (folder + files + published_registry + lifecycle) so it never pushes to Drive."""
+    final_resolved = Path(final_dir).resolve()
+    clean_rel = str(rel_video or "").strip().replace("\\", "/").lstrip("/")
+    clean_folder = str(folder or "").strip().replace("\\", "/").strip("/")
+
+    if ".." in clean_rel.split("/") or ".." in clean_folder.split("/"):
+        raise ValueError("Đường dẫn xóa video không hợp lệ.")
+
+    source_post_ids: List[str] = []
+    post_urls: List[str] = []
+    deleted_local = False
+
+    def _is_safe_child(p: Path) -> bool:
+        try:
+            rp = p.resolve()
+            return rp != final_resolved and os.path.commonpath([str(final_resolved), str(rp)]) == str(final_resolved)
+        except Exception:
+            return False
+
+    # Never delete top-level vault folders (`reup`, `threads`) or profile root (`reup/<slug>`)
+    def _is_video_leaf_dir(p: Path) -> bool:
+        if not _is_safe_child(p) or not p.is_dir():
+            return False
+        rel_parts = p.resolve().relative_to(final_resolved).parts
+        if len(rel_parts) == 1 and rel_parts[0] not in VALID_VAULTS:
+            return True  # legacy output/final/<video_folder>
+        if len(rel_parts) >= 3 and rel_parts[0] in VALID_VAULTS:
+            return True  # output/final/<vault>/<profile>/<video_folder>
+        return False
+
+    candidate_dir: Optional[Path] = None
+    if clean_folder:
+        cand = final_resolved / clean_folder
+        if _is_video_leaf_dir(cand):
+            candidate_dir = cand
+    if candidate_dir is None and clean_rel and "/" in clean_rel:
+        cand = (final_resolved / clean_rel).parent
+        if _is_video_leaf_dir(cand):
+            candidate_dir = cand
+            if not clean_folder:
+                clean_folder = cand.resolve().relative_to(final_resolved).as_posix()
+
+    if candidate_dir is not None and candidate_dir.is_dir():
+        meta_p = candidate_dir / "meta.json"
+        if meta_p.is_file():
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8"))
+                for key in ("creator_video_key", "source_post_id"):
+                    v = str(m.get(key) or "").strip()
+                    if v:
+                        source_post_ids.append(v)
+                pu = str(m.get("post_url") or m.get("source_url") or "").strip()
+                if pu:
+                    post_urls.append(pu)
+            except Exception:
+                pass
+        shutil.rmtree(candidate_dir)
+        deleted_local = True
+    elif clean_rel:
+        vid_file = final_resolved / clean_rel
+        if _is_safe_child(vid_file) and vid_file.is_file():
+            vid_file.unlink()
+            deleted_local = True
+            for sib_name in (f"{vid_file.stem}_caption.txt", f"{vid_file.stem}_thumbnail.jpg"):
+                sib = vid_file.with_name(sib_name)
+                if _is_safe_child(sib) and sib.is_file():
+                    try:
+                        sib.unlink()
+                    except OSError:
+                        pass
+
+    # Purge matching entries from published_registry.json so no stale Drive sync target remains
+    pub_reg_path = final_resolved.parent / "published_registry.json"
+    if pub_reg_path.is_file():
+        try:
+            pub_data = json.loads(pub_reg_path.read_text(encoding="utf-8"))
+            if isinstance(pub_data, dict):
+                pub_changed = False
+                for reg_key in list(pub_data.keys()):
+                    rk_norm = str(reg_key).replace("\\", "/").lstrip("/")
+                    if (clean_rel and (rk_norm == clean_rel or rk_norm == Path(clean_rel).name)) or (
+                        clean_folder and (rk_norm == clean_folder or rk_norm.startswith(clean_folder + "/"))
+                    ):
+                        pub_data.pop(reg_key, None)
+                        pub_changed = True
+                if pub_changed:
+                    pub_reg_path.write_text(json.dumps(pub_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    removed_lc = 0
+    try:
+        import video_lifecycle_store
+
+        lc_res = video_lifecycle_store.delete_lifecycle_records(
+            [clean_rel] if clean_rel else [],
+            folders=[clean_folder] if clean_folder else [],
+            registry_path=registry_path,
+            sync_db=sync_db,
+        )
+        removed_lc = int(lc_res.get("removed_count") or 0)
+        source_post_ids.extend(lc_res.get("removed_source_ids") or [])
+        post_urls.extend(lc_res.get("removed_post_urls") or [])
+    except Exception:
+        pass
+
+    return {
+        "deleted": bool(deleted_local or removed_lc > 0 or not clean_rel),
+        "deleted_local": deleted_local,
+        "removed_lifecycle": removed_lc,
+        "unlock_dedup": bool(unlock_dedup),
+        "rel_video": clean_rel,
+        "folder": clean_folder,
+        "source_post_ids": list(dict.fromkeys(source_post_ids)),
+        "post_urls": list(dict.fromkeys(post_urls)),
+    }

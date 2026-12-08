@@ -21,7 +21,7 @@ def test_reup_settings_isolated_persistence_and_bounds(tmp_path):
     cfg_path = tmp_path / "reup_settings.json"
     defaults = reup_settings.load_reup_settings(cfg_path)
     assert defaults["voice"] == "capcut:BV075_streaming"
-    assert defaults["subtitle_cover_mode"] == "blur_band"
+    assert defaults["subtitle_cover_mode"] == "feathered_blur"
 
     saved = reup_settings.save_reup_settings(
         {

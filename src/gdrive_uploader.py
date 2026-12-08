@@ -295,6 +295,8 @@ def upload_studio_video_to_drive(
     delete_local: bool = False,
 ) -> Dict[str, Any]:
     safe_name, file_path = resolve_safe_studio_mp4(final_dir, file_name)
+    if not file_path.is_file() or file_path.stat().st_size <= 0:
+        raise FileNotFoundError(f"Video '{safe_name}' đã bị xóa hoặc file rỗng, bỏ qua upload Drive.")
     meta = probe_video_metadata(file_path)
 
     tok_resp = requests.get(
@@ -481,6 +483,12 @@ def maybe_auto_upload_rendered_video(
     log_fn=None,
 ) -> Optional[Dict[str, Any]]:
     if not file_name:
+        return None
+    try:
+        _sn, _target_p = resolve_safe_studio_mp4(final_dir, file_name)
+        if not _target_p.is_file() or _target_p.stat().st_size <= 0:
+            return None
+    except Exception:
         return None
     prefs = load_drive_prefs(final_dir)
     if not prefs.get("auto_upload"):

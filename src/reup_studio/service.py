@@ -629,8 +629,11 @@ def run_render_stage(
         layout_boxes: list[Dict[str, Any]] = []
         if eff_mask_mode == "manual":
             manual_boxes = [b for b in (job.get("manual_mask_boxes") or []) if isinstance(b, dict)]
+            prof_boxes = [b for b in (cfg.get("manual_mask_boxes") or []) if isinstance(b, dict)]
             if manual_boxes:
                 render_boxes = manual_boxes
+            elif prof_boxes:
+                render_boxes = prof_boxes
             else:
                 render_boxes = [{
                     "x_percent": float(cfg.get("mask_x_percent", 0.04)),
@@ -716,6 +719,8 @@ def run_render_stage(
             play_res_y=out_h,
             margin_l=int(sub_layout["margin_l"]),
             margin_r=int(sub_layout["margin_r"]),
+            subtitle_display_mode=str(cfg.get("subtitle_display_mode") or "progressive_1line"),
+            subtitle_max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 30),
         )
 
         profile_slug = str(job.get("profile_slug") or "default").strip() or "default"
@@ -750,10 +755,12 @@ def run_render_stage(
             anti_reup=bool(cfg.get("anti_reup", True)),
             mirror_video=bool(cfg.get("mirror_video", False)),
             duration_sec=dur_sec,
-            subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "blur_band")),
+            subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "feathered_blur")),
             mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
             mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
             mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
+            mask_blur_strength=int(cfg.get("mask_blur_strength", 14)),
+            mask_feather_px=int(cfg.get("mask_feather_px", 32)),
             mask_boxes=render_boxes,
             zoom_percent=int(cfg.get("zoom_percent", 102)),
             meme_inserts=meme_inserts,
@@ -761,7 +768,7 @@ def run_render_stage(
             logo_opacity=float(cfg.get("logo_opacity", 0.8)),
         )
 
-        # Save caption.txt, AI 9:16 thumbnail.jpg, meta.json inside the job folder
+        # Save caption.txt, clean cover thumbnail.jpg (yellow_pill by default), meta.json inside the job folder
         try:
             cap_main = str(job.get("caption") or "").strip()
             tags_txt = str(job.get("hashtags") or "").strip()
@@ -770,16 +777,30 @@ def run_render_stage(
                 cf.write(cap_txt)
             thumb_jpg = os.path.join(video_folder, "thumbnail.jpg")
             thumb_meta = {}
+            cover_style = str(cfg.get("cover_style") or "yellow_pill").lower()
             try:
-                import thumbnail_ai
-                seg_texts = [str(s.get("vi") or s.get("text") or "").strip() for s in (enriched_segs or []) if str(s.get("vi") or s.get("text") or "").strip()]
-                story_summary = str(job.get("title") or "").strip() or cap_txt or " ".join(seg_texts[:4])
-                thumb_meta = thumbnail_ai.generate_gemini_thumbnail(
-                    story_summary,
-                    thumb_jpg,
-                    comments=seg_texts[:4],
-                    video_path=out_mp4,
-                )
+                if cover_style == "gemini_ai":
+                    import thumbnail_ai
+                    seg_texts = [str(s.get("vi") or s.get("text") or "").strip() for s in (enriched_segs or []) if str(s.get("vi") or s.get("text") or "").strip()]
+                    story_summary = str(job.get("title") or "").strip() or cap_txt or " ".join(seg_texts[:4])
+                    thumb_meta = thumbnail_ai.generate_gemini_thumbnail(
+                        story_summary,
+                        thumb_jpg,
+                        comments=seg_texts[:4],
+                        video_path=out_mp4,
+                    )
+                else:
+                    import reup_cover
+                    thumb_meta = reup_cover.generate_reup_cover(
+                        out_mp4,
+                        str(job.get("title") or "").strip() or cap_txt,
+                        thumb_jpg,
+                        cover_style=cover_style,
+                        label_position=str(cfg.get("cover_label_position") or "upper"),
+                        label_bg_color=str(cfg.get("cover_label_bg_color") or "#FFE135"),
+                        ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
+                        duration_sec=float(dur_sec or 0.0),
+                    )
             except Exception:
                 subprocess.run([
                     reup_pipeline.get_ffmpeg_exe(), "-y", "-ss", "1.0", "-i", out_mp4,
@@ -794,6 +815,8 @@ def run_render_stage(
                     "profile_slug": profile_slug,
                     "profile_name": profile_name or ("Reup Chung" if profile_slug == "default" else profile_slug),
                     "creator_name": str(job.get("creator_name") or ""),
+                    "creator_video_key": str(job.get("creator_video_key") or ""),
+                    "source_url": str(job.get("source_url") or ""),
                     "title": str(job.get("title") or job_id),
                     "duration_sec": round(float(dur_sec or 0.0), 2),
                     "video_file": mp4_filename,
