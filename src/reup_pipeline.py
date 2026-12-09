@@ -2108,10 +2108,17 @@ def _split_single_line_chunks(
     if cur:
         chunks.append(" ".join(cur))
 
-    # Avoid an orphan single-word tail by merging/rebalancing with previous chunk when reasonable
-    if len(chunks) >= 2 and len(chunks[-1].split()) == 1 and len(chunks[-2]) + 1 + len(chunks[-1]) <= limit + 5:
-        chunks[-2] = f"{chunks[-2]} {chunks[-1]}"
-        chunks.pop()
+    # Avoid an orphan single-word tail by merging into previous chunk or borrowing its last word
+    if len(chunks) >= 2 and len(chunks[-1].split()) == 1:
+        if len(chunks[-2]) + 1 + len(chunks[-1]) <= limit + 6:
+            chunks[-2] = f"{chunks[-2]} {chunks[-1]}"
+            chunks.pop()
+        else:
+            prev_words = chunks[-2].split()
+            if len(prev_words) >= 3:
+                moved = prev_words.pop()
+                chunks[-2] = " ".join(prev_words)
+                chunks[-1] = f"{moved} {chunks[-1]}"
 
     if len(chunks) == 1:
         return [(chunks[0], s_ms, e_ms)]
@@ -2130,6 +2137,63 @@ def _split_single_line_chunks(
         out.append((c, cursor, max(cursor + 180, c_end)))
         cursor = out[-1][2]
     return out
+
+
+def _build_progressive_1line_events(
+    chunk_text: str,
+    start_ms: int,
+    end_ms: int,
+    *,
+    kinetic_pop: bool = True,
+) -> List[Tuple[int, int, str]]:
+    """Emit centered cumulative word-by-word ASS events synced to TTS (never off-center via alpha placeholders)."""
+    tokens = [tok for tok in str(chunk_text or "").split() if tok]
+    if not tokens:
+        return []
+
+    s_ms = max(0, int(start_ms))
+    e_ms = max(s_ms + 240, int(end_ms))
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if kinetic_pop:
+            dur_ms = e_ms - s_ms
+            t_peak = min(80, max(35, dur_ms // 2))
+            payload = (
+                f"{{\\fscx92\\fscy92\\t(0,{t_peak},0.45,\\fscx108\\fscy108)"
+                f"\\t({t_peak},{max(t_peak + 30, dur_ms)},\\fscx100\\fscy100)}}{tok}"
+            )
+        else:
+            payload = tok
+        return [(s_ms, e_ms, payload)]
+
+    total_ms = e_ms - s_ms
+    weights = [max(2, len(tok)) for tok in tokens]
+    total_w = float(sum(weights))
+    events: List[Tuple[int, int, str]] = []
+    cursor = s_ms
+    for idx in range(len(tokens)):
+        if idx == len(tokens) - 1:
+            t_next = e_ms
+        else:
+            share = int(round(total_ms * (weights[idx] / total_w)))
+            rem_min = 65 * (len(tokens) - 1 - idx)
+            t_next = min(e_ms - rem_min, max(cursor + 65, cursor + share))
+        ev_dur = max(65, t_next - cursor)
+        prefix = " ".join(tokens[:idx])
+        cur_tok = tokens[idx]
+        if kinetic_pop:
+            t_peak = min(75, max(25, ev_dur // 2))
+            t_settle = max(t_peak + 25, min(ev_dur, t_peak + 70))
+            pop_tok = (
+                f"{{\\r\\fscx92\\fscy92\\t(0,{t_peak},0.45,\\fscx108\\fscy108)"
+                f"\\t({t_peak},{t_settle},\\fscx100\\fscy100)}}{cur_tok}"
+            )
+        else:
+            pop_tok = cur_tok
+        text_ev = f"{prefix} {pop_tok}".strip() if prefix else pop_tok
+        events.append((cursor, max(cursor + 60, t_next), text_ev))
+        cursor = events[-1][1]
+    return events
 
 
 def _build_progressive_1line_dialogue(
@@ -2342,7 +2406,9 @@ def write_reup_ass_subtitles(
                 chunks = _split_single_line_chunks(vtxt, s_ms, e_ms, max_chars=max_chars)
                 for chunk_txt, cs_ms, ce_ms in chunks:
                     if dmode == "progressive_1line":
-                        payload = _build_progressive_1line_dialogue(chunk_txt, cs_ms, ce_ms, kinetic_pop=kinetic)
+                        for ev_s, ev_e, ev_txt in _build_progressive_1line_events(chunk_txt, cs_ms, ce_ms, kinetic_pop=kinetic):
+                            events.append(f"Dialogue: 0,{_ms_to_ass_time(ev_s)},{_ms_to_ass_time(ev_e)},Sub,,0,0,0,,{ev_txt}")
+                        continue
                     elif dmode == "karaoke_1line":
                         payload = _build_karaoke_1line_dialogue(chunk_txt, cs_ms, ce_ms)
                     else:
@@ -2712,7 +2778,7 @@ def render_reup_video(
             resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], int, int, int, int]] = []
             size_counts: Dict[Tuple[int, int], int] = {}
             exp_x_pad = min(feather_px, 28)
-            exp_y_pad = min(max(8, feather_px // 2), 20)
+            exp_y_pad = min(max(6, feather_px // 3), 12)
             for box in raw_boxes:
                 bx, by, bw, bh = _compute_subtitle_mask_rect(
                     src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
@@ -3214,6 +3280,7 @@ def run_reup_pipeline(
                 segments=enriched_segs,
                 tracking_mode=str(cfg.get("ocr_tracking_mode") or "dynamic_sub_only"),
                 ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
+                max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
             )
             detected_band = det
             if det.get("detected"):

@@ -340,8 +340,9 @@ def detect_job_ocr(
         ocr_engine=str(ocr_engine or cfg.get("ocr_engine") or "auto"),
         ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
         segments=job.get("segments") or None,
-        tracking_mode=str(cfg.get("ocr_tracking_mode") or "dynamic_sub_only"),
+        tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
         ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
+        max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
     )
     snap = dict(job.get("settings_snapshot") or cfg)
     snap["mask_mode"] = "auto_ocr"
@@ -471,6 +472,7 @@ def run_prepare_stage(
                     segments=segs,
                     tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                     ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
+                    max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
                 )
                 if detected_band.get("detected") and detected_band.get("mask_y_percent") is not None:
                     cfg["mask_y_percent"] = float(detected_band["mask_y_percent"])
@@ -660,6 +662,7 @@ def run_render_stage(
                         segments=enriched_segs,
                         tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                         ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
+                        max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
                     )
                     if det_r.get("detected"):
                         dyn_tracks = list(det_r.get("dynamic_mask_tracks") or [])

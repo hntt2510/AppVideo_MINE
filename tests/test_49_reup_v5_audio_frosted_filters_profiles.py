@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -320,3 +321,68 @@ def test_creator_json_profile_assignment_filters_and_profile_isolation(tmp_path,
     assert r_del["ok"] is True
     assert r_del["deleted_videos"] == 1
     assert r_del["skipped_in_queue"] == 2
+
+
+def test_slim_horizontal_ocr_ignores_vertical_text_and_centers_1line_sub(tmp_path, monkeypatch):
+    from PIL import Image
+    from reup_studio import subtitle_detector
+
+    # Fake extracted sample frames
+    frames = []
+    for i in range(3):
+        fp = tmp_path / f"sub_sample_{i:03d}.jpg"
+        Image.new("RGB", (360, 640), (30, 30, 30)).save(fp)
+        frames.append(fp)
+
+    monkeypatch.setattr(subtitle_detector, "_extract_sample_frames", lambda *a, **kw: frames)
+    monkeypatch.setattr(subtitle_detector, "_detect_with_easyocr", lambda *a, **kw: None)
+    monkeypatch.setattr(subtitle_detector, "_detect_with_opencv_heuristic", lambda *a, **kw: None)
+    monkeypatch.setattr(subtitle_detector, "_detect_with_pillow_heuristic", lambda *a, **kw: None)
+
+    # Frame 1 returns vertical floating text ("最后一滴", width=0.08, height=0.26)
+    # Frame 2 returns oversized lower box (y=0.50, height=0.21) covering upper subject + bottom sub
+    calls = {"n": 0}
+
+    def _fake_gem(_sheet):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "detected": True,
+                "source": "gemini_vision_ocr",
+                "mask_boxes": [{"x_percent": 0.20, "y_percent": 0.30, "width_percent": 0.08, "height_percent": 0.26, "region": "mid_text", "confidence": 0.9}],
+            }
+        return {
+            "detected": True,
+            "source": "gemini_vision_ocr",
+            "mask_boxes": [{"x_percent": 0.14, "y_percent": 0.50, "width_percent": 0.72, "height_percent": 0.21, "region": "bottom_sub", "confidence": 0.95}],
+        }
+
+    monkeypatch.setattr(subtitle_detector, "_detect_with_gemini_vision", _fake_gem)
+
+    det = subtitle_detector.detect_subtitle_band(
+        str(frames[0]),
+        str(tmp_path),
+        ffmpeg_exe="ffmpeg",
+        tracking_mode="static_sub_only",
+        use_gemini=True,
+        use_easyocr=True,
+        max_sub_height_percent=0.115,
+    )
+    assert det["detected"] is True
+    assert det["mask_height_percent"] == 0.115
+    # Kept bottom edge (0.50 + 0.21 = 0.71) and trimmed upward -> y = 0.71 - 0.115 = 0.595
+    assert det["mask_y_percent"] == 0.595
+
+    # Orphan single-word tail ("nữa,") must rebalance cleanly
+    chunks = reup_pipeline._split_single_line_chunks("Đây là mẹo vặt cuộc sống siêu đỉnh mà ai cũng nên biết luôn nhé nữa,", 0, 4000, max_chars=26)
+    assert len(chunks) >= 2
+    assert all(len(txt.split()) >= 2 for txt, _, _ in chunks), f"Unexpected 1-word orphan chunk in {chunks}"
+    # Cumulative progressive events never use \alpha&HFF&
+    evs = reup_pipeline._build_progressive_1line_events("mẹo vặt siêu đỉnh", 0, 2000, kinetic_pop=True)
+    assert [re.sub(r"\{[^}]*\}", "", txt).strip() for _, _, txt in evs] == [
+        "mẹo",
+        "mẹo vặt",
+        "mẹo vặt siêu",
+        "mẹo vặt siêu đỉnh",
+    ]
+

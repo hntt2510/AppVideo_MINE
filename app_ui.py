@@ -1675,9 +1675,13 @@ HTML_TEMPLATE = """
                 <label class="block opacity-70 mb-1">Độ tan viền mềm (px)</label>
                 <input v-model.number="reupSettings.mask_feather_px" type="number" step="2" min="6" max="96" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
-              <div v-if="reupSettings.subtitle_cover_mode === 'frosted_white'" class="col-span-2">
+              <div v-if="reupSettings.subtitle_cover_mode === 'frosted_white'">
                 <label class="block opacity-70 mb-1">Độ trắng sương (0.10 - 0.70)</label>
                 <input v-model.number="reupSettings.mask_frost_opacity" type="number" step="0.02" min="0.10" max="0.70" class="w-full glass-input rounded-lg px-2.5 py-1.5">
+              </div>
+              <div>
+                <label class="block opacity-70 mb-1" title="Giới hạn chiều cao tối đa dải OCR để chỉ che gọn 1 dòng sub Trung">Cao tối đa OCR (0.07 - 0.22)</label>
+                <input v-model.number="reupSettings.mask_max_height_percent" type="number" step="0.005" min="0.07" max="0.22" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
               <div>
                 <label class="block opacity-70 mb-1">Kiểu hiển thị Sub Việt</label>
@@ -8834,7 +8838,8 @@ HTML_TEMPLATE = """
             mask_x_percent: 0.04,
             mask_width_percent: 0.92,
             mask_y_percent: 0.72,
-            mask_height_percent: 0.14,
+            mask_height_percent: 0.10,
+            mask_max_height_percent: 0.115,
             mask_bg_opacity: 0.75,
             manual_mask_boxes: [],
             auto_sync_manual_mask_to_settings: true,

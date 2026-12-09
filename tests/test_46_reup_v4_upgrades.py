@@ -140,15 +140,17 @@ def test_progressive_1line_subtitles_split_and_reveal(tmp_path):
     txt = ass_path.read_text(encoding="utf-8")
     assert "WrapStyle: 2" in txt
     sub_lines = [ln for ln in txt.splitlines() if ln.startswith("Dialogue: 0,")]
-    assert len(sub_lines) >= 3, f"Expected sentence split into >=3 single-line dialogues, got {len(sub_lines)}"
-    # No multi-line break \N inside any 1-line dialogue, and progressive alpha tags exist
+    assert len(sub_lines) >= 6, f"Expected cumulative centered 1-line dialogue events, got {len(sub_lines)}"
+    # No multi-line break \N and NO off-center hidden alpha&HFF& placeholders
     assert all("\\N" not in ln for ln in sub_lines)
-    assert any("\\alpha&HFF&" in ln and "\\alpha&H00&" in ln for ln in sub_lines)
-    # Plain stripped chunk length stays close to 1-line limit
+    assert all("\\alpha&HFF&" not in ln for ln in sub_lines)
+    # Plain stripped chunk length stays close to 1-line limit, and final chunk has >=2 words (no 1-word orphan)
     for ln in sub_lines:
         payload = ln.split(",", 9)[-1]
         plain = re.sub(r"\{[^}]*\}", "", payload).strip()
         assert len(plain) <= 34
+    chunks = reup_pipeline._split_single_line_chunks(segs[0]["vi_text"], 0, 4200, max_chars=28)
+    assert all(len(c[0].split()) >= 2 for c in chunks)
 
 
 def test_feathered_blur_ffmpeg_render_and_yellow_pill_cover(tmp_path):

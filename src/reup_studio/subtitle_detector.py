@@ -122,8 +122,22 @@ def _is_corner_watermark(box: Dict[str, Any]) -> bool:
     return False
 
 
+def _is_vertical_or_decorative_box(box: Dict[str, Any]) -> bool:
+    """Detect tall/vertical stacked text (e.g. floating vertical captions along objects) or non-subtitle graphics."""
+    try:
+        w = float(box.get("width_percent") or 0.0)
+        h = float(box.get("height_percent") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if h > max(0.05, w * 1.05):
+        return True
+    if w < 0.22 and h > 0.14:
+        return True
+    return False
+
+
 def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Clamp & pad a detected normalized OCR bounding box dict."""
+    """Clamp & apply tight padding to a detected normalized OCR bounding box dict."""
     try:
         x = float(raw_box.get("x_percent") if raw_box.get("x_percent") is not None else 0.04)
         w = float(raw_box.get("width_percent") if raw_box.get("width_percent") is not None else 0.92)
@@ -141,11 +155,11 @@ def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if h <= 0.015 or h > 0.55 or w <= 0.04 or y < 0.0 or y >= 0.98:
         return None
 
-    # Generous padding so font stroke/shadow edges & multi-line variants never leak
-    x_pad = max(0.0, x - 0.04)
-    y_pad = max(0.0, y - 0.025)
-    w_pad = min(1.0 - x_pad, w + 0.08)
-    h_pad = min(1.0 - y_pad, max(0.08, min(0.42, h + 0.055)))
+    # Tight padding so 1-line subtitle cover never bloats onto the main video subject
+    x_pad = max(0.0, x - 0.03)
+    y_pad = max(0.0, y - 0.012)
+    w_pad = min(1.0 - x_pad, w + 0.06)
+    h_pad = min(1.0 - y_pad, max(0.068, min(0.36, h + 0.024)))
     yc = y_pad + h_pad / 2.0
     default_region = "top_title" if yc < 0.34 else ("mid_text" if yc < 0.56 else "bottom_sub")
     return {
@@ -191,16 +205,17 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
     img_bytes = sheet_path.read_bytes()
     prompt = (
         "Inspect this SINGLE video frame (red ruler ticks on right edge mark Y=10%..90% height; cyan ticks on top mark X=20%,50%,80%).\n"
-        "Act as a precise OCR detector for burned-in subtitles and main caption banners inside THIS SINGLE FRAME.\n"
+        "Act as a precise OCR detector for ONLY horizontal burned-in spoken subtitles inside THIS SINGLE FRAME.\n"
         "IMPORTANT:\n"
-        "- Coordinates (x_percent, y_percent, width_percent, height_percent) MUST be relative to this SINGLE image (0.0 to 1.0).\n"
-        "- Focus on spoken burned-in subtitles (bottom_sub) and large centered title banners (top_title).\n"
-        "- IGNORE small corner channel logos/watermarks (e.g., top-left/top-right station badges) and incidental background signs.\n"
+        "- Coordinates (x_percent, y_percent, width_percent, height_percent) MUST be tight around the glyph bounding box (0.0 to 1.0), typically height_percent=0.04..0.10 in lower half Y=58%..94%.\n"
+        "- Detect ONLY horizontal spoken subtitle lines (`bottom_sub`, wider than tall).\n"
+        "- STRICTLY IGNORE vertical stacked decorative text (characters arranged top-to-bottom along an object), floating product labels, stickers, and corner logos.\n"
+        "- Return TIGHT height around the subtitle line itself — NEVER expand upward into empty video background or the object.\n"
         "Return STRICT JSON only:\n"
         '{"has_text": true, "regions": ['
-        '{"x_percent": 0.08, "y_percent": 0.78, "width_percent": 0.84, "height_percent": 0.11, "region": "bottom_sub", "sample_text": "...", "confidence": 0.92}'
-        '], "has_subtitle": true, "y_top_percent": 0.78, "y_bottom_percent": 0.89, "confidence": 0.92}\n'
-        "If there is NO subtitle or caption overlay, return {\"has_text\": false, \"has_subtitle\": false, \"regions\": [], \"confidence\": 0.8}."
+        '{"x_percent": 0.10, "y_percent": 0.78, "width_percent": 0.80, "height_percent": 0.08, "region": "bottom_sub", "sample_text": "...", "confidence": 0.92}'
+        '], "has_subtitle": true, "y_top_percent": 0.78, "y_bottom_percent": 0.86, "confidence": 0.92}\n'
+        "If there is NO horizontal spoken subtitle line in this frame, return {\"has_text\": false, \"has_subtitle\": false, \"regions\": [], \"confidence\": 0.8}."
     )
 
     for key in keys[:2]:
@@ -780,6 +795,7 @@ def detect_subtitle_band(
     segments: Optional[List[Dict[str, Any]]] = None,
     tracking_mode: str = "auto",
     ignore_watermarks: bool = True,
+    max_sub_height_percent: float = 0.115,
 ) -> Dict[str, Any]:
     """Detect text/subtitle regions and optionally track dynamic subtitles over time."""
     if not video_path or not os.path.exists(video_path):
@@ -793,6 +809,7 @@ def detect_subtitle_band(
             ffmpeg_exe = "ffmpeg"
 
     detect_dir = Path(work_dir) / "sub_detect"
+    detect_dir.mkdir(parents=True, exist_ok=True)
     frames = _extract_sample_frames(video_path, detect_dir, duration_sec=duration_sec, ffmpeg_exe=ffmpeg_exe)
     if not frames:
         return {"detected": False, "source": "no_frames", "mask_boxes": [], "dynamic_mask_tracks": []}
@@ -809,18 +826,31 @@ def detect_subtitle_band(
         discovery = _detect_with_easyocr(frames)
 
     if discovery is None and use_gemini:
-        single_annotated = _annotate_single_frame(frames[min(len(frames) - 1, len(frames) // 2)], detect_dir / "contact_sheet.jpg")
-        if single_annotated is not None:
+        probe_indices = [min(len(frames) - 1, len(frames) // 2)]
+        if tmode in ("static_sub_only", "dynamic_sub_only") and len(frames) >= 3:
+            for alt_idx in (len(frames) // 4, min(len(frames) - 1, (3 * len(frames)) // 4)):
+                if alt_idx not in probe_indices:
+                    probe_indices.append(alt_idx)
+        for p_idx in probe_indices:
+            single_annotated = _annotate_single_frame(frames[p_idx], detect_dir / f"contact_sheet_{p_idx}.jpg")
+            if single_annotated is None:
+                continue
             gem = _detect_with_gemini_vision(single_annotated)
-            if gem is not None:
-                if gem.get("detected"):
-                    gem_boxes = list(gem.get("mask_boxes") or [])
-                    if ignore_watermarks and tmode != "all_text" and use_easyocr and gem_boxes and all(_is_corner_watermark(b) for b in gem_boxes):
-                        discovery = None  # Mid-frame only caught a corner logo; check full sample frames via EasyOCR
-                    else:
-                        discovery = gem
-                elif not use_easyocr:
-                    discovery = gem
+            if gem is not None and gem.get("detected"):
+                gem_boxes = list(gem.get("mask_boxes") or [])
+                if tmode != "all_text":
+                    usable = [
+                        b for b in gem_boxes
+                        if not (ignore_watermarks and _is_corner_watermark(b))
+                        and not _is_vertical_or_decorative_box(b)
+                        and (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.54
+                    ]
+                    if not usable:
+                        continue
+                discovery = gem
+                break
+            elif gem is not None and not use_easyocr and p_idx == probe_indices[-1]:
+                discovery = gem
 
     if discovery is None and eng != "easyocr" and use_easyocr:
         discovery = _detect_with_easyocr(frames)
@@ -850,15 +880,24 @@ def detect_subtitle_band(
                 kept_boxes.append(b)
         raw_boxes = kept_boxes
 
-    # In subtitle-only modes, filter out non-subtitle clutter unless no bottom_sub exists
+    # In subtitle-only modes, keep horizontal spoken subtitles (ignore vertical decorative overlays)
     if tmode in ("dynamic_sub_only", "static_sub_only") and raw_boxes:
-        sub_cands = [
+        horiz_boxes = [b for b in raw_boxes if not _is_vertical_or_decorative_box(b)]
+        raw_boxes = horiz_boxes
+        low_cands = [
             b for b in raw_boxes
-            if str(b.get("region") or "").lower() == "bottom_sub"
-            or (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.48
+            if (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.56
         ]
-        if sub_cands:
-            raw_boxes = sub_cands
+        if low_cands:
+            raw_boxes = low_cands
+        else:
+            sub_cands = [
+                b for b in raw_boxes
+                if str(b.get("region") or "").lower() == "bottom_sub"
+                or (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.48
+            ]
+            if sub_cands:
+                raw_boxes = sub_cands
 
     if not raw_boxes:
         return {
@@ -884,12 +923,32 @@ def detect_subtitle_band(
             use_easyocr=use_easyocr,
         )
 
-    # Summary boxes: collapse dynamic tracks or widen static bottom_sub Union box so wide/short subs stay 100% covered
-    summary_boxes = raw_boxes
-    if tmode == "static_sub_only" and raw_boxes:
+    # Summary boxes: clamp slim 1-line subtitle height [0.072 .. max_sub_height_percent] (trim from top so bottom sub stays covered)
+    max_h = max(0.075, min(0.24, float(max_sub_height_percent or 0.115)))
+    min_h = 0.072
+
+    def _clamp_sub_box_height(box_in: Dict[str, Any]) -> Dict[str, Any]:
+        nb = dict(box_in)
+        if tmode not in ("static_sub_only", "dynamic_sub_only"):
+            return nb
+        by = float(nb.get("y_percent") or 0.0)
+        bh = float(nb.get("height_percent") or min_h)
+        y_bot = min(0.99, by + bh)
+        if bh > max_h:
+            # Undo bottom padding overhang near frame bottom so trimming upward stays over actual glyphs
+            trim_bot = max(by + max_h, y_bot - 0.024) if y_bot > 0.91 else y_bot
+            bh = max_h
+            by = max(0.0, trim_bot - bh)
+        elif bh < min_h:
+            bh = min(min_h, 1.0 - by)
+        nb["y_percent"] = round(by, 3)
+        nb["height_percent"] = round(bh, 3)
+        return nb
+
+    summary_boxes = [_clamp_sub_box_height(b) for b in raw_boxes]
+    if tmode == "static_sub_only" and summary_boxes:
         widened_boxes: List[Dict[str, Any]] = []
-        for b in raw_boxes:
-            nb = dict(b)
+        for nb in summary_boxes:
             reg_l = str(nb.get("region") or "").lower()
             yc = float(nb.get("y_percent") or 0.0) + float(nb.get("height_percent") or 0.0) / 2.0
             if reg_l == "bottom_sub" or yc >= 0.48:
@@ -900,15 +959,20 @@ def detect_subtitle_band(
             widened_boxes.append(nb)
         summary_boxes = widened_boxes
     if dynamic_tracks:
+        dynamic_tracks = [_clamp_sub_box_height(t) for t in dynamic_tracks]
         ex1 = min(float(t["x_percent"]) for t in dynamic_tracks)
         ey1 = min(float(t["y_percent"]) for t in dynamic_tracks)
         ex2 = max(float(t["x_percent"]) + float(t["width_percent"]) for t in dynamic_tracks)
         ey2 = max(float(t["y_percent"]) + float(t["height_percent"]) for t in dynamic_tracks)
+        eh = min(max_h, max(min_h, ey2 - ey1))
+        if (ey2 - ey1) > max_h:
+            trim_ey2 = max(ey1 + max_h, ey2 - 0.024) if ey2 > 0.91 else ey2
+            ey1 = max(0.0, trim_ey2 - max_h)
         summary_boxes = [{
             "x_percent": round(ex1, 3),
             "y_percent": round(ey1, 3),
             "width_percent": round(min(1.0 - ex1, ex2 - ex1), 3),
-            "height_percent": round(min(1.0 - ey1, ey2 - ey1), 3),
+            "height_percent": round(min(1.0 - ey1, eh), 3),
             "region": "bottom_sub",
             "sample_text": dynamic_tracks[0].get("sample_text") or anchor_box.get("sample_text") or "",
             "confidence": round(max(float(t.get("confidence") or 0.8) for t in dynamic_tracks), 2),
