@@ -37,9 +37,10 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "ocr_tracking_mode": "static_sub_only",  # static_sub_only | dynamic_sub_only | all_text
     "mask_ignore_watermarks": True,
     "auto_detect_sub_box": True,
-    "subtitle_cover_mode": "feathered_blur",  # feathered_blur | blur_band | solid_box | none
-    "mask_blur_strength": 14,
+    "subtitle_cover_mode": "frosted_white",  # frosted_white | feathered_blur | blur_band | solid_box | none
+    "mask_blur_strength": 18,
     "mask_feather_px": 32,
+    "mask_frost_opacity": 0.38,
     "mask_x_percent": 0.04,
     "mask_width_percent": 0.92,
     "mask_y_percent": 0.72,
@@ -50,11 +51,12 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "subtitles_enabled": True,
     "subtitle_display_mode": "progressive_1line",  # progressive_1line | karaoke_1line | static_1line | kinetic_2line
     "subtitle_max_chars_per_line": 30,
-    "subtitle_position_mode": "at_old_sub",  # at_old_sub | below_video
+    "subtitle_position_mode": "auto_by_aspect",  # auto_by_aspect | at_old_sub | below_video
     "subtitle_y_percent": 0.76,
     "subtitle_font_size": 58,
     "subtitle_color": "#FFFFFF",
     "subtitle_outline_color": "#000000",
+    "video_title_mode": "off",  # off | first_3s | always
     # 3b. Ảnh bìa (Cover Thumbnail)
     "cover_style": "yellow_pill",  # yellow_pill | raw_frame | gemini_ai
     "cover_label_position": "upper",  # upper | center | lower_mid
@@ -77,7 +79,7 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     # 6. Hàng đợi đa luồng & Phân kho theo Profile
     "max_workers": 2,
     "default_profile_slug": "default",
-    "auto_profile_by_creator": True,
+    "auto_profile_by_creator": False,
 }
 
 
@@ -119,17 +121,20 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     merged["mask_y_percent"] = max(0.0, min(float(merged["mask_y_percent"]), 0.92))
     merged["mask_height_percent"] = max(0.04, min(float(merged["mask_height_percent"]), 0.45))
     merged["mask_bg_opacity"] = max(0.0, min(float(merged["mask_bg_opacity"]), 1.0))
-    merged["mask_blur_strength"] = max(4, min(int(merged.get("mask_blur_strength") or 14), 35))
+    merged["mask_frost_opacity"] = max(0.10, min(float(merged.get("mask_frost_opacity") or 0.38), 0.70))
+    merged["mask_blur_strength"] = max(4, min(int(merged.get("mask_blur_strength") or 18), 35))
     merged["mask_feather_px"] = max(6, min(int(merged.get("mask_feather_px") or 32), 96))
-    if merged.get("subtitle_cover_mode") not in ("feathered_blur", "blur_band", "solid_box", "none"):
-        merged["subtitle_cover_mode"] = "feathered_blur"
+    if merged.get("subtitle_cover_mode") not in ("frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
+        merged["subtitle_cover_mode"] = "frosted_white"
     merged["subtitle_y_percent"] = max(0.05, min(float(merged["subtitle_y_percent"]), 0.95))
     merged["subtitle_font_size"] = max(24, min(int(merged["subtitle_font_size"]), 120))
     if merged.get("subtitle_display_mode") not in ("progressive_1line", "karaoke_1line", "static_1line", "kinetic_2line"):
         merged["subtitle_display_mode"] = "progressive_1line"
     merged["subtitle_max_chars_per_line"] = max(18, min(int(merged.get("subtitle_max_chars_per_line") or 30), 44))
-    if merged.get("subtitle_position_mode") not in ("at_old_sub", "below_video"):
-        merged["subtitle_position_mode"] = "at_old_sub"
+    if merged.get("subtitle_position_mode") not in ("auto_by_aspect", "at_old_sub", "below_video"):
+        merged["subtitle_position_mode"] = "auto_by_aspect"
+    if merged.get("video_title_mode") not in ("off", "first_3s", "always"):
+        merged["video_title_mode"] = "off"
     merged["zoom_percent"] = max(100, min(int(merged["zoom_percent"]), 125))
     merged["logo_opacity"] = max(0.1, min(float(merged["logo_opacity"]), 1.0))
     merged["max_workers"] = max(1, min(int(merged.get("max_workers") or 2), 3))

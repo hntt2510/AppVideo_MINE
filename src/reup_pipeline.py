@@ -2288,6 +2288,7 @@ def write_reup_ass_subtitles(
     kinetic: bool = True,
     subtitle_display_mode: str = "progressive_1line",
     subtitle_max_chars_per_line: int = 30,
+    video_title_mode: str = "off",
 ) -> str:
     """Xuất file phụ đề ASS sắc nét, tùy biến vị trí/cỡ chữ/màu/căn lề theo Reup Settings."""
     prim = _hex_to_ass_color(subtitle_color, "&H00FFFFFF")
@@ -2321,10 +2322,14 @@ def write_reup_ass_subtitles(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     events = []
-    if video_title:
+    t_mode = str(video_title_mode or "off").strip().lower()
+    if t_mode not in ("off", "first_3s", "always"):
+        t_mode = "off"
+    if video_title and t_mode != "off":
         total_end = max((s["end_ms"] for s in segments), default=15000) + 500
+        title_end_ms = min(total_end, 3000) if t_mode == "first_3s" else total_end
         safe_title = _wrap_2_lines(video_title.upper(), 28)
-        events.append(f"Dialogue: 1,0:00:00.00,{_ms_to_ass_time(total_end)},Title,,0,0,0,,{safe_title}")
+        events.append(f"Dialogue: 1,0:00:00.00,{_ms_to_ass_time(title_end_ms)},Title,,0,0,0,,{safe_title}")
 
     if subtitles_enabled:
         for s in segments:
@@ -2451,7 +2456,7 @@ def compute_effective_subtitle_layout(
     frame_mode: str = "blur_bg",
     crop_ratio: float = 1.0,
     *,
-    subtitle_position_mode: str = "at_old_sub",
+    subtitle_position_mode: str = "auto_by_aspect",
     subtitle_y_percent: float = 0.76,
     mask_boxes: Optional[List[Dict[str, Any]]] = None,
     mask_y_percent: float = 0.72,
@@ -2462,13 +2467,23 @@ def compute_effective_subtitle_layout(
 ) -> Dict[str, Any]:
     """Compute final ASS `subtitle_y_percent`, `margin_l`, `margin_r` on the output canvas.
 
+    - `auto_by_aspect`: Places subtitles below foreground video on landscape/square `blur_bg` videos,
+      and directly over the masked subtitle band on vertical/full-bleed videos.
     - `at_old_sub`: Centers new Vietnamese subtitles directly over the bottom-most masked band.
     - `below_video`: Keeps mask boxes on top of original video text, placing new subtitles cleanly below
       the foreground video area (or using user's `subtitle_y_percent` if already below the video).
     """
-    pos_mode = str(subtitle_position_mode or "at_old_sub").strip().lower()
-    if pos_mode not in ("at_old_sub", "below_video"):
-        pos_mode = "at_old_sub"
+    pos_mode = str(subtitle_position_mode or "auto_by_aspect").strip().lower()
+    if pos_mode not in ("auto_by_aspect", "at_old_sub", "below_video"):
+        pos_mode = "auto_by_aspect"
+    if pos_mode == "auto_by_aspect":
+        _, fg_y0, _, fg_h = compute_canvas_layout(src_w, src_h, out_w, out_h, frame_mode)
+        fg_bottom_pct = (fg_y0 + fg_h) / float(out_h or 1920)
+        is_landscape_or_boxed = (
+            frame_mode not in ("fill_crop", "crop_fill", "ratio_4x5")
+            and ((src_w > src_h * 1.05) or fg_bottom_pct < 0.86)
+        )
+        pos_mode = "below_video" if is_landscape_or_boxed else "at_old_sub"
 
     if pos_mode == "at_old_sub":
         valid_boxes = [
@@ -2520,7 +2535,7 @@ def compute_effective_subtitle_layout(
     fg_bottom_pct = min(0.92, (fg_y0 + fg_h) / float(out_h))
     req_y = float(subtitle_y_percent if subtitle_y_percent is not None else 0.78)
     if frame_mode not in ("fill_crop", "crop_fill", "ratio_4x5") and fg_bottom_pct < 0.86:
-        eff_y = max(fg_bottom_pct + 0.04, min(0.93, req_y))
+        eff_y = max(fg_bottom_pct + 0.045, min(0.92, req_y))
     else:
         eff_y = max(0.10, min(0.94, req_y))
     return {"subtitle_y_percent": round(eff_y, 3), "margin_l": 60, "margin_r": 60, "mode": "below_video"}
@@ -2562,12 +2577,13 @@ def render_reup_video(
     mirror_video: bool = False,
     duration_sec: float = 0.0,
     *,
-    subtitle_cover_mode: str = "feathered_blur",
+    subtitle_cover_mode: str = "frosted_white",
     mask_y_percent: float = 0.76,
     mask_height_percent: float = 0.18,
     mask_bg_opacity: float = 0.75,
-    mask_blur_strength: int = 14,
+    mask_blur_strength: int = 18,
     mask_feather_px: int = 32,
+    mask_frost_opacity: float = 0.38,
     mask_boxes: Optional[List[Dict]] = None,
     zoom_percent: int = 102,
     meme_inserts: Optional[List[Dict]] = None,
@@ -2577,7 +2593,7 @@ def render_reup_video(
     """
     Render video Reup (9:16 1080x1920 hoặc 4:5 1080x1350 @ 30fps):
     - Hỗ trợ nền mờ / fill crop / 4:5 + zoom anti-reup + mirror
-    - Che phụ đề cũ (feathered_blur / blur_band / solid_box / none) theo tọa độ ánh xạ đúng vùng video gốc
+    - Che phụ đề cũ (frosted_white / feathered_blur / blur_band / solid_box / none) theo tọa độ ánh xạ đúng vùng video gốc
     - Burn phụ đề ASS mới + chèn Meme overlay + Logo tùy chọn
     """
     ffmpeg_exe = get_ffmpeg_exe()
@@ -2630,10 +2646,10 @@ def render_reup_video(
         filters.append(f"{cur}{','.join(anti_ops)}[anti_v]")
         cur = "[anti_v]"
 
-    # 3. Che chữ / phụ đề cũ (hỗ trợ feathered_blur mềm viền, blur_band, solid_box; cả động lẫn tĩnh)
-    cover_mode = (subtitle_cover_mode or "feathered_blur").lower()
-    if cover_mode not in ("feathered_blur", "blur_band", "solid_box", "none"):
-        cover_mode = "feathered_blur"
+    # 3. Che chữ / phụ đề cũ (hỗ trợ frosted_white mờ trắng sương, feathered_blur, blur_band, solid_box)
+    cover_mode = (subtitle_cover_mode or "frosted_white").lower()
+    if cover_mode not in ("frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
+        cover_mode = "frosted_white"
     if mask_old_sub and cover_mode != "none":
         raw_boxes = [
             b for b in (mask_boxes or [])
@@ -2667,18 +2683,26 @@ def render_reup_video(
                 out_lbl = f"[masked_v_{idx_b}]"
                 filters.append(f"{cur}drawbox=x={band_x}:y={band_y}:w={band_w}:h={band_h}:color=black@{op:.2f}:t=fill{en_part}{out_lbl}")
                 cur = out_lbl
-        elif cover_mode == "feathered_blur":
+        elif cover_mode in ("frosted_white", "feathered_blur"):
             n_boxes = len(raw_boxes)
-            blur_strength = max(4, min(int(mask_blur_strength or 14), 35))
+            blur_strength = max(4, min(int(mask_blur_strength or 18), 35))
             feather_px = max(6, min(int(mask_feather_px or 32), 96))
-            sigma = max(4.0, min(26.0, blur_strength * 0.72))
+            sigma = max(5.5, min(28.0, blur_strength * (0.85 if cover_mode == "frosted_white" else 0.72)))
+            low_h = max(320, int(round(out_h / 4)))
 
             filters.append(f"{cur}split=2[cur_unblurred][cur_for_blur]")
             blur_out_lbl = "[fb_0]" if n_boxes == 1 else "[full_blur_src]"
-            # Preserve natural luminance/hue (no eq=-0.22 darkening) so feathered edges blend invisibly
-            filters.append(
-                f"[cur_for_blur]scale=270:480,gblur=sigma={sigma:.1f},scale={out_w}:{out_h}:flags=bicubic{blur_out_lbl}"
-            )
+            blur_chain = f"[cur_for_blur]scale=270:{low_h},gblur=sigma={sigma:.1f},scale={out_w}:{out_h}:flags=bicubic"
+            if cover_mode == "frosted_white":
+                frost_op = max(0.10, min(float(mask_frost_opacity or 0.38), 0.70))
+                keep = max(0.20, 1.0 - frost_op)
+                add_w = min(230.0, 255.0 * frost_op)
+                sat_keep = max(0.25, 1.0 - frost_op * 1.1)
+                blur_chain += (
+                    f",eq=saturation={sat_keep:.2f}:contrast=0.90,"
+                    f"format=rgb24,lutrgb=r='val*{keep:.3f}+{add_w:.1f}':g='val*{keep:.3f}+{add_w:.1f}':b='val*{keep:.3f}+{add_w:.1f}'"
+                )
+            filters.append(f"{blur_chain}{blur_out_lbl}")
             if n_boxes > 1:
                 fb_outs = "".join(f"[fb_{i}]" for i in range(n_boxes))
                 filters.append(f"[full_blur_src]split={n_boxes}{fb_outs}")
@@ -3030,7 +3054,7 @@ def run_reup_pipeline(
             except Exception:
                 pass
 
-    cfg = rs_mod.merge_with_defaults(reup_settings if reup_settings is not None else rs_mod.load_reup_settings())
+    cfg = rs_mod.merge_with_defaults(reup_settings if reup_settings is not None else rs_mod.load_profile_reup_settings(profile_slug))
     if voice is not None:
         cfg["voice"] = voice
     if rate is not None:
@@ -3235,7 +3259,7 @@ def run_reup_pipeline(
         out_h,
         frame_mode=frame_mode,
         crop_ratio=crop_ratio,
-        subtitle_position_mode=str(cfg.get("subtitle_position_mode") or "at_old_sub"),
+        subtitle_position_mode=str(cfg.get("subtitle_position_mode") or "auto_by_aspect"),
         subtitle_y_percent=float(cfg.get("subtitle_y_percent", 0.76)),
         mask_boxes=layout_boxes,
         mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
@@ -3259,6 +3283,7 @@ def run_reup_pipeline(
         margin_r=int(sub_layout["margin_r"]),
         subtitle_display_mode=str(cfg.get("subtitle_display_mode") or "progressive_1line"),
         subtitle_max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 30),
+        video_title_mode=str(cfg.get("video_title_mode") or "off"),
     )
     if not output_filename:
         p_slug = str(profile_slug or "default").strip() or "default"
@@ -3291,12 +3316,13 @@ def run_reup_pipeline(
         anti_reup=anti_reup,
         mirror_video=mirror_video,
         duration_sec=dur_sec,
-        subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "feathered_blur")),
+        subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
         mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
         mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
         mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
-        mask_blur_strength=int(cfg.get("mask_blur_strength", 14)),
+        mask_blur_strength=int(cfg.get("mask_blur_strength", 18)),
         mask_feather_px=int(cfg.get("mask_feather_px", 32)),
+        mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.38)),
         mask_boxes=render_boxes,
         zoom_percent=int(cfg.get("zoom_percent", 102)),
         meme_inserts=meme_inserts,

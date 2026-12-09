@@ -30,7 +30,7 @@ from reup_studio import subtitle_detector
 def test_reup_v4_settings_defaults_and_clamping(tmp_path):
     cfg_path = tmp_path / "reup_settings.json"
     d = reup_settings.load_reup_settings(cfg_path)
-    assert d["subtitle_cover_mode"] == "feathered_blur"
+    assert d["subtitle_cover_mode"] == "frosted_white"
     assert d["ocr_tracking_mode"] == "static_sub_only"
     assert d["subtitle_display_mode"] == "progressive_1line"
     assert d["cover_style"] == "yellow_pill"

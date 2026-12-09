@@ -226,7 +226,7 @@ def sort_and_filter_videos(
     sort_by: str = "likes_desc",
     filter_status: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Filter evaluated items by status and sort by likes, views, or recency."""
+    """Filter evaluated items by status and sort by likes, views, duration, or recency."""
     list_items = list(items)
     if filter_status and filter_status != "all":
         list_items = [it for it in list_items if it.get("filter_status") == filter_status]
@@ -241,28 +241,64 @@ def sort_and_filter_videos(
         except ValueError:
             return 0.0
 
+    def _likes(it: Dict[str, Any], default: int = -1) -> int:
+        val = it.get("effective_likes") if it.get("effective_likes") is not None else it.get("likes")
+        try:
+            return int(val) if val is not None else default
+        except (TypeError, ValueError):
+            return default
+
+    def _dur(it: Dict[str, Any], default: int = 999999) -> int:
+        val = it.get("duration_seconds")
+        try:
+            return int(val) if val is not None else default
+        except (TypeError, ValueError):
+            return default
+
     key = str(sort_by or "likes_desc").strip().lower()
     if key == "views_desc":
         list_items.sort(
             key=lambda it: (
                 int(it.get("effective_views") if it.get("effective_views") is not None else (it.get("views") or -1)),
-                int(it.get("effective_likes") if it.get("effective_likes") is not None else (it.get("likes") or -1)),
+                _likes(it),
                 _pub_ts(it),
             ),
             reverse=True,
         )
     elif key == "recent_desc":
         list_items.sort(
+            key=lambda it: (_pub_ts(it), _likes(it)),
+            reverse=True,
+        )
+    elif key == "likes_asc":
+        list_items.sort(
             key=lambda it: (
+                1 if _likes(it, -1) < 0 else 0,
+                _likes(it, 0),
                 _pub_ts(it),
-                int(it.get("effective_likes") if it.get("effective_likes") is not None else (it.get("likes") or -1)),
+            ),
+        )
+    elif key == "duration_asc":
+        list_items.sort(
+            key=lambda it: (
+                1 if it.get("duration_seconds") is None else 0,
+                _dur(it, 999999),
+                -_likes(it, 0),
+            ),
+        )
+    elif key == "duration_desc":
+        list_items.sort(
+            key=lambda it: (
+                _dur(it, -1),
+                _likes(it, 0),
+                _pub_ts(it),
             ),
             reverse=True,
         )
     else:
         list_items.sort(
             key=lambda it: (
-                int(it.get("effective_likes") if it.get("effective_likes") is not None else (it.get("likes") or -1)),
+                _likes(it),
                 int(it.get("effective_views") if it.get("effective_views") is not None else (it.get("views") or -1)),
                 _pub_ts(it),
             ),

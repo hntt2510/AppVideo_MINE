@@ -316,7 +316,8 @@ class CreatorReupStore:
                     matched_job_id TEXT,
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL,
-                    raw_json TEXT NOT NULL
+                    raw_json TEXT NOT NULL,
+                    target_profile_slug TEXT DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS creator_reup_jobs (
@@ -373,6 +374,8 @@ class CreatorReupStore:
                     WHERE secondary_video_key IS NOT NULL AND status IN ('queued', 'running', 'completed');
                 """
             )
+            self._ensure_column(conn, "creator_videos", "target_profile_slug", "TEXT DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cv_target_profile ON creator_videos (target_profile_slug)")
 
     def get_state(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._lock, self._connect() as conn:
@@ -757,8 +760,12 @@ class CreatorReupStore:
         filter_overrides: Optional[Dict[str, Any]] = None,
         reference_time: Any = None,
         allow_standalone_manual: bool = False,
+        target_profile_slug: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Parse, correlate strictly with request, evaluate filters, and dedup idempotently."""
+        clean_target_profile = str(target_profile_slug or "").strip()
+        if clean_target_profile in ("all", "auto", "__global__"):
+            clean_target_profile = ""
         if isinstance(raw_payload, (bytes, bytearray)):
             raw_bytes = bytes(raw_payload)
         elif isinstance(raw_payload, str):
@@ -1034,7 +1041,8 @@ class CreatorReupStore:
                                 dedup_status = ?,
                                 matched_job_id = COALESCE(?, matched_job_id),
                                 last_seen_at = ?,
-                                raw_json = ?
+                                raw_json = ?,
+                                target_profile_slug = CASE WHEN ? != '' THEN ? ELSE COALESCE(target_profile_slug, '') END
                             WHERE video_key = ?
                             """,
                             (
@@ -1071,6 +1079,8 @@ class CreatorReupStore:
                                 matched_job_id,
                                 now,
                                 raw_item_json,
+                                clean_target_profile,
+                                clean_target_profile,
                                 existing_video["video_key"],
                             ),
                         )
@@ -1088,12 +1098,12 @@ class CreatorReupStore:
                                 filter_status, passed_filter, age_exception_applied,
                                 exclusion_reasons_json, needs_verification, verification_reasons_json,
                                 applied_filters_json, rights_status, rights_note, rights_updated_at,
-                                dedup_status, matched_job_id, first_seen_at, last_seen_at, raw_json
+                                dedup_status, matched_job_id, first_seen_at, last_seen_at, raw_json, target_profile_slug
                             ) VALUES (
                                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'video', ?, ?,
                                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                                 ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', NULL,
-                                ?, ?, ?, ?, ?
+                                ?, ?, ?, ?, ?, ?
                             )
                             """,
                             (
@@ -1138,6 +1148,7 @@ class CreatorReupStore:
                                 now,
                                 now,
                                 raw_item_json,
+                                clean_target_profile,
                             ),
                         )
                     resolved_key = existing_video["video_key"] if existing_video else vkey
@@ -1328,6 +1339,9 @@ class CreatorReupStore:
         creator_id: Optional[str] = None,
         request_id: Optional[str] = None,
         crawl_id: Optional[str] = None,
+        profile_slug: Optional[str] = None,
+        min_likes: Optional[int] = None,
+        duration_bucket: Optional[str] = None,
         filter_status: Optional[str] = None,
         rights_status: Optional[str] = None,
         dedup_status: Optional[str] = None,
@@ -1336,7 +1350,7 @@ class CreatorReupStore:
         limit: int = 200,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        """Query stored creator videos with SQL filters and engagement/recency sorting."""
+        """Query stored creator videos with SQL filters and engagement/recency/duration sorting."""
         clauses: List[str] = []
         params: List[Any] = []
         if platform and platform != "all":
@@ -1353,6 +1367,28 @@ class CreatorReupStore:
         if crawl_id and crawl_id != "all":
             clauses.append("crawl_id = ?")
             params.append(str(crawl_id).strip())
+        pslug = str(profile_slug or "").strip()
+        if pslug and pslug != "all":
+            if pslug == "unassigned":
+                clauses.append("COALESCE(target_profile_slug, '') = ''")
+            else:
+                clauses.append("target_profile_slug = ?")
+                params.append(pslug)
+        if min_likes is not None:
+            try:
+                ml_val = int(min_likes)
+            except (TypeError, ValueError):
+                ml_val = 0
+            if ml_val > 0:
+                clauses.append("COALESCE(effective_likes, likes, 0) >= ?")
+                params.append(ml_val)
+        dbuck = str(duration_bucket or "").strip().lower()
+        if dbuck == "short":
+            clauses.append("duration_seconds IS NOT NULL AND duration_seconds <= 60")
+        elif dbuck == "medium":
+            clauses.append("duration_seconds IS NOT NULL AND duration_seconds > 60 AND duration_seconds <= 120")
+        elif dbuck == "long":
+            clauses.append("duration_seconds IS NOT NULL AND duration_seconds > 120")
         if rights_status and rights_status != "all":
             clauses.append("rights_status = ?")
             params.append(rights_status)
@@ -1375,7 +1411,7 @@ class CreatorReupStore:
             filter_status=filter_status if filter_status and filter_status != "all" else None,
         )
         start = max(0, int(offset or 0))
-        lim = max(1, min(int(limit or 200), 500))
+        lim = max(1, min(int(limit or 200), 2000))
         return ordered[start : start + lim]
 
     def query_videos_paged(
@@ -1385,6 +1421,9 @@ class CreatorReupStore:
         creator_id: Optional[str] = None,
         request_id: Optional[str] = None,
         crawl_id: Optional[str] = None,
+        profile_slug: Optional[str] = None,
+        min_likes: Optional[int] = None,
+        duration_bucket: Optional[str] = None,
         filter_status: Optional[str] = None,
         rights_status: Optional[str] = None,
         dedup_status: Optional[str] = None,
@@ -1399,12 +1438,15 @@ class CreatorReupStore:
             creator_id=creator_id,
             request_id=request_id,
             crawl_id=crawl_id,
+            profile_slug=profile_slug,
+            min_likes=min_likes,
+            duration_bucket=duration_bucket,
             filter_status=filter_status,
             rights_status=rights_status,
             dedup_status=dedup_status,
             search=search,
             sort_by=sort_by,
-            limit=500,
+            limit=2000,
             offset=0,
         )
         total = len(all_items)
@@ -1421,7 +1463,7 @@ class CreatorReupStore:
         }
 
     def list_facets(self) -> Dict[str, Any]:
-        """Return distinct crawl runs and creators for Warehouse filtering."""
+        """Return distinct crawl runs, profiles, and creators for Warehouse filtering."""
         with self._lock, self._connect() as conn:
             run_rows = conn.execute(
                 """
@@ -1431,6 +1473,7 @@ class CreatorReupStore:
                     MAX(source_platform) AS platform,
                     MAX(creator_name) AS creator_name,
                     MAX(creator_id) AS creator_id,
+                    MAX(COALESCE(target_profile_slug, '')) AS target_profile_slug,
                     MAX(last_seen_at) AS latest_at,
                     COUNT(*) AS video_count,
                     SUM(CASE WHEN rights_status = 'approved_for_reup' THEN 1 ELSE 0 END) AS approved_count
@@ -1454,10 +1497,67 @@ class CreatorReupStore:
                 LIMIT 100
                 """
             ).fetchall()
+            profile_rows = conn.execute(
+                """
+                SELECT
+                    COALESCE(NULLIF(target_profile_slug, ''), 'unassigned') AS profile_slug,
+                    COUNT(*) AS video_count
+                FROM creator_videos
+                GROUP BY profile_slug
+                ORDER BY video_count DESC
+                """
+            ).fetchall()
         return {
             "crawl_runs": [dict(r) for r in run_rows],
             "creators": [dict(r) for r in creator_rows],
+            "profiles": [dict(r) for r in profile_rows],
         }
+
+    def assign_profile_to_crawl(self, crawl_id: str, profile_slug: str) -> int:
+        """Assign or clear `target_profile_slug` across all videos belonging to a crawl run."""
+        cid = str(crawl_id or "").strip()
+        if not cid or cid == "all":
+            return 0
+        pslug = str(profile_slug or "").strip()
+        if pslug in ("all", "auto", "unassigned", "__global__"):
+            pslug = ""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE creator_videos SET target_profile_slug = ? WHERE crawl_id = ? OR request_id = ?",
+                (pslug, cid, cid),
+            )
+            return int(cur.rowcount or 0)
+
+    def delete_crawl_run(self, crawl_id: str) -> Dict[str, int]:
+        """Delete all non-queued videos in a crawl run and clean up raw file metadata."""
+        cid = str(crawl_id or "").strip()
+        if not cid or cid == "all":
+            return {"deleted_videos": 0, "deleted_files": 0, "skipped_in_queue": 0}
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            in_queue = conn.execute(
+                """
+                SELECT COUNT(*) FROM creator_videos
+                WHERE (crawl_id = ? OR request_id = ?) AND dedup_status = 'duplicate_in_queue'
+                """,
+                (cid, cid),
+            ).fetchone()[0]
+            cur_v = conn.execute(
+                """
+                DELETE FROM creator_videos
+                WHERE (crawl_id = ? OR request_id = ?) AND dedup_status != 'duplicate_in_queue'
+                """,
+                (cid, cid),
+            )
+            cur_f = conn.execute(
+                "DELETE FROM creator_raw_files WHERE crawl_id = ? OR request_id = ?",
+                (cid, cid),
+            )
+            return {
+                "deleted_videos": int(cur_v.rowcount or 0),
+                "deleted_files": int(cur_f.rowcount or 0),
+                "skipped_in_queue": int(in_queue or 0),
+            }
 
     def update_video_rights(
         self,

@@ -22,9 +22,9 @@ import secrets
 import time
 import threading
 import webbrowser
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from datetime import datetime
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_file, send_from_directory
 
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR    = os.path.join(BASE_DIR, "src")
@@ -1146,14 +1146,14 @@ HTML_TEMPLATE = """
                             :style="{ left: ((box.x_percent || 0.03) * 100) + '%', width: ((box.width_percent || 0.94) * 100) + '%', top: ((box.y_percent || 0.72) * 100) + '%', height: ((box.height_percent || 0.14) * 100) + '%' }"
                             :title="box.sample_text || ('AI OCR #' + (bIdx + 1))"
                             :class="['absolute pointer-events-none flex items-center justify-center text-[10px] font-bold text-white px-1 text-center',
-                              reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md bg-white/10 border border-dashed border-emerald-300/70' : 'border-2 border-dashed border-emerald-400 bg-emerald-500/20']">
+                              reupSettings.subtitle_cover_mode === 'frosted_white' ? 'rounded-2xl backdrop-blur-md bg-white/40 border border-dashed border-white/80 shadow-[0_0_18px_rgba(255,255,255,0.45)]' : (reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md bg-white/10 border border-dashed border-emerald-300/70' : 'border-2 border-dashed border-emerald-400 bg-emerald-500/20')]">
                             AI OCR {{ box.region || ('#' + (bIdx + 1)) }}
                           </div>
                         </template>
                         <div v-else
                           :style="{ left: ((reupSettings.mask_x_percent || 0.04) * 100) + '%', width: ((reupSettings.mask_width_percent || 0.92) * 100) + '%', top: ((reupSettings.mask_y_percent || 0.72) * 100) + '%', height: ((reupSettings.mask_height_percent || 0.14) * 100) + '%' }"
                           :class="['absolute pointer-events-none flex items-center justify-center text-[10px] font-bold text-white',
-                            reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md bg-white/10 border border-dashed border-emerald-300/70' : 'border-2 border-dashed border-emerald-400 bg-emerald-500/20']">
+                            reupSettings.subtitle_cover_mode === 'frosted_white' ? 'rounded-2xl backdrop-blur-md bg-white/40 border border-dashed border-white/80 shadow-[0_0_18px_rgba(255,255,255,0.45)]' : (reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md bg-white/10 border border-dashed border-emerald-300/70' : 'border-2 border-dashed border-emerald-400 bg-emerald-500/20')]">
                           AI OCR tự che khi render
                         </div>
                       </template>
@@ -1164,7 +1164,7 @@ HTML_TEMPLATE = """
                           @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'move')"
                           :style="{ left: ((mbox.x_percent ?? 0.04) * 100) + '%', width: ((mbox.width_percent ?? 0.92) * 100) + '%', top: ((mbox.y_percent ?? 0.72) * 100) + '%', height: ((mbox.height_percent ?? 0.14) * 100) + '%' }"
                           :class="['reup-manual-mask-box absolute cursor-move select-none flex items-center justify-center group shadow',
-                            reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md border border-rose-300/85 bg-white/10' : 'border-2 border-rose-400 bg-rose-500/25']">
+                            reupSettings.subtitle_cover_mode === 'frosted_white' ? 'rounded-2xl backdrop-blur-md border border-white/85 bg-white/40 shadow-[0_0_18px_rgba(255,255,255,0.45)]' : (reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md border border-rose-300/85 bg-white/10' : 'border-2 border-rose-400 bg-rose-500/25')]">
                           <span class="text-[10px] font-bold text-white bg-black/70 px-1.5 py-0.5 rounded pointer-events-none">
                             ✋ Che #{{ mIdx + 1 }} ({{ Math.round((mbox.width_percent ?? 0.92) * 100) }}%×{{ Math.round((mbox.height_percent ?? 0.14) * 100) }}%)
                           </span>
@@ -1214,10 +1214,12 @@ HTML_TEMPLATE = """
                   <div class="p-2 rounded-lg border border-slate-500/25 space-y-1.5">
                     <div class="font-semibold opacity-85">📍 Vị trí Sub Việt mới:</div>
                     <div class="grid grid-cols-2 gap-1.5">
+                      <button type="button" @click="setReupSubtitlePositionMode('auto_by_aspect')"
+                        :class="['col-span-2 py-1.5 px-2 rounded-lg border font-semibold cursor-pointer transition', (selectedReupJob.subtitle_position_mode || reupSettings.subtitle_position_mode || 'auto_by_aspect') === 'auto_by_aspect' ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80']">✨ Tự động (Dọc đè khung mờ / Ngang dưới video)</button>
                       <button type="button" @click="setReupSubtitlePositionMode('at_old_sub')"
-                        :class="['py-1.5 px-2 rounded-lg border font-semibold cursor-pointer transition', (selectedReupJob.subtitle_position_mode || reupSettings.subtitle_position_mode || 'at_old_sub') === 'at_old_sub' ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80']">📍 Tại vị trí sub cũ</button>
+                        :class="['py-1.5 px-2 rounded-lg border font-semibold cursor-pointer transition', (selectedReupJob.subtitle_position_mode || reupSettings.subtitle_position_mode) === 'at_old_sub' ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80']">📍 Tại vị trí sub cũ</button>
                       <button type="button" @click="setReupSubtitlePositionMode('below_video')"
-                        :class="['py-1.5 px-2 rounded-lg border font-semibold cursor-pointer transition', (selectedReupJob.subtitle_position_mode || reupSettings.subtitle_position_mode || 'at_old_sub') === 'below_video' ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80']">⬇️ Ở dưới video</button>
+                        :class="['py-1.5 px-2 rounded-lg border font-semibold cursor-pointer transition', (selectedReupJob.subtitle_position_mode || reupSettings.subtitle_position_mode) === 'below_video' ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80']">⬇️ Ở dưới video</button>
                     </div>
                   </div>
 
@@ -1475,7 +1477,18 @@ HTML_TEMPLATE = """
         <!-- Thanh chọn Profile cấu hình riêng -->
         <div class="p-3.5 rounded-xl border border-[#789575]/40 bg-[#789575]/10 space-y-2.5 text-xs">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="font-bold">🎯 Đang cài đặt cho Profile:</div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-bold">🎯 Đang cài đặt cho Profile:</span>
+              <span v-if="activeReupSettingsProfile === '__global__'" class="px-2 py-0.5 rounded-full bg-slate-500/20 text-slate-300 text-[11px] font-semibold">
+                🌐 Mặc định chung (dùng cho Profile chưa tách cấu hình)
+              </span>
+              <span v-else-if="reupCustomizedProfiles.includes(activeReupSettingsProfile)" class="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] font-semibold">
+                ✅ Đang dùng cấu hình riêng độc lập
+              </span>
+              <span v-else class="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[11px] font-semibold">
+                🌐 Đang kế thừa Global — bấm "Lưu Cho Profile" để tách riêng
+              </span>
+            </div>
             <div class="flex flex-wrap items-center gap-2">
               <div v-if="activeReupSettingsProfile !== '__global__'" class="flex items-center gap-1.5">
                 <select v-model="copyFromReupProfile" class="glass-input rounded-lg px-2 py-1 text-[11px]">
@@ -1493,14 +1506,19 @@ HTML_TEMPLATE = """
               :class="['px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition', activeReupSettingsProfile === '__global__' ? 'datta-btn-teal border-transparent' : 'border-slate-500/35 opacity-85 hover:opacity-100']">
               🌐 Mặc định chung (Global)
             </button>
-            <button v-for="rp in (vaultProfiles.reup || [])" :key="'rset-' + rp.slug" type="button" @click="loadReupSettings(rp.slug)"
-              :class="['px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition inline-flex items-center gap-1.5', activeReupSettingsProfile === rp.slug ? 'datta-btn-purple border-transparent' : 'border-slate-500/35 opacity-85 hover:opacity-100']">
-              <span>👤 {{ rp.name }}</span>
-              <span v-if="reupCustomizedProfiles.includes(rp.slug)" class="w-2 h-2 rounded-full bg-emerald-400" title="Đã tùy chỉnh riêng cho Profile này"></span>
-            </button>
+            <div v-for="rp in (vaultProfiles.reup || [])" :key="'rset-' + rp.slug" class="inline-flex items-center rounded-lg overflow-hidden border"
+              :class="activeReupSettingsProfile === rp.slug ? 'border-transparent datta-btn-purple' : 'border-slate-500/35'">
+              <button type="button" @click="loadReupSettings(rp.slug)"
+                :class="['px-3 py-1.5 font-semibold cursor-pointer transition inline-flex items-center gap-1.5', activeReupSettingsProfile === rp.slug ? '' : 'opacity-85 hover:opacity-100']">
+                <span>👤 {{ rp.name }}</span>
+                <span v-if="reupCustomizedProfiles.includes(rp.slug)" class="w-2 h-2 rounded-full bg-emerald-400" title="Đã có cấu hình riêng độc lập"></span>
+              </button>
+              <button v-if="rp.slug !== 'default'" type="button" @click.stop="deleteVaultProfile('reup', rp.slug)"
+                class="px-2 py-1.5 text-[11px] text-rose-300 hover:bg-rose-500/25 cursor-pointer border-l border-slate-500/25" title="Xóa Profile này">×</button>
+            </div>
           </div>
           <div class="text-[11px] opacity-75">
-            Khi chạy Reup theo lô có cả video của Profile A và Profile B, mỗi video sẽ tự động dùng đúng giọng đọc, tone dịch, BGM và cấu hình che sub của Profile đó.
+            Khi bấm Reup video cho từng Page/Profile, hệ thống luôn lấy đúng bộ Voice, Tone, BGM và Khung che của Profile đó — không bao giờ bị ghi đè bởi cấu hình chung.
           </div>
         </div>
 
@@ -1510,9 +1528,19 @@ HTML_TEMPLATE = """
             <div class="grid grid-cols-2 gap-3">
               <div class="col-span-2">
                 <label class="block opacity-70 mb-1">Giọng mặc định</label>
-                <select v-model="reup.voice" class="w-full glass-input rounded-lg px-2.5 py-2">
-                  <option v-for="v in ttsVoices" :key="'reup_' + v.id" :value="v.id">{{ v.name }}</option>
-                </select>
+                <div class="flex items-center gap-1.5">
+                  <select v-model="reup.voice" class="flex-1 min-w-0 glass-input rounded-lg px-2.5 py-2">
+                    <option v-for="v in ttsVoices" :key="'reup_' + v.id" :value="v.id">{{ v.name }}</option>
+                  </select>
+                  <button type="button"
+                    @click="previewVoice(reup.voice, reupSettings.rate || '+15%', 'reup_settings_voice', 'Xin chào cả nhà, hôm nay mình review một mẹo cực đỉnh bảo đảm ai xem xong cũng áp dụng ngay!')"
+                    :class="['px-3 py-2 rounded-lg border font-semibold cursor-pointer transition shrink-0 flex items-center gap-1.5',
+                      previewingVoiceKey === 'reup_settings_voice' ? 'bg-rose-600/85 border-rose-400 text-white' : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25']"
+                    title="Nghe thử giọng đọc theo tốc độ đang cài">
+                    <i :class="previewingVoiceKey === 'reup_settings_voice' ? 'fa-solid fa-stop' : 'fa-solid fa-volume-high'"></i>
+                    <span>{{ previewingVoiceKey === 'reup_settings_voice' ? 'Dừng' : 'Nghe thử' }}</span>
+                  </button>
+                </div>
               </div>
               <div>
                 <label class="block opacity-70 mb-1">Tốc độ nói</label>
@@ -1585,16 +1613,39 @@ HTML_TEMPLATE = """
                 <label class="block opacity-70 mb-1">Nhạc nền BGM</label>
                 <input v-model.number="reupSettings.bgm_volume" type="number" step="0.05" min="0" max="1" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
-              <div class="col-span-3">
+              <div class="col-span-3 space-y-2">
                 <div class="flex items-center justify-between mb-1">
                   <label class="opacity-70">Nhạc nền mặc định (Kho 40 bài Drive + Random Tag)</label>
                   <button type="button" @click="syncBgmCatalog(false)" :disabled="isSyncingBgm" class="text-[11px] font-semibold text-emerald-500 hover:underline cursor-pointer">
                     {{ isSyncingBgm ? '⏳ Đang đồng bộ...' : '🔄 Đồng bộ Drive' }}
                   </button>
                 </div>
-                <select v-model="reup.bgmChoice" class="w-full glass-input rounded-lg px-2.5 py-1.5">
-                  <option v-for="b in bgmList" :key="b.id" :value="b.id">{{ b.name }}</option>
-                </select>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <select v-model="reup.bgmChoice" @change="stopBgmPreview()" class="flex-1 min-w-[200px] glass-input rounded-lg px-2.5 py-1.5">
+                    <option v-for="b in bgmList" :key="b.id" :value="b.id">{{ b.name }}</option>
+                  </select>
+                  <button type="button" @click="previewBgm(reup.bgmChoice, false)" :disabled="reup.bgmChoice === 'none' || bgmPreviewLoading"
+                    :class="['px-3 py-1.5 rounded-lg border font-semibold cursor-pointer transition shrink-0 inline-flex items-center gap-1.5 disabled:opacity-40',
+                      previewingBgm ? 'bg-rose-600/85 border-rose-400 text-white' : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25']">
+                    <i :class="bgmPreviewLoading ? 'fa-solid fa-spinner fa-spin' : (previewingBgm ? 'fa-solid fa-stop' : 'fa-solid fa-music')"></i>
+                    <span>{{ bgmPreviewLoading ? 'Đang tải...' : (previewingBgm ? 'Dừng' : 'Nghe thử') }}</span>
+                  </button>
+                  <button v-if="reup.bgmChoice === 'random' || String(reup.bgmChoice || '').startsWith('tag:')"
+                    type="button" @click="previewBgm(reup.bgmChoice, true)" :disabled="bgmPreviewLoading"
+                    class="px-2.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold cursor-pointer shrink-0 disabled:opacity-40"
+                    title="Nghe thử một bài khác trong nhóm này">
+                    🔀 Bài khác
+                  </button>
+                </div>
+                <div v-if="bgmPreviewUrl" class="p-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 space-y-1.5">
+                  <div class="flex items-center justify-between gap-2 text-[11px]">
+                    <span class="font-semibold text-emerald-300 truncate">🎵 Đang phát: {{ previewingBgmTrack || previewingBgmFilename }}</span>
+                    <button type="button" @click="stopBgmPreview()" class="text-[10px] opacity-75 hover:opacity-100 cursor-pointer">✕ Đóng</button>
+                  </div>
+                  <audio ref="bgmPreviewPlayer" controls autoplay :src="bgmPreviewUrl"
+                    @play="previewingBgm = true" @pause="previewingBgm = false" @ended="previewingBgm = false"
+                    class="w-full h-8"></audio>
+                </div>
               </div>
             </div>
           </div>
@@ -1605,7 +1656,8 @@ HTML_TEMPLATE = """
               <div>
                 <label class="block opacity-70 mb-1">Chế độ che sub cũ (dùng chung Thủ công &amp; OCR)</label>
                 <select v-model="reupSettings.subtitle_cover_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
-                  <option value="feathered_blur">🌫️ Mờ mềm tan viền (Kiểu Anh Chàng Bán Cá)</option>
+                  <option value="frosted_white">☁️ Mờ trắng sương (Nền mờ trắng tan viền)</option>
+                  <option value="feathered_blur">🌫️ Mờ mềm giữ màu gốc (Feathered Blur)</option>
                   <option value="blur_band">Làm mờ hộp (Blur Band cũ)</option>
                   <option value="solid_box">Hộp đen (Solid Box)</option>
                   <option value="none">Không che</option>
@@ -1615,13 +1667,17 @@ HTML_TEMPLATE = """
                 <label class="block opacity-70 mb-1">Vị trí che Y (0-0.9)</label>
                 <input v-model.number="reupSettings.mask_y_percent" type="number" step="0.02" min="0" max="0.9" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
-              <div v-if="reupSettings.subtitle_cover_mode === 'feathered_blur'">
+              <div v-if="['frosted_white', 'feathered_blur'].includes(reupSettings.subtitle_cover_mode)">
                 <label class="block opacity-70 mb-1">Độ mờ khung che (4-35)</label>
                 <input v-model.number="reupSettings.mask_blur_strength" type="number" step="1" min="4" max="35" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
-              <div v-if="reupSettings.subtitle_cover_mode === 'feathered_blur'">
+              <div v-if="['frosted_white', 'feathered_blur'].includes(reupSettings.subtitle_cover_mode)">
                 <label class="block opacity-70 mb-1">Độ tan viền mềm (px)</label>
                 <input v-model.number="reupSettings.mask_feather_px" type="number" step="2" min="6" max="96" class="w-full glass-input rounded-lg px-2.5 py-1.5">
+              </div>
+              <div v-if="reupSettings.subtitle_cover_mode === 'frosted_white'" class="col-span-2">
+                <label class="block opacity-70 mb-1">Độ trắng sương (0.10 - 0.70)</label>
+                <input v-model.number="reupSettings.mask_frost_opacity" type="number" step="0.02" min="0.10" max="0.70" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
               <div>
                 <label class="block opacity-70 mb-1">Kiểu hiển thị Sub Việt</label>
@@ -1666,11 +1722,20 @@ HTML_TEMPLATE = """
                   <option value="all_text">🔲 Quét che mọi vùng chữ trên màn hình</option>
                 </select>
               </div>
-              <div class="col-span-2">
+              <div>
                 <label class="block opacity-70 mb-1">Vị trí đặt Sub Việt mới mặc định</label>
                 <select v-model="reupSettings.subtitle_position_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
-                  <option value="at_old_sub">📍 Đặt ngay trên vùng che sub cũ</option>
-                  <option value="below_video">⬇️ Đặt phía dưới khung video (khi video ngang blur_bg)</option>
+                  <option value="auto_by_aspect">✨ Tự động (Dọc đè khung mờ / Ngang đẩy nền dưới)</option>
+                  <option value="at_old_sub">📍 Luôn đặt ngay trên vùng che sub cũ</option>
+                  <option value="below_video">⬇️ Luôn đặt phía dưới khung video</option>
+                </select>
+              </div>
+              <div>
+                <label class="block opacity-70 mb-1">Tiêu đề vàng trên đầu video</label>
+                <select v-model="reupSettings.video_title_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
+                  <option value="off">🚫 Tắt (Khung sạch, vì đã có ảnh bìa)</option>
+                  <option value="first_3s">⏱️ Chỉ hiện 3 giây đầu</option>
+                  <option value="always">📌 Hiện xuyên suốt video</option>
                 </select>
               </div>
               <div class="col-span-2 pt-2 border-t border-slate-500/20 grid grid-cols-3 gap-2">
@@ -8097,7 +8162,23 @@ HTML_TEMPLATE = """
             class="w-full glass-input rounded-lg px-3 py-2 text-xs font-mono"></textarea>
         </div>
 
-        <!-- Tùy chọn Nâng cao (Drive Sync, Import JSON, Muse Request) -->
+        <!-- Nhập nhanh JSON theo Profile Page + Tùy chọn Nâng cao -->
+        <div class="p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-semibold text-amber-300">📤 Nhập JSON gắn cho Profile Page:</span>
+            <select v-model="creatorCrawler.importTargetProfileSlug" @change="saveCreatorImportTargetProfile()" class="glass-input rounded-lg px-2.5 py-1 text-xs font-semibold">
+              <option v-for="rp in (vaultProfiles.reup || [])" :key="'imp-' + rp.slug" :value="rp.slug">👤 {{ rp.name }}</option>
+            </select>
+            <label class="px-3 py-1.5 rounded-lg datta-btn-teal font-semibold cursor-pointer inline-flex items-center gap-1.5">
+              <i class="fa-solid fa-file-import"></i>
+              <span>Import JSON vào Page này</span>
+              <input type="file" accept=".json,application/json" class="hidden" @change="importCreatorManualJson($event)">
+            </label>
+          </div>
+          <span class="text-[11px] opacity-70">Toàn bộ video trong file JSON sẽ tự gắn vào Profile đã chọn (không đẻ thêm Profile rác).</span>
+        </div>
+
+        <!-- Tùy chọn Nâng cao (Drive Sync, Muse Request) -->
         <div v-if="showReupAdvanced" class="p-3.5 rounded-xl border border-slate-200/80 flex flex-wrap items-center gap-2.5 text-xs">
           <div class="flex items-center gap-1.5">
             <span class="opacity-70">Số bài Crawl:</span>
@@ -8109,10 +8190,6 @@ HTML_TEMPLATE = """
           <button type="button" @click="createCreatorCrawlRequest()" class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">
             <i class="fa-solid fa-terminal mr-1 text-sky-600"></i>Tạo Prompt Muse
           </button>
-          <label class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">
-            <i class="fa-solid fa-file-import mr-1 text-amber-600"></i>Import JSON
-            <input type="file" accept=".json,application/json" class="hidden" @change="importCreatorManualJson($event)">
-          </label>
         </div>
       </section>
 
@@ -8149,9 +8226,9 @@ HTML_TEMPLATE = """
             <span v-if="reupActiveQueuedCount > 0" class="px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 font-semibold">
               ⏳ {{ reupActiveQueuedCount }} Reup đang chạy/chờ (chọn thêm thoải mái)
             </span>
-            <select v-model="selectedReupProfileSlug" class="glass-input rounded-lg px-2.5 py-1.5 text-xs font-semibold" title="Chọn Profile Kho Reup lưu thành phẩm">
-              <option value="auto">✨ Tự chia Profile theo Creator</option>
+            <select v-model="selectedReupProfileSlug" class="glass-input rounded-lg px-2.5 py-1.5 text-xs font-semibold" title="Chọn Profile Kho Reup áp dụng cấu hình & lưu thành phẩm">
               <option v-for="rp in (vaultProfiles.reup || [])" :key="'crp-' + rp.slug" :value="rp.slug">👤 Profile: {{ rp.name }}</option>
+              <option value="auto">✨ Tự chia theo Profile gắn trên video / Creator</option>
             </select>
             <select v-model.number="reupSettings.max_workers" @change="saveReupQueueConfig()" class="glass-input rounded-lg px-2 py-1.5 text-xs font-semibold" title="Số luồng Reup chạy song song">
               <option :value="1">1 luồng</option>
@@ -8186,33 +8263,75 @@ HTML_TEMPLATE = """
           </button>
         </div>
 
-        <!-- Bộ lọc theo Lượt Crawl, Creator, Nền tảng, Trạng thái, Tìm kiếm -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs">
-          <select v-model="creatorCrawler.query.crawlId" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="lg:col-span-2 glass-input rounded-lg px-2.5 py-1.5 text-xs">
-            <option value="all">🕒 Tất cả lượt Crawl ({{ (creatorCrawler.facets?.crawl_runs || []).length }})</option>
-            <option v-for="run in (creatorCrawler.facets?.crawl_runs || [])" :key="run.run_key" :value="run.crawl_id || run.run_key">
-              {{ (run.latest_at || '').slice(0, 16).replace('T', ' ') }} • {{ (run.platform || '').toUpperCase() }} • {{ run.creator_name || run.creator_id || 'Creator' }} ({{ run.video_count }} video)
-            </option>
-          </select>
-          <select v-model="creatorCrawler.query.creatorId" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
-            <option value="">👤 Tất cả Creator</option>
-            <option v-for="cr in (creatorCrawler.facets?.creators || [])" :key="cr.creator_id" :value="cr.creator_id">
-              {{ cr.creator_name || cr.creator_id }} ({{ cr.video_count }})
-            </option>
-          </select>
-          <select v-model="creatorCrawler.query.platform" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
-            <option value="all">Tất cả nền tảng</option>
-            <option value="douyin">Douyin</option>
-            <option value="bilibili">Bilibili</option>
-          </select>
-          <select v-model="creatorCrawler.query.rightsStatus" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
-            <option value="all">Mọi trạng thái duyệt</option>
-            <option value="approved_for_reup">✅ Đã duyệt Reup</option>
-            <option value="pending_review">⏳ Chờ duyệt</option>
-            <option value="rejected">⛔ Đã loại</option>
-          </select>
-          <input v-model="creatorCrawler.query.search" @keyup.enter="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" type="text"
-            placeholder="Tìm tiêu đề / mã video..." class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+        <!-- Bộ lọc nâng cao 2 hàng: Profile Page, Lượt Import, Sắp xếp, Mức Tim, Thời lượng, Trạng thái -->
+        <div class="space-y-2 text-xs">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2">
+            <select v-model="creatorCrawler.query.profileSlug" @change="onCreatorFilterProfileChange()" class="glass-input rounded-lg px-2.5 py-1.5 text-xs font-semibold">
+              <option value="all">👤 Tất cả Profile Page</option>
+              <option v-for="rp in (vaultProfiles.reup || [])" :key="'fprof-' + rp.slug" :value="rp.slug">📄 {{ rp.name }}</option>
+              <option value="unassigned">📌 Chưa gắn Profile</option>
+            </select>
+            <div class="lg:col-span-2 flex items-center gap-1.5">
+              <select v-model="creatorCrawler.query.crawlId" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="flex-1 min-w-0 glass-input rounded-lg px-2.5 py-1.5 text-xs">
+                <option value="all">🕒 Tất cả lượt Import / Crawl ({{ (creatorCrawler.facets?.crawl_runs || []).length }})</option>
+                <option v-for="run in (creatorCrawler.facets?.crawl_runs || [])" :key="run.run_key" :value="run.crawl_id || run.run_key">
+                  {{ (run.latest_at || '').slice(0, 16).replace('T', ' ') }} • {{ run.target_profile_slug ? (apFindVaultProfile('reup', run.target_profile_slug)?.name || run.target_profile_slug) : (run.creator_name || run.creator_id || 'Chưa gắn') }} ({{ run.video_count }} video)
+                </option>
+              </select>
+              <button v-if="creatorCrawler.query.crawlId && creatorCrawler.query.crawlId !== 'all'" type="button"
+                @click="assignProfileToSelectedCrawl()"
+                class="px-2 py-1.5 rounded-lg border border-[#789575]/50 bg-[#789575]/15 text-[11px] font-semibold cursor-pointer shrink-0"
+                title="Gán toàn bộ lượt Import/Crawl đang chọn vào Profile đang chọn ở trên">📌 Gán</button>
+              <button v-if="creatorCrawler.query.crawlId && creatorCrawler.query.crawlId !== 'all'" type="button"
+                @click="deleteSelectedCrawlRun()"
+                class="px-2 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px] font-semibold cursor-pointer shrink-0"
+                title="Xóa toàn bộ video chưa chạy của lượt này">🗑️</button>
+            </div>
+            <select v-model="creatorCrawler.query.sortBy" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="likes_desc">❤️ Tim: Cao → Thấp</option>
+              <option value="likes_asc">❤️ Tim: Thấp → Cao</option>
+              <option value="recent_desc">🕒 Mới đăng nhất</option>
+              <option value="duration_asc">⏱️ Thời lượng: Ngắn → Dài</option>
+              <option value="duration_desc">⏱️ Thời lượng: Dài → Ngắn</option>
+            </select>
+            <input v-model="creatorCrawler.query.search" @keyup.enter="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" type="text"
+              placeholder="Tìm tiêu đề / mã video..." class="lg:col-span-2 glass-input rounded-lg px-2.5 py-1.5 text-xs">
+          </div>
+
+          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+            <select v-model.number="creatorCrawler.query.minLikes" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option :value="0">❤️ Mọi mức tim</option>
+              <option :value="2000">❤️ ≥ 2.000 tim</option>
+              <option :value="10000">❤️ ≥ 10.000 tim</option>
+              <option :value="50000">❤️ ≥ 50.000 tim</option>
+              <option :value="100000">❤️ ≥ 100.000 tim</option>
+            </select>
+            <select v-model="creatorCrawler.query.durationBucket" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="all">⏱️ Mọi thời lượng</option>
+              <option value="short">⚡ Ngắn (≤ 60s)</option>
+              <option value="medium">🎬 Vừa (60s – 120s)</option>
+              <option value="long">📽️ Dài (&gt; 120s)</option>
+            </select>
+            <select v-model="creatorCrawler.query.filterStatus" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="all">🎯 Mọi kết quả lọc</option>
+              <option value="passed">✅ Chỉ video đạt lọc</option>
+              <option value="filtered_out">⚠️ Chưa đạt ngưỡng lọc</option>
+            </select>
+            <select v-model="creatorCrawler.query.rightsStatus" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="all">Mọi trạng thái duyệt</option>
+              <option value="approved_for_reup">✅ Đã duyệt Reup</option>
+              <option value="pending_review">⏳ Chờ duyệt</option>
+              <option value="rejected">⛔ Đã loại</option>
+            </select>
+            <select v-model="creatorCrawler.query.platform" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="all">Tất cả nền tảng</option>
+              <option value="douyin">Douyin</option>
+              <option value="bilibili">Bilibili</option>
+            </select>
+            <button type="button" @click="resetCreatorFilters()" class="px-2.5 py-1.5 rounded-lg border border-slate-500/35 hover:border-[#789575] font-semibold cursor-pointer">
+              🔄 Reset lọc
+            </button>
+          </div>
         </div>
 
         <div v-if="!(creatorCrawler.videos || []).length" class="text-xs opacity-70 py-8 text-center">
@@ -8233,6 +8352,7 @@ HTML_TEMPLATE = """
                 <div v-else class="font-bold line-clamp-2">{{ v.title || '(Thiếu tiêu đề)' }}</div>
                 <div class="text-[11px] opacity-80 truncate">👤 {{ v.creator_name || v.creator_id || 'Creator' }} • {{ v.platform || v.source_platform }}</div>
                 <div class="flex flex-wrap items-center gap-1 text-[10px]">
+                  <span v-if="v.target_profile_slug" class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">📄 {{ apFindVaultProfile('reup', v.target_profile_slug)?.name || v.target_profile_slug }}</span>
                   <span class="px-1.5 py-0.5 rounded bg-slate-500/15 font-mono">{{ v.crawl_id || v.request_id || 'legacy' }}</span>
                   <span>{{ v.duration_seconds ? (v.duration_seconds + 's') : '--' }}</span>
                   <span v-if="v.likes_display || v.likes_approx || v.likes" class="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 font-semibold">❤️ {{ v.likes_display || formatCreatorCount(v.likes_approx ?? v.likes) }}</span>
@@ -8587,7 +8707,7 @@ HTML_TEMPLATE = """
           vaultVideos: [],
           vaultRunway: [],
           selectedThreadsProfileSlug: 'default',
-          selectedReupProfileSlug: 'auto',
+          selectedReupProfileSlug: (() => { try { return localStorage.getItem('app_video_reup_target_profile') || 'default'; } catch (e) { return 'default'; } })(),
           reupTargetPlatformFilter: 'ALL',
           threadsVaultSelectedProfile: 'all',
           reupVaultSelectedProfile: 'all',
@@ -8707,9 +8827,10 @@ HTML_TEMPLATE = """
             ocr_tracking_mode: 'static_sub_only',
             mask_ignore_watermarks: true,
             auto_detect_sub_box: true,
-            subtitle_cover_mode: 'feathered_blur',
-            mask_blur_strength: 14,
+            subtitle_cover_mode: 'frosted_white',
+            mask_blur_strength: 18,
             mask_feather_px: 32,
+            mask_frost_opacity: 0.38,
             mask_x_percent: 0.04,
             mask_width_percent: 0.92,
             mask_y_percent: 0.72,
@@ -8720,9 +8841,10 @@ HTML_TEMPLATE = """
             subtitles_enabled: true,
             subtitle_display_mode: 'progressive_1line',
             subtitle_max_chars_per_line: 30,
-            subtitle_position_mode: 'at_old_sub',
+            subtitle_position_mode: 'auto_by_aspect',
             subtitle_y_percent: 0.76,
             subtitle_font_size: 58,
+            video_title_mode: 'off',
             cover_style: 'yellow_pill',
             cover_label_position: 'upper',
             cover_label_bg_color: '#FFE135',
@@ -8735,12 +8857,18 @@ HTML_TEMPLATE = """
             enable_voice_cta: false,
             max_workers: 2,
             default_profile_slug: 'default',
-            auto_profile_by_creator: true
+            auto_profile_by_creator: false
           },
           activeReupSettingsProfile: '__global__',
           reupCustomizedProfiles: [],
           copyFromReupProfile: '',
+          previewingBgm: false,
+          bgmPreviewLoading: false,
+          previewingBgmTrack: '',
+          previewingBgmFilename: '',
+          bgmPreviewUrl: '',
           creatorCrawler: {
+            importTargetProfileSlug: (() => { try { return localStorage.getItem('app_video_import_target_profile') || 'default'; } catch (e) { return 'default'; } })(),
             summary: {
               total_videos: 0,
               passed_count: 0,
@@ -8772,6 +8900,9 @@ HTML_TEMPLATE = """
               platform: 'all',
               crawlId: 'all',
               creatorId: '',
+              profileSlug: 'all',
+              minLikes: 0,
+              durationBucket: 'all',
               filterStatus: 'all',
               rightsStatus: 'all',
               dedupStatus: 'new',
@@ -12214,6 +12345,7 @@ HTML_TEMPLATE = """
         },
         async previewVoice(voiceId, rate = '+15%', key = '', customText = '') {
           try {
+            this.stopBgmPreview();
             if (this.voicePreviewAudio) {
               this.voicePreviewAudio.pause();
               this.voicePreviewAudio = null;
@@ -12242,6 +12374,70 @@ HTML_TEMPLATE = """
           } catch (e) {
             this.previewingVoiceKey = '';
             this.notify('Lỗi nghe thử giọng: ' + e, 'error');
+          }
+        },
+        stopBgmPreview() {
+          try {
+            const el = this.$refs && this.$refs.bgmPreviewPlayer;
+            if (el && typeof el.pause === 'function') {
+              el.pause();
+            }
+          } catch (e) {}
+          this.previewingBgm = false;
+          this.bgmPreviewLoading = false;
+          this.bgmPreviewUrl = '';
+          this.previewingBgmTrack = '';
+          this.previewingBgmFilename = '';
+        },
+        async previewBgm(bgmChoice, forceNext = false) {
+          const id = String(bgmChoice || 'random').trim();
+          if (!id || id === 'none') {
+            this.stopBgmPreview();
+            this.notify('Nhạc nền đang tắt. Hãy chọn 1 bài hoặc nhóm Tag để nghe thử.', 'warning');
+            return;
+          }
+          if (this.previewingBgm && !forceNext) {
+            this.stopBgmPreview();
+            return;
+          }
+          if (this.voicePreviewAudio) {
+            try { this.voicePreviewAudio.pause(); } catch (e) {}
+            this.voicePreviewAudio = null;
+            this.previewingVoiceKey = '';
+          }
+          const excl = forceNext ? (this.previewingBgmFilename || '') : '';
+          this.bgmPreviewLoading = true;
+          try {
+            const qs = new URLSearchParams({
+              id: id,
+              meta: '1',
+              exclude: excl,
+              t: String(Date.now())
+            });
+            const res = await fetch('/api/bgm/preview?' + qs.toString());
+            const data = await res.json();
+            if (!res.ok || !data.success || !data.stream_url) {
+              this.notify(data.error || 'Không tải được nhạc nền để nghe thử.', 'error');
+              this.bgmPreviewLoading = false;
+              return;
+            }
+            this.previewingBgmFilename = data.filename || '';
+            this.previewingBgmTrack = data.track_name || data.filename || id;
+            this.bgmPreviewUrl = data.stream_url + '&t=' + Date.now();
+            this.previewingBgm = true;
+            this.$nextTick(() => {
+              const el = this.$refs && this.$refs.bgmPreviewPlayer;
+              if (el && typeof el.play === 'function') {
+                try {
+                  el.volume = Math.max(0.15, Math.min(1.0, Number(this.reupSettings?.bgm_volume ?? 0.35) * 1.4));
+                  el.play().catch(() => {});
+                } catch (e) {}
+              }
+            });
+          } catch (e) {
+            this.notify('Lỗi nghe thử BGM: ' + (e.message || e), 'error');
+          } finally {
+            this.bgmPreviewLoading = false;
           }
         },
         buildCreatorFiltersPayload() {
@@ -12298,6 +12494,9 @@ HTML_TEMPLATE = """
               platform: q.platform || 'all',
               crawl_id: q.crawlId || 'all',
               creator_id: q.creatorId || '',
+              profile_slug: q.profileSlug || 'all',
+              min_likes: String(Number(q.minLikes || 0)),
+              duration_bucket: q.durationBucket || 'all',
               filter_status: q.filterStatus || 'all',
               rights_status: q.rightsStatus || 'all',
               dedup_status: q.dedupStatus || 'new',
@@ -12511,6 +12710,81 @@ HTML_TEMPLATE = """
           if (this.creatorCrawler && this.creatorCrawler.form) this.creatorCrawler.form.requestedCount = v;
           try { localStorage.setItem('app_video_creator_requested_count', String(v)); } catch (e) {}
         },
+        saveCreatorImportTargetProfile() {
+          const slug = String(this.creatorCrawler?.importTargetProfileSlug || 'default').trim() || 'default';
+          try { localStorage.setItem('app_video_import_target_profile', slug); } catch (e) {}
+          if (this.selectedReupProfileSlug === 'auto' || !this.selectedReupProfileSlug) {
+            this.selectedReupProfileSlug = slug;
+          }
+        },
+        onCreatorFilterProfileChange() {
+          this.creatorCrawler.query.page = 1;
+          const p = String(this.creatorCrawler.query.profileSlug || 'all');
+          if (p && p !== 'all' && p !== 'unassigned') {
+            this.selectedReupProfileSlug = p;
+            try { localStorage.setItem('app_video_reup_target_profile', p); } catch (e) {}
+          }
+          this.loadCreatorCrawlerVideos();
+        },
+        resetCreatorFilters() {
+          const q = this.creatorCrawler.query;
+          q.platform = 'all';
+          q.crawlId = 'all';
+          q.creatorId = '';
+          q.profileSlug = 'all';
+          q.minLikes = 0;
+          q.durationBucket = 'all';
+          q.filterStatus = 'all';
+          q.rightsStatus = 'all';
+          q.sortBy = 'likes_desc';
+          q.search = '';
+          q.page = 1;
+          this.loadCreatorCrawlerVideos();
+        },
+        async assignProfileToSelectedCrawl() {
+          const cid = String(this.creatorCrawler?.query?.crawlId || '').trim();
+          const pslug = String(this.selectedReupProfileSlug && this.selectedReupProfileSlug !== 'auto'
+            ? this.selectedReupProfileSlug
+            : (this.creatorCrawler?.importTargetProfileSlug || 'default')).trim();
+          if (!cid || cid === 'all') return;
+          try {
+            const res = await fetch('/api/creator_reup/crawl/assign_profile', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ crawl_id: cid, profile_slug: pslug })
+            });
+            const data = await res.json();
+            if (data.ok) {
+              const pname = this.apFindVaultProfile('reup', pslug)?.name || pslug;
+              this.notify(`📌 Đã gắn ${data.updated || 0} video của lượt "${cid}" vào Profile "${pname}"!`, 'success');
+              await this.loadCreatorCrawlerVideos();
+            } else {
+              this.notify(data.error || 'Không gán được Profile.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi gán Profile: ' + e, 'error');
+          }
+        },
+        async deleteSelectedCrawlRun() {
+          const cid = String(this.creatorCrawler?.query?.crawlId || '').trim();
+          if (!cid || cid === 'all') return;
+          if (!confirm(`Xóa toàn bộ video chưa chạy hàng đợi của lượt "${cid}"? (Video đã Reup trước đó vẫn được chống trùng)`)) return;
+          try {
+            const res = await fetch('/api/creator_reup/crawl/' + encodeURIComponent(cid), { method: 'DELETE' });
+            const data = await res.json();
+            if (data.ok) {
+              this.creatorCrawler.query.crawlId = 'all';
+              this.creatorCrawler.query.page = 1;
+              this.creatorCrawler.selectedKeys = [];
+              await this.loadCreatorCrawlerAll();
+              this.notify(`🗑️ Đã xóa ${data.deleted_videos || 0} video của lượt "${cid}".`, 'success');
+            } else {
+              this.notify(data.error || 'Không xóa được lượt crawl.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi xóa lượt crawl: ' + e, 'error');
+          }
+        },
         async importCreatorManualJson(event) {
           let txt = (this.creatorCrawler.manualJsonText || '').trim();
           let fileName = this.creatorCrawler.manualFileName || 'manual_import.json';
@@ -12531,6 +12805,7 @@ HTML_TEMPLATE = """
             this.notify('File JSON trống hoặc chưa chọn file.', 'error');
             return;
           }
+          const targetProf = String(this.creatorCrawler?.importTargetProfileSlug || 'default').trim() || 'default';
           this.creatorCrawler.isImporting = true;
           try {
             const res = await fetch('/api/creator_reup/import_json', {
@@ -12540,6 +12815,7 @@ HTML_TEMPLATE = """
                 json_text: txt,
                 file_name: fileName,
                 request_id: this.creatorCrawler.manualImportRequestId || null,
+                target_profile_slug: targetProf,
                 filters: null
               })
             });
@@ -12547,16 +12823,18 @@ HTML_TEMPLATE = """
             if (data.ok) {
               const r = data.import_result || {};
               this.creatorCrawler.manualJsonText = '';
-              if (r.creators && r.creators[0] && r.creators[0].creator_id) {
-                this.creatorCrawler.query.platform = r.platform || 'all';
-                this.creatorCrawler.query.creatorId = r.creators[0].creator_id;
-              }
+              this.creatorCrawler.query.platform = r.platform || 'all';
+              this.creatorCrawler.query.creatorId = '';
+              this.creatorCrawler.query.profileSlug = targetProf;
+              if (r.crawl_id) this.creatorCrawler.query.crawlId = r.crawl_id;
+              this.selectedReupProfileSlug = targetProf;
+              try { localStorage.setItem('app_video_reup_target_profile', targetProf); } catch (e) {}
               await this.loadCreatorCrawlerAll();
               if (r.acceptance_only) {
                 this.notify(`Đã kiểm tra mẫu ${r.platform}: ${r.valid_videos_count} video, ${r.passed_count} đạt lọc. Dữ liệu mẫu chỉ dùng nghiệm thu.`, 'success');
               } else {
-                const reason = r.stop_reason ? ` · ${r.stop_reason}` : '';
-                this.notify(`📥 Đã nhập ${r.valid_videos_count || 0} video (mới: ${r.videos_inserted || 0}, đạt lọc: ${r.passed_count || 0}, loại note: ${r.notes_excluded || 0})${reason}.`, 'success');
+                const pname = this.apFindVaultProfile('reup', targetProf)?.name || targetProf;
+                this.notify(`📥 Đã nhập ${r.valid_videos_count || 0} video (mới: ${r.videos_inserted || 0}, đạt lọc: ${r.passed_count || 0}) vào Profile "${pname}".`, 'success');
               }
             } else {
               this.notify(data.error || 'Import JSON thất bại.', 'error');
@@ -12634,23 +12912,16 @@ HTML_TEMPLATE = """
                 }
               }
             }
+            const targetProf = String(opts?.profileSlug || this.selectedReupProfileSlug || 'default').trim() || 'default';
             const payload = {
               video_keys: videoKeys,
               force_reprocess: Boolean(opts && opts.forceReprocess),
               bypass_filter: Boolean(!opts || opts.bypassFilter !== false),
-              voice: this.reup?.voice || this.reupSettings?.voice || 'capcut:BV075_streaming',
-              translation_mode: this.reup?.translationMode || this.reupSettings?.translation_mode || 'review_phim',
-              frame_mode: this.reup?.frameMode || this.reupSettings?.frame_mode || 'blur_bg',
-              original_volume: Number(this.reup?.originalVolume ?? this.reupSettings?.original_volume ?? 0.0),
-              mask_old_sub: Boolean(this.reup?.maskOldSub ?? true),
-              anti_reup: Boolean(this.reup?.antiReup ?? true),
-              mirror_video: Boolean(this.reup?.mirrorVideo ?? false),
-              custom_prompt: this.reup?.customPrompt || '',
+              use_profile_settings: true,
+              custom_prompt: (this.reup?.customPrompt || '').trim(),
               browser_cookies: (this.reup?.customCookiesText || '').trim() ? 'manual' : (this.reup?.browserCookies || ''),
               custom_cookies: (this.reup?.customCookiesText || '').trim(),
-              bgm_choice: this.reup?.bgmChoice || 'random',
-              profile_slug: this.selectedReupProfileSlug || 'auto',
-              reup_settings: this.reupSettings || {}
+              profile_slug: targetProf
             };
             const res = await fetch('/api/creator_reup/run_selected', {
               method: 'POST',
@@ -12692,7 +12963,8 @@ HTML_TEMPLATE = """
             await this.updateCreatorVideoRights(videoObj.video_key, 'approved_for_reup');
             videoObj.rights_status = 'approved_for_reup';
           }
-          await this._dispatchCreatorReup([videoObj.video_key], { bypassFilter: true });
+          const prof = (videoObj.target_profile_slug || (this.selectedReupProfileSlug !== 'auto' ? this.selectedReupProfileSlug : '') || 'default');
+          await this._dispatchCreatorReup([videoObj.video_key], { bypassFilter: true, profileSlug: prof });
         },
         async reprocessSingleCreatorVideo(videoObj) {
           if (!videoObj || !videoObj.video_key) return;
@@ -12968,6 +13240,17 @@ HTML_TEMPLATE = """
             const data = await res.json();
             if (data.success && data.profiles) {
               this.vaultProfiles = data.profiles;
+              const reupList = Array.isArray(data.profiles.reup) ? data.profiles.reup : [];
+              if (reupList.length) {
+                const slugs = reupList.map(p => p.slug);
+                const firstCustom = reupList.find(p => p.slug !== 'default')?.slug || 'default';
+                if (!slugs.includes(this.creatorCrawler.importTargetProfileSlug)) {
+                  this.creatorCrawler.importTargetProfileSlug = firstCustom;
+                }
+                if (this.selectedReupProfileSlug !== 'auto' && !slugs.includes(this.selectedReupProfileSlug)) {
+                  this.selectedReupProfileSlug = firstCustom;
+                }
+              }
             }
           } catch (e) {}
         },
@@ -13554,7 +13837,14 @@ HTML_TEMPLATE = """
             const data = await res.json();
             if (data.success) {
               this.vaultProfiles = data.profiles || this.vaultProfiles;
-              if (vault === 'reup' && this.reupVaultSelectedProfile === slug) this.reupVaultSelectedProfile = 'all';
+              if (vault === 'reup') {
+                if (this.reupVaultSelectedProfile === slug) this.reupVaultSelectedProfile = 'all';
+                if (this.activeReupSettingsProfile === slug) await this.loadReupSettings('__global__');
+                this.reupCustomizedProfiles = (this.reupCustomizedProfiles || []).filter(s => s !== slug);
+                if (this.selectedReupProfileSlug === slug) this.selectedReupProfileSlug = 'default';
+                if (this.creatorCrawler?.importTargetProfileSlug === slug) this.creatorCrawler.importTargetProfileSlug = 'default';
+                if (this.creatorCrawler?.query?.profileSlug === slug) this.creatorCrawler.query.profileSlug = 'all';
+              }
               if (vault === 'threads' && this.threadsVaultSelectedProfile === slug) this.threadsVaultSelectedProfile = 'all';
               this.profileModal.open = false;
               await this.loadVaultVideos();
@@ -14314,10 +14604,12 @@ HTML_TEMPLATE = """
             this.notify('⚠️ Video này thiếu link nguồn để biên tập.', 'error');
             return;
           }
+          const prof = (v.target_profile_slug || (this.selectedReupProfileSlug !== 'auto' ? this.selectedReupProfileSlug : '') || 'default');
           await this._submitReupJobs([v.video_url], {
             autoRender: false,
             title: v.title || '',
-            creatorVideoKey: v.video_key || ''
+            creatorVideoKey: v.video_key || '',
+            profileSlug: prof
           });
         },
         async _submitReupJobs(urls, opts = {}) {
@@ -14327,6 +14619,7 @@ HTML_TEMPLATE = """
             return;
           }
           const autoRender = Boolean(opts.autoRender);
+          const profSlug = String(opts.profileSlug || (this.selectedReupProfileSlug !== 'auto' ? this.selectedReupProfileSlug : '') || 'default').trim() || 'default';
           try {
             const res = await fetch('/api/reup/jobs', {
               method: 'POST',
@@ -14336,6 +14629,7 @@ HTML_TEMPLATE = """
                 auto_render: autoRender,
                 title: opts.title || '',
                 creator_video_key: opts.creatorVideoKey || '',
+                profile_slug: profSlug,
                 custom_prompt: this.reup.customPrompt,
                 browser_cookies: (this.reup.customCookiesText || '').trim() ? 'manual' : this.reup.browserCookies,
                 custom_cookies: (this.reup.customCookiesText || '').trim()
@@ -14739,6 +15033,81 @@ def api_bgm_sync():
         return jsonify({"success": True, "bgm_list": cat["options"], "total": cat["total"], "download_result": dl_res})
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/bgm/preview", methods=["GET"])
+def api_bgm_preview():
+    """Nghe thử nhạc nền BGM (hỗ trợ tải on-demand từ Drive, Random/Tag & JSON metadata)."""
+    import bgm_drive_sync
+    bgm_id = str(request.args.get("id") or "random").strip()
+    exclude = str(request.args.get("exclude") or "").strip().lower()
+    meta_only = str(request.args.get("meta") or "").strip() in ("1", "true", "yes")
+    low = bgm_id.lower()
+    if low in ("none", "off", ""):
+        return jsonify({"success": False, "error": "Nhạc nền đang tắt."}), 400
+
+    cat = bgm_drive_sync.get_bgm_catalog(include_local_only=True)
+    items = list(cat.get("items") or [])
+    picked_item = None
+
+    if low in ("random", "auto"):
+        pool = [it for it in items if str(it.get("filename") or "").lower() != exclude] if len(items) > 1 else items
+        picked_item = random.choice(pool) if pool else None
+        target_choice = str(picked_item.get("filename") or "random") if picked_item else "random"
+    elif low.startswith("tag:"):
+        tag_key = low.split(":", 1)[1].strip()
+        cands = [
+            it for it in items
+            if str(it.get("category") or "").lower() == tag_key
+            or any(tag_key in str(t).lower() for t in (it.get("tags") or []))
+        ]
+        if len(cands) > 1 and exclude:
+            non_excl = [it for it in cands if str(it.get("filename") or "").lower() != exclude]
+            if non_excl:
+                cands = non_excl
+        picked_item = random.choice(cands) if cands else None
+        target_choice = str(picked_item.get("filename") or bgm_id) if picked_item else bgm_id
+    else:
+        for it in items:
+            if str(it.get("filename") or "").lower() == low or str(it.get("id") or "").lower() == low:
+                picked_item = it
+                break
+        target_choice = str(picked_item.get("filename") or bgm_id) if picked_item else bgm_id
+
+    local_path = bgm_drive_sync.resolve_bgm_file(target_choice)
+    if not local_path or not os.path.isfile(local_path):
+        return jsonify({"success": False, "error": "Không tìm thấy hoặc chưa tải được file nhạc nền từ Drive."}), 404
+
+    fname = os.path.basename(local_path)
+    track_name = ""
+    for it in items:
+        if str(it.get("filename") or "").lower() == fname.lower():
+            track_name = str(it.get("name") or "").strip()
+            break
+    if not track_name:
+        track_name = os.path.splitext(fname)[0].replace("_", " ").title()
+
+    if meta_only:
+        return jsonify({
+            "success": True,
+            "filename": fname,
+            "track_name": track_name,
+            "stream_url": f"/api/bgm/preview?id={quote(fname)}",
+        })
+
+    ext = os.path.splitext(fname)[1].lower()
+    mime = {
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+    }.get(ext, "audio/mpeg")
+    resp = send_file(local_path, mimetype=mime, conditional=True)
+    resp.headers["X-Bgm-Filename"] = quote(fname)
+    resp.headers["X-Bgm-Track-Name"] = quote(track_name)
+    if low in ("random", "auto") or low.startswith("tag:"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/api/gemini_keys", methods=["GET", "POST"])
@@ -17271,8 +17640,16 @@ def api_reup_jobs():
     title_hint = str(body.get("title") or "").strip() if len(urls) == 1 else ""
     creator_vkey = str(body.get("creator_video_key") or "").strip() if len(urls) == 1 else ""
     import vault_manager as _vm
-    raw_pslug = str(body.get("profile_slug") or "default").strip() or "default"
-    if raw_pslug == "auto":
+    raw_pslug = str(body.get("profile_slug") or "").strip()
+    if raw_pslug in ("", "auto") and creator_vkey:
+        try:
+            rt_v = get_creator_reup_runtime()
+            meta_v = _lookup_creator_video_meta(rt_v["store"], creator_vkey)
+            if meta_v.get("target_profile_slug"):
+                raw_pslug = str(meta_v["target_profile_slug"]).strip()
+        except Exception:
+            pass
+    if not raw_pslug or raw_pslug == "auto":
         raw_pslug = "default"
     prof_obj = _vm.get_profile("reup", raw_pslug) or {"slug": raw_pslug, "name": raw_pslug}
     resolved_pslug = prof_obj.get("slug") or raw_pslug
@@ -17451,6 +17828,12 @@ def api_vault_profiles():
         if vault not in ("threads", "reup") or not slug:
             return jsonify({"success": False, "error": "Thiếu vault hoặc slug."}), 400
         ok = vault_manager.delete_profile(vault, slug)
+        if ok and vault == "reup":
+            try:
+                rs_mod = load_mod("reup_settings", "reup_settings.py")
+                rs_mod.reset_profile_reup_settings(slug)
+            except Exception:
+                pass
         return jsonify({"success": ok, "profiles": vault_manager.load_profiles()})
 
     body = request.get_json(silent=True) or {}
@@ -17890,6 +18273,7 @@ def api_creator_reup_import_json():
     crawl_id = None
     filters = None
     reference_time = None
+    target_profile_slug = None
 
     if request.files and "file" in request.files:
         fobj = request.files["file"]
@@ -17897,6 +18281,7 @@ def api_creator_reup_import_json():
         raw_text = fobj.read().decode("utf-8-sig", errors="replace")
         request_id = str(request.form.get("request_id") or "").strip() or None
         crawl_id = str(request.form.get("crawl_id") or "").strip() or None
+        target_profile_slug = str(request.form.get("target_profile_slug") or request.form.get("profile_slug") or "").strip() or None
     else:
         body = request.get_json(silent=True) or {}
         if isinstance(body.get("payload"), dict):
@@ -17908,6 +18293,7 @@ def api_creator_reup_import_json():
         crawl_id = str(body.get("crawl_id") or "").strip() or None
         filters = body.get("filters") if isinstance(body.get("filters"), dict) else None
         reference_time = body.get("reference_time")
+        target_profile_slug = str(body.get("target_profile_slug") or body.get("profile_slug") or "").strip() or None
 
     try:
         res = rt["sync_service"].import_json_text(
@@ -17918,8 +18304,14 @@ def api_creator_reup_import_json():
             filter_overrides=filters,
             reference_time=reference_time,
             allow_standalone_manual=(request_id is None),
+            target_profile_slug=target_profile_slug,
         )
-        return jsonify({"ok": True, "import_result": res, "summary": rt["store"].get_summary()})
+        return jsonify({
+            "ok": True,
+            "import_result": res,
+            "target_profile_slug": target_profile_slug or "",
+            "summary": rt["store"].get_summary(),
+        })
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
@@ -17952,7 +18344,7 @@ def api_creator_reup_reapply_filters():
 
 @app.route("/api/creator_reup/videos", methods=["GET"])
 def api_creator_reup_videos():
-    """Truy vấn danh sách video Creator với lọc theo Lượt Crawl / Creator & phân trang."""
+    """Truy vấn danh sách video Creator với lọc theo Profile / Lượt Crawl / Tim / Thời lượng & phân trang."""
     rt = get_creator_reup_runtime()
     try:
         page = int(request.args.get("page") or 1)
@@ -17962,11 +18354,18 @@ def api_creator_reup_videos():
         page_size = int(request.args.get("page_size") or request.args.get("limit") or 24)
     except ValueError:
         page_size = 24
+    try:
+        min_likes = int(request.args.get("min_likes") or 0)
+    except ValueError:
+        min_likes = 0
     paged = rt["store"].query_videos_paged(
         platform=request.args.get("platform"),
         creator_id=request.args.get("creator_id"),
         request_id=request.args.get("request_id"),
         crawl_id=request.args.get("crawl_id"),
+        profile_slug=request.args.get("profile_slug"),
+        min_likes=min_likes if min_likes > 0 else None,
+        duration_bucket=request.args.get("duration_bucket"),
         filter_status=request.args.get("filter_status"),
         rights_status=request.args.get("rights_status"),
         dedup_status=request.args.get("dedup_status"),
@@ -17984,6 +18383,40 @@ def api_creator_reup_videos():
             "page_size": paged["page_size"],
             "total_pages": paged["total_pages"],
         },
+        "facets": rt["store"].list_facets(),
+        "summary": rt["store"].get_summary(),
+    })
+
+
+@app.route("/api/creator_reup/crawl/assign_profile", methods=["POST"])
+def api_creator_reup_crawl_assign_profile():
+    """Gán toàn bộ video trong 1 lượt Crawl/Import JSON vào 1 Profile Page cố định."""
+    rt = get_creator_reup_runtime()
+    body = request.get_json(silent=True) or {}
+    crawl_id = str(body.get("crawl_id") or "").strip()
+    profile_slug = str(body.get("profile_slug") or "").strip()
+    if not crawl_id or crawl_id == "all":
+        return jsonify({"ok": False, "error": "Chưa chọn lượt Crawl/Import cụ thể."}), 400
+    updated = rt["store"].assign_profile_to_crawl(crawl_id, profile_slug)
+    return jsonify({
+        "ok": True,
+        "updated": updated,
+        "crawl_id": crawl_id,
+        "profile_slug": profile_slug,
+        "facets": rt["store"].list_facets(),
+        "summary": rt["store"].get_summary(),
+    })
+
+
+@app.route("/api/creator_reup/crawl/<crawl_id>", methods=["DELETE"])
+def api_creator_reup_crawl_delete(crawl_id: str):
+    """Xóa toàn bộ video chưa chạy hàng đợi của 1 lượt Crawl/Import cũ."""
+    rt = get_creator_reup_runtime()
+    res = rt["store"].delete_crawl_run(crawl_id)
+    return jsonify({
+        "ok": True,
+        "crawl_id": crawl_id,
+        **res,
         "facets": rt["store"].list_facets(),
         "summary": rt["store"].get_summary(),
     })
@@ -18066,14 +18499,14 @@ def _lookup_creator_video_meta(store, video_key: str):
     try:
         with store._connect() as conn:
             row = conn.execute(
-                "SELECT title, creator_name, creator_id FROM creator_videos WHERE video_key = ?",
+                "SELECT title, creator_name, creator_id, COALESCE(target_profile_slug, '') AS target_profile_slug FROM creator_videos WHERE video_key = ?",
                 (video_key,),
             ).fetchone()
             if row:
                 return dict(row)
     except Exception:
         pass
-    return {"title": "", "creator_name": "", "creator_id": ""}
+    return {"title": "", "creator_name": "", "creator_id": "", "target_profile_slug": ""}
 
 
 @app.route("/api/creator_reup/run_selected", methods=["POST"])
@@ -18184,25 +18617,33 @@ def api_creator_reup_run_selected():
         rs_mod_cfg = load_mod("reup_settings", "reup_settings.py")
         rs_snap = rs_mod_cfg.load_reup_settings()
         body_rs_req = body.get("reup_settings") if isinstance(body.get("reup_settings"), dict) else {}
+        use_profile_settings = bool(body.get("use_profile_settings", False))
         req_pslug = str(body.get("profile_slug") or "").strip()
-        auto_by_creator = bool(rs_snap.get("auto_profile_by_creator", True))
+        auto_by_creator = bool(rs_snap.get("auto_profile_by_creator", False))
         for c_job in jobs:
             meta_row = _lookup_creator_video_meta(store, c_job["video_key"])
             c_name = str(meta_row.get("creator_name") or "").strip()
             c_id = str(meta_row.get("creator_id") or "").strip()
+            vid_pslug = str(meta_row.get("target_profile_slug") or "").strip()
             c_title = str(meta_row.get("title") or c_job.get("title") or c_job["video_key"])
 
             if req_pslug and req_pslug != "auto":
                 prof_obj = vault_manager.get_profile("reup", req_pslug) or {"slug": req_pslug, "name": req_pslug}
-            elif auto_by_creator and (c_name or c_id):
+            elif vid_pslug:
+                prof_obj = vault_manager.get_profile("reup", vid_pslug) or {"slug": vid_pslug, "name": vid_pslug}
+            elif (req_pslug == "auto" or auto_by_creator) and (c_name or c_id):
                 prof_obj = vault_manager.ensure_creator_profile(creator_name=c_name, creator_id=c_id)
             else:
-                prof_obj = vault_manager.get_profile("reup", "default") or {"slug": "default", "name": "Reup Chung"}
+                def_slug = str(rs_snap.get("default_profile_slug") or "default").strip() or "default"
+                prof_obj = vault_manager.get_profile("reup", def_slug) or vault_manager.get_profile("reup", "default") or {"slug": "default", "name": "Reup Chung"}
 
             pslug = prof_obj.get("slug") or "default"
             pname = prof_obj.get("name") or pslug
             prof_rs = rs_mod_cfg.load_profile_reup_settings(pslug)
-            eff_rs = rs_mod_cfg.merge_with_defaults({**prof_rs, **body_rs_req, **explicit_body_cfg})
+            if use_profile_settings or (not body_rs_req and not explicit_body_cfg):
+                eff_rs = rs_mod_cfg.merge_with_defaults(prof_rs)
+            else:
+                eff_rs = rs_mod_cfg.merge_with_defaults({**prof_rs, **body_rs_req, **explicit_body_cfg})
             job_profile_map[c_job["job_id"]] = {
                 "profile_slug": pslug,
                 "profile_name": pname,

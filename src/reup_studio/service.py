@@ -469,7 +469,7 @@ def run_prepare_stage(
                     ocr_engine=str(cfg.get("ocr_engine") or "auto"),
                     ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
                     segments=segs,
-                    tracking_mode=str(cfg.get("ocr_tracking_mode") or "dynamic_sub_only"),
+                    tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                     ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
                 )
                 if detected_band.get("detected") and detected_band.get("mask_y_percent") is not None:
@@ -658,7 +658,7 @@ def run_render_stage(
                         ocr_engine=str(cfg.get("ocr_engine") or "auto"),
                         ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
                         segments=enriched_segs,
-                        tracking_mode=str(cfg.get("ocr_tracking_mode") or "dynamic_sub_only"),
+                        tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                         ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
                     )
                     if det_r.get("detected"):
@@ -686,7 +686,7 @@ def run_render_stage(
         anti_reup_flag = bool(cfg.get("anti_reup", True))
         zoom_val = max(100, min(int(cfg.get("zoom_percent") or (104 if anti_reup_flag else 100)), 125))
         crop_ratio = 1.0 / (zoom_val / 100.0) if (anti_reup_flag or zoom_val > 100) else 1.0
-        eff_sub_pos_mode = str(job.get("subtitle_position_mode") or cfg.get("subtitle_position_mode") or "at_old_sub")
+        eff_sub_pos_mode = str(job.get("subtitle_position_mode") or cfg.get("subtitle_position_mode") or "auto_by_aspect")
         eff_sub_y = float(job.get("subtitle_y_percent") if job.get("subtitle_y_percent") is not None else cfg.get("subtitle_y_percent", 0.76))
         eff_sub_fs = int(job.get("subtitle_font_size") if job.get("subtitle_font_size") is not None else cfg.get("subtitle_font_size", 58))
         sub_layout = reup_pipeline.compute_effective_subtitle_layout(
@@ -721,6 +721,7 @@ def run_render_stage(
             margin_r=int(sub_layout["margin_r"]),
             subtitle_display_mode=str(cfg.get("subtitle_display_mode") or "progressive_1line"),
             subtitle_max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 30),
+            video_title_mode=str(cfg.get("video_title_mode") or "off"),
         )
 
         profile_slug = str(job.get("profile_slug") or "default").strip() or "default"
@@ -755,12 +756,13 @@ def run_render_stage(
             anti_reup=bool(cfg.get("anti_reup", True)),
             mirror_video=bool(cfg.get("mirror_video", False)),
             duration_sec=dur_sec,
-            subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "feathered_blur")),
+            subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
             mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
             mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
             mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
-            mask_blur_strength=int(cfg.get("mask_blur_strength", 14)),
+            mask_blur_strength=int(cfg.get("mask_blur_strength", 18)),
             mask_feather_px=int(cfg.get("mask_feather_px", 32)),
+            mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.38)),
             mask_boxes=render_boxes,
             zoom_percent=int(cfg.get("zoom_percent", 102)),
             meme_inserts=meme_inserts,
