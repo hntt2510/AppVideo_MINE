@@ -9,10 +9,14 @@ from .job_store import (
     update_segments,
 )
 from .service import (
+    bulk_delete_jobs,
+    bulk_retry_jobs,
     cancel_job,
     detect_job_ocr,
     extract_preview_frame_if_missing,
     get_max_workers,
+    has_ready_source_for_render,
+    retry_job,
     run_prepare_stage,
     run_render_stage,
     set_max_workers,
@@ -22,6 +26,8 @@ from .service import (
 )
 
 __all__ = [
+    "bulk_delete_jobs",
+    "bulk_retry_jobs",
     "cancel_job",
     "create_job",
     "delete_job",
@@ -29,7 +35,9 @@ __all__ = [
     "extract_preview_frame_if_missing",
     "get_job",
     "get_max_workers",
+    "has_ready_source_for_render",
     "list_jobs",
+    "retry_job",
     "set_max_workers",
     "update_job",
     "update_mask_config",

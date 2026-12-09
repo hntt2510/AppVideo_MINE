@@ -6,7 +6,7 @@ import concurrent.futures
 import os
 import subprocess
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from . import job_store
 
@@ -881,6 +881,190 @@ def start_job_async(
     _get_executor().submit(_worker)
 
 
+def has_ready_source_for_render(job: Optional[Dict[str, Any]]) -> bool:
+    """Return True if an existing job already has a valid downloaded video and segments."""
+    if not isinstance(job, dict):
+        return False
+    segs = job.get("segments") or []
+    if not isinstance(segs, list) or len(segs) == 0:
+        return False
+    src_vid = str(job.get("source_video") or "").strip()
+    if src_vid and os.path.isfile(src_vid):
+        return True
+    work_dir = str(job.get("work_dir") or "").strip()
+    if work_dir:
+        try:
+            import reup_pipeline
+
+            cached = reup_pipeline._find_valid_cached_source(work_dir)
+            if cached and os.path.isfile(cached):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def retry_job(
+    job_id: str,
+    *,
+    custom_cookies: str = "",
+    force_prepare: bool = False,
+    override_settings: Optional[Dict[str, Any]] = None,
+    auto_render: Optional[bool] = None,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retry or re-render an existing Reup job strictly in-place (reusing exact job_id)."""
+    import reup_settings
+
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return {"ok": False, "job_id": job_id, "error": "not_found"}
+
+    cur_status = str(job.get("status") or "").strip().lower()
+    if cur_status in ("queued", "preparing", "rendering"):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "already_active",
+            "job_id": job_id,
+            "job": job,
+        }
+
+    pslug = str(job.get("profile_slug") or "default").strip() or "default"
+    fresh_snap = reup_settings.load_profile_reup_settings(pslug)
+    merged_snap = dict(fresh_snap)
+    if isinstance(override_settings, dict) and override_settings:
+        merged_snap = reup_settings.merge_with_defaults({**fresh_snap, **override_settings})
+
+    can_render_directly = (not force_prepare) and has_ready_source_for_render(job)
+    eff_auto_render = bool(job.get("auto_render", True)) if auto_render is None else bool(auto_render)
+
+    updates: Dict[str, Any] = {
+        "status": "queued",
+        "step": "queued",
+        "progress": 2,
+        "error": "",
+        "auto_render": eff_auto_render,
+        "settings_snapshot": merged_snap,
+        "message": (
+            "Đang xếp hàng render lại từ TTS..."
+            if can_render_directly
+            else "Đang xếp hàng tải & xử lý lại từ đầu..."
+        ),
+    }
+    if custom_cookies and custom_cookies.strip():
+        updates["has_custom_cookies"] = True
+
+    job_store.append_log(
+        job_id,
+        "🔄 Chạy lại Job tại chỗ (tái sử dụng đúng job_id, không tạo bản trùng)...",
+        work_root=work_root,
+    )
+    updated_job = job_store.update_job(job_id, updates, work_root=work_root) or job
+
+    if can_render_directly:
+        start_render_async(job_id, override_settings=override_settings, work_root=work_root)
+        mode = "render"
+    else:
+        start_job_async(
+            job_id,
+            custom_cookies=custom_cookies,
+            auto_render=eff_auto_render,
+            work_root=work_root,
+        )
+        mode = "prepare_and_render" if eff_auto_render else "prepare"
+
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "mode": mode,
+        "job": updated_job,
+    }
+
+
+def _dedupe_ids(job_ids: List[str]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for raw in job_ids or []:
+        jid = str(raw or "").strip()
+        if jid and jid not in seen:
+            seen.add(jid)
+            out.append(jid)
+    return out
+
+
+def bulk_retry_jobs(
+    job_ids: List[str],
+    *,
+    custom_cookies: str = "",
+    force_prepare: bool = False,
+    override_settings: Optional[Dict[str, Any]] = None,
+    auto_render: Optional[bool] = None,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retry multiple Reup jobs in-place without spawning duplicate jobs."""
+    retried_ids: List[str] = []
+    skipped_ids: List[str] = []
+    failed_ids: List[str] = []
+    results: List[Dict[str, Any]] = []
+
+    for jid in _dedupe_ids(job_ids):
+        res = retry_job(
+            jid,
+            custom_cookies=custom_cookies,
+            force_prepare=force_prepare,
+            override_settings=override_settings,
+            auto_render=auto_render,
+            work_root=work_root,
+        )
+        results.append(res)
+        if res.get("ok"):
+            retried_ids.append(jid)
+        elif res.get("skipped"):
+            skipped_ids.append(jid)
+        else:
+            failed_ids.append(jid)
+
+    return {
+        "ok": True,
+        "retried_ids": retried_ids,
+        "retried_count": len(retried_ids),
+        "skipped_ids": skipped_ids,
+        "skipped_count": len(skipped_ids),
+        "failed_ids": failed_ids,
+        "results": results,
+    }
+
+
+def bulk_delete_jobs(
+    job_ids: List[str],
+    *,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Cancel queued jobs if needed and delete selected Reup jobs cleanly."""
+    deleted_ids: List[str] = []
+    not_found_ids: List[str] = []
+
+    for jid in _dedupe_ids(job_ids):
+        job = job_store.get_job(jid, work_root=work_root)
+        if not job:
+            not_found_ids.append(jid)
+            continue
+        if str(job.get("status") or "").strip().lower() == "queued":
+            cancel_job(jid, work_root=work_root)
+        if job_store.delete_job(jid, work_root=work_root):
+            deleted_ids.append(jid)
+        else:
+            not_found_ids.append(jid)
+
+    return {
+        "ok": True,
+        "deleted_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
+        "not_found_ids": not_found_ids,
+    }
+
+
 def start_render_async(
     job_id: str,
     *,
@@ -898,3 +1082,187 @@ def start_render_async(
             pass
 
     _get_executor().submit(_worker)
+
+
+def has_ready_source_for_render(job: Optional[Dict[str, Any]]) -> bool:
+    """Return True if an existing job already has a valid downloaded video and segments."""
+    if not isinstance(job, dict):
+        return False
+    segs = job.get("segments") or []
+    if not isinstance(segs, list) or len(segs) == 0:
+        return False
+    src_vid = str(job.get("source_video") or "").strip()
+    if src_vid and os.path.isfile(src_vid):
+        return True
+    work_dir = str(job.get("work_dir") or "").strip()
+    if work_dir:
+        try:
+            import reup_pipeline
+
+            cached = reup_pipeline._find_valid_cached_source(work_dir)
+            if cached and os.path.isfile(cached):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def retry_job(
+    job_id: str,
+    *,
+    custom_cookies: str = "",
+    force_prepare: bool = False,
+    override_settings: Optional[Dict[str, Any]] = None,
+    auto_render: Optional[bool] = None,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retry or re-render an existing Reup job strictly in-place (reusing exact job_id)."""
+    import reup_settings
+
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return {"ok": False, "job_id": job_id, "error": "not_found"}
+
+    cur_status = str(job.get("status") or "").strip().lower()
+    if cur_status in ("queued", "preparing", "rendering"):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "already_active",
+            "job_id": job_id,
+            "job": job,
+        }
+
+    pslug = str(job.get("profile_slug") or "default").strip() or "default"
+    fresh_snap = reup_settings.load_profile_reup_settings(pslug)
+    merged_snap = dict(fresh_snap)
+    if isinstance(override_settings, dict) and override_settings:
+        merged_snap = reup_settings.merge_with_defaults({**fresh_snap, **override_settings})
+
+    can_render_directly = (not force_prepare) and has_ready_source_for_render(job)
+    eff_auto_render = bool(job.get("auto_render", True)) if auto_render is None else bool(auto_render)
+
+    updates: Dict[str, Any] = {
+        "status": "queued",
+        "step": "queued",
+        "progress": 2,
+        "error": "",
+        "auto_render": eff_auto_render,
+        "settings_snapshot": merged_snap,
+        "message": (
+            "Đang xếp hàng render lại từ TTS..."
+            if can_render_directly
+            else "Đang xếp hàng tải & xử lý lại từ đầu..."
+        ),
+    }
+    if custom_cookies and custom_cookies.strip():
+        updates["has_custom_cookies"] = True
+
+    job_store.append_log(
+        job_id,
+        "🔄 Chạy lại Job tại chỗ (tái sử dụng đúng job_id, không tạo bản trùng)...",
+        work_root=work_root,
+    )
+    updated_job = job_store.update_job(job_id, updates, work_root=work_root) or job
+
+    if can_render_directly:
+        start_render_async(job_id, override_settings=override_settings, work_root=work_root)
+        mode = "render"
+    else:
+        start_job_async(
+            job_id,
+            custom_cookies=custom_cookies,
+            auto_render=eff_auto_render,
+            work_root=work_root,
+        )
+        mode = "prepare_and_render" if eff_auto_render else "prepare"
+
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "mode": mode,
+        "job": updated_job,
+    }
+
+
+def _dedupe_ids(job_ids: List[str]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for raw in job_ids or []:
+        jid = str(raw or "").strip()
+        if jid and jid not in seen:
+            seen.add(jid)
+            out.append(jid)
+    return out
+
+
+def bulk_retry_jobs(
+    job_ids: List[str],
+    *,
+    custom_cookies: str = "",
+    force_prepare: bool = False,
+    override_settings: Optional[Dict[str, Any]] = None,
+    auto_render: Optional[bool] = None,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retry multiple Reup jobs in-place without spawning duplicate jobs."""
+    retried_ids: List[str] = []
+    skipped_ids: List[str] = []
+    failed_ids: List[str] = []
+    results: List[Dict[str, Any]] = []
+
+    for jid in _dedupe_ids(job_ids):
+        res = retry_job(
+            jid,
+            custom_cookies=custom_cookies,
+            force_prepare=force_prepare,
+            override_settings=override_settings,
+            auto_render=auto_render,
+            work_root=work_root,
+        )
+        results.append(res)
+        if res.get("ok"):
+            retried_ids.append(jid)
+        elif res.get("skipped"):
+            skipped_ids.append(jid)
+        else:
+            failed_ids.append(jid)
+
+    return {
+        "ok": True,
+        "retried_ids": retried_ids,
+        "retried_count": len(retried_ids),
+        "skipped_ids": skipped_ids,
+        "skipped_count": len(skipped_ids),
+        "failed_ids": failed_ids,
+        "results": results,
+    }
+
+
+def bulk_delete_jobs(
+    job_ids: List[str],
+    *,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Cancel queued jobs if needed and delete selected Reup jobs cleanly."""
+    deleted_ids: List[str] = []
+    not_found_ids: List[str] = []
+
+    for jid in _dedupe_ids(job_ids):
+        job = job_store.get_job(jid, work_root=work_root)
+        if not job:
+            not_found_ids.append(jid)
+            continue
+        if str(job.get("status") or "").strip().lower() == "queued":
+            cancel_job(jid, work_root=work_root)
+        if job_store.delete_job(jid, work_root=work_root):
+            deleted_ids.append(jid)
+        else:
+            not_found_ids.append(jid)
+
+    return {
+        "ok": True,
+        "deleted_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
+        "not_found_ids": not_found_ids,
+    }

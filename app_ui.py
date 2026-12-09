@@ -1012,12 +1012,34 @@ HTML_TEMPLATE = """
               {{ flt.lbl }}
             </button>
           </div>
+          <div v-if="filteredReupJobs.length > 0 || selectedReupJobsCount > 0"
+            class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-slate-500/25 bg-black/15 text-[11px]">
+            <button type="button" @click="toggleSelectAllFilteredReupJobs()"
+              class="inline-flex items-center gap-1.5 font-semibold opacity-85 hover:opacity-100 cursor-pointer">
+              <input type="checkbox" :checked="allFilteredReupJobsSelected" @click.stop="toggleSelectAllFilteredReupJobs()" class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer">
+              <span>{{ allFilteredReupJobsSelected ? 'Bỏ chọn' : 'Chọn tất cả' }} ({{ filteredReupJobs.length }})</span>
+            </button>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" @click="bulkRetryReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
+                class="px-2 py-1 rounded-lg bg-amber-600/85 hover:bg-amber-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+                🔄 Chạy lại ({{ selectedReupJobsCount }})
+              </button>
+              <button type="button" @click="bulkDeleteReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
+                class="px-2 py-1 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+                🗑️ Xóa ({{ selectedReupJobsCount }})
+              </button>
+            </div>
+          </div>
           <div v-if="filteredReupJobs.length === 0" class="text-xs opacity-70 py-8 text-center">Chưa có Job nào khớp bộ lọc.</div>
           <div class="space-y-2 max-h-[680px] overflow-y-auto pr-1">
             <div v-for="j in filteredReupJobs" :key="j.job_id" @click="selectReupJob(j.job_id)"
-              :class="['p-3 rounded-xl border cursor-pointer transition sage-card-interactive', selectedReupJob && selectedReupJob.job_id === j.job_id ? 'border-[#789575] bg-[#789575]/15' : 'border-slate-500/25 hover:border-[#789575]/60']">
+              :class="['p-3 rounded-xl border cursor-pointer transition sage-card-interactive',
+                selectedReupJob && selectedReupJob.job_id === j.job_id ? 'border-[#789575] bg-[#789575]/15' :
+                ((selectedReupJobIds || []).includes(j.job_id) ? 'border-amber-500/60 bg-amber-500/10' : 'border-slate-500/25 hover:border-[#789575]/60')]">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-1.5 min-w-0">
+                  <input type="checkbox" :value="j.job_id" v-model="selectedReupJobIds" @click.stop
+                    class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer shrink-0" title="Chọn Job này">
                   <span class="text-[11px] font-bold px-2 py-0.5 rounded sage-badge">{{ j.platform }}</span>
                   <span v-if="j.profile_name || j.profile_slug" class="text-[10px] px-1.5 py-0.5 rounded border border-[#789575]/40 truncate max-w-[110px]">👤 {{ j.profile_name || j.profile_slug }}</span>
                 </div>
@@ -1027,6 +1049,9 @@ HTML_TEMPLATE = """
                     <i v-if="['queued','preparing','rendering'].includes(j.status)" class="fa-solid fa-spinner fa-spin text-[10px]"></i>
                     {{ j.status === 'done' ? 'Hoàn thành' : (j.status === 'ready_for_edit' ? 'Chờ biên tập' : (j.status === 'failed' ? 'Lỗi' : (j.status === 'cancelled' ? 'Đã hủy' : (j.status + ' (' + (j.progress || 0) + '%)')))) }}
                   </span>
+                  <button v-if="['failed','cancelled'].includes(j.status)" type="button" @click.stop="retryReupJob(j)"
+                    class="px-1.5 py-0.5 rounded bg-amber-600/85 hover:bg-amber-500 text-white text-[10px] font-bold cursor-pointer"
+                    title="Chạy lại đúng Job này (không tạo bản trùng)">🔄</button>
                   <button v-if="j.status === 'queued'" type="button" @click.stop="cancelReupJob(j.job_id)"
                     class="px-1.5 py-0.5 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Hủy chờ</button>
                 </div>
@@ -1051,7 +1076,7 @@ HTML_TEMPLATE = """
                 </a>
               </div>
               <div class="flex flex-wrap items-center gap-2">
-                <button v-if="selectedReupJob.status === 'failed'" type="button" @click="retryReupJob(selectedReupJob)" class="px-3 py-1.5 rounded-lg text-xs bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer">🔄 Thử Lại</button>
+                <button v-if="['failed','cancelled'].includes(selectedReupJob.status)" type="button" @click="retryReupJob(selectedReupJob)" class="px-3 py-1.5 rounded-lg text-xs bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer">🔄 Thử Lại</button>
                 <button type="button" @click="saveReupJobSegments()" class="px-3 py-1.5 rounded-lg text-xs datta-btn-purple cursor-pointer">💾 Lưu Kịch Bản</button>
                 <button type="button" @click="renderSelectedReupJob()" :disabled="['queued','preparing','rendering'].includes(selectedReupJob.status)"
                   class="px-3.5 py-1.5 rounded-lg text-xs datta-btn-teal cursor-pointer disabled:opacity-50">🎬 Lưu &amp; Render Từ TTS</button>
@@ -8733,6 +8758,8 @@ HTML_TEMPLATE = """
           regeneratingThumbFolder: '',
           reupJobs: [],
           selectedReupJob: null,
+          selectedReupJobIds: [],
+          reupBulkBusy: false,
           reupJobStatusFilter: 'all',
           reupPollTimer: null,
           reupSegmentsDirty: false,
@@ -9241,6 +9268,14 @@ HTML_TEMPLATE = """
         },
         reupActiveQueuedCount() {
           return (this.reupJobs || []).filter(j => ['queued', 'preparing', 'rendering'].includes(String(j.status || '').toLowerCase())).length;
+        },
+        allFilteredReupJobsSelected() {
+          const list = this.filteredReupJobs || [];
+          const sel = this.selectedReupJobIds || [];
+          return list.length > 0 && list.every(j => sel.includes(j.job_id));
+        },
+        selectedReupJobsCount() {
+          return (this.selectedReupJobIds || []).length;
         },
         threadsVaultOutputs() {
           const list = (this.vaultVideos || []).filter(v => (v.vault || (String(v.rel_video || '').startsWith('reup') ? 'reup' : 'threads')) === 'threads');
@@ -14564,6 +14599,8 @@ HTML_TEMPLATE = """
             const data = await res.json();
             if (data.success && Array.isArray(data.jobs)) {
               this.reupJobs = data.jobs;
+              const liveIds = new Set(data.jobs.map(j => j.job_id));
+              this.selectedReupJobIds = (this.selectedReupJobIds || []).filter(id => liveIds.has(id));
               if (this.selectedReupJob) {
                 const updated = data.jobs.find(j => j.job_id === this.selectedReupJob.job_id);
                 if (updated) {
@@ -14585,6 +14622,8 @@ HTML_TEMPLATE = """
                       this.reupPreviewBust = Date.now();
                     }
                   }
+                } else {
+                  this.selectedReupJob = data.jobs.length ? data.jobs[0] : null;
                 }
               } else if (data.jobs.length && this.currentTab === 'reup_editor') {
                 this.selectedReupJob = data.jobs[0];
@@ -14664,18 +14703,105 @@ HTML_TEMPLATE = """
           const lines = (this.reup.urlsText || '').split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean);
           await this._submitReupJobs(lines, { autoRender: false });
         },
-        async retryReupJob(job) {
-          if (!job) return;
-          if ((job.segments || []).length > 0 && job.source_video) {
-            this.selectedReupJob = job;
-            await this.renderSelectedReupJob();
-            return;
+        toggleSelectAllFilteredReupJobs() {
+          const filteredIds = (this.filteredReupJobs || []).map(j => j.job_id);
+          if (!filteredIds.length) return;
+          const cur = new Set(this.selectedReupJobIds || []);
+          if (this.allFilteredReupJobsSelected) {
+            filteredIds.forEach(id => cur.delete(id));
+          } else {
+            filteredIds.forEach(id => cur.add(id));
           }
-          await this._submitReupJobs([job.source_url], {
-            autoRender: Boolean(job.auto_render),
-            title: job.title || '',
-            creatorVideoKey: job.creator_video_key || ''
-          });
+          this.selectedReupJobIds = Array.from(cur);
+        },
+        async retryReupJob(job) {
+          if (!job || !job.job_id) return;
+          try {
+            const res = await fetch('/api/reup/jobs/' + encodeURIComponent(job.job_id) + '/retry', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                custom_cookies: (this.reup.customCookiesText || '').trim()
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              if (this.selectedReupJob && this.selectedReupJob.job_id === job.job_id && data.job) {
+                this.selectedReupJob = data.job;
+              }
+              await this.loadReupJobs();
+              this.startReupPolling();
+              this.notify(
+                data.mode === 'render'
+                  ? '🔄 Đang render lại đúng Job này từ bước TTS (không tạo bản trùng)!'
+                  : '🔄 Đang xếp hàng chạy lại đúng Job này (không tạo bản trùng)!',
+                'success'
+              );
+            } else {
+              this.notify('⚠️ ' + (data.error || 'Không thể chạy lại Job này'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi chạy lại Job: ' + (e.message || e), 'error');
+          }
+        },
+        async bulkRetryReupJobs() {
+          const ids = (this.selectedReupJobIds || []).slice();
+          if (!ids.length || this.reupBulkBusy) return;
+          this.reupBulkBusy = true;
+          try {
+            const res = await fetch('/api/reup/jobs/bulk_retry', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                job_ids: ids,
+                custom_cookies: (this.reup.customCookiesText || '').trim()
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.selectedReupJobIds = [];
+              await this.loadReupJobs();
+              this.startReupPolling();
+              const msg = `🔄 Đã xếp hàng chạy lại ${data.retried_count || 0} Job tại chỗ`
+                + (data.skipped_count ? ` (${data.skipped_count} Job đang chạy được bỏ qua)` : '') + '!';
+              this.notify(msg, data.retried_count > 0 ? 'success' : 'warning');
+            } else {
+              this.notify('❌ ' + (data.error || 'Lỗi chạy lại hàng loạt'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi chạy lại hàng loạt: ' + (e.message || e), 'error');
+          } finally {
+            this.reupBulkBusy = false;
+          }
+        },
+        async bulkDeleteReupJobs() {
+          const ids = (this.selectedReupJobIds || []).slice();
+          if (!ids.length || this.reupBulkBusy) return;
+          if (!window.confirm(`Xóa ${ids.length} Job Reup đã chọn khỏi hàng đợi?`)) return;
+          this.reupBulkBusy = true;
+          try {
+            const res = await fetch('/api/reup/jobs/bulk_delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ job_ids: ids })
+            });
+            const data = await res.json();
+            if (data.success) {
+              const delSet = new Set(data.deleted_ids || ids);
+              if (this.selectedReupJob && delSet.has(this.selectedReupJob.job_id)) {
+                this.selectedReupJob = null;
+              }
+              this.selectedReupJobIds = (this.selectedReupJobIds || []).filter(id => !delSet.has(id));
+              await this.loadReupJobs();
+              this.notify(`🗑️ Đã xóa ${data.deleted_count || 0} Job khỏi hàng đợi!`, 'success');
+            } else {
+              this.notify('❌ ' + (data.error || 'Lỗi xóa hàng loạt'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi xóa hàng loạt: ' + (e.message || e), 'error');
+          } finally {
+            this.reupBulkBusy = false;
+          }
         },
         addMemeToSelectedJob() {
           if (!this.selectedReupJob || !this.manualMemeDraft.meme_file) return;
@@ -14716,16 +14842,27 @@ HTML_TEMPLATE = """
         },
         async renderSelectedReupJob() {
           if (!this.selectedReupJob) return;
-          await this.saveReupJobSegments();
+          if ((this.selectedReupJob.segments || []).length > 0) {
+            await this.saveReupJobSegments();
+          }
           const res = await fetch('/api/reup/jobs/' + encodeURIComponent(this.selectedReupJob.job_id) + '/render', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ override_settings: this.reupSettings })
+            body: JSON.stringify({
+              override_settings: this.reupSettings,
+              custom_cookies: (this.reup.customCookiesText || '').trim()
+            })
           });
           const data = await res.json();
           if (data.success) {
-            this.selectedReupJob.status = 'rendering';
-            this.notify('🎬 Đang render lại từ bước TTS -> FFmpeg...', 'success');
+            this.selectedReupJob.status = data.mode === 'prepare_and_render' ? 'queued' : 'rendering';
+            await this.loadReupJobs();
+            this.notify(
+              data.mode === 'prepare_and_render'
+                ? '🔄 Job thiếu file nguồn, đang tải & xử lý lại tại chỗ (không tạo bản trùng)...'
+                : '🎬 Đang render lại từ bước TTS -> FFmpeg...',
+              'success'
+            );
             this.startReupPolling();
           } else {
             this.notify('❌ ' + (data.error || 'Lỗi render'), 'error');
@@ -14735,6 +14872,7 @@ HTML_TEMPLATE = """
           const res = await fetch('/api/reup/jobs/' + encodeURIComponent(jobId), { method: 'DELETE' });
           const data = await res.json();
           if (data.success) {
+            this.selectedReupJobIds = (this.selectedReupJobIds || []).filter(id => id !== jobId);
             if (this.selectedReupJob && this.selectedReupJob.job_id === jobId) this.selectedReupJob = null;
             await this.loadReupJobs();
           }
@@ -17681,6 +17819,39 @@ def api_reup_jobs():
     return jsonify({"success": True, "jobs": created})
 
 
+@app.route("/api/reup/jobs/bulk_retry", methods=["POST"])
+def api_reup_jobs_bulk_retry():
+    """Chạy lại hàng loạt Job Reup tại chỗ (giữ nguyên job_id, không tạo bản trùng)."""
+    import reup_studio
+
+    body = request.get_json(silent=True) or {}
+    job_ids = [str(x).strip() for x in (body.get("job_ids") or []) if str(x).strip()]
+    if not job_ids:
+        return jsonify({"success": False, "error": "Chưa chọn Job nào để chạy lại."}), 400
+    auto_render_raw = body.get("auto_render")
+    res = reup_studio.bulk_retry_jobs(
+        job_ids,
+        custom_cookies=str(body.get("custom_cookies") or ""),
+        force_prepare=bool(body.get("force_prepare", False)),
+        override_settings=body.get("override_settings") if isinstance(body.get("override_settings"), dict) else None,
+        auto_render=None if auto_render_raw is None else bool(auto_render_raw),
+    )
+    return jsonify({"success": True, **res})
+
+
+@app.route("/api/reup/jobs/bulk_delete", methods=["POST"])
+def api_reup_jobs_bulk_delete():
+    """Xóa hàng loạt Job Reup đã chọn khỏi hàng đợi."""
+    import reup_studio
+
+    body = request.get_json(silent=True) or {}
+    job_ids = [str(x).strip() for x in (body.get("job_ids") or []) if str(x).strip()]
+    if not job_ids:
+        return jsonify({"success": False, "error": "Chưa chọn Job nào để xóa."}), 400
+    res = reup_studio.bulk_delete_jobs(job_ids)
+    return jsonify({"success": True, **res})
+
+
 @app.route("/api/reup/jobs/<job_id>", methods=["GET", "DELETE"])
 def api_reup_job_detail(job_id: str):
     """Xem chi tiết hoặc xóa 1 Job Reup Studio."""
@@ -17989,16 +18160,62 @@ def api_reup_job_cancel(job_id: str):
     return jsonify({"success": True, "job": job})
 
 
+@app.route("/api/reup/jobs/<job_id>/retry", methods=["POST"])
+def api_reup_job_retry(job_id: str):
+    """Chạy lại 1 Job Reup tại chỗ (giữ nguyên đúng job_id, không tạo job trùng)."""
+    import reup_studio
+
+    body = request.get_json(silent=True) or {}
+    auto_render_raw = body.get("auto_render")
+    res = reup_studio.retry_job(
+        job_id,
+        custom_cookies=str(body.get("custom_cookies") or ""),
+        force_prepare=bool(body.get("force_prepare", False)),
+        override_settings=body.get("override_settings") if isinstance(body.get("override_settings"), dict) else None,
+        auto_render=None if auto_render_raw is None else bool(auto_render_raw),
+    )
+    if res.get("error") == "not_found":
+        return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
+    if res.get("skipped"):
+        return jsonify({
+            "success": False,
+            "skipped": True,
+            "error": "Job này đang chạy hoặc đang chờ trong hàng đợi.",
+            "job": res.get("job"),
+        }), 409
+    return jsonify({"success": True, **res})
+
+
 @app.route("/api/reup/jobs/<job_id>/render", methods=["POST"])
 def api_reup_job_render(job_id: str):
-    """Render lại Job Reup từ bước TTS với kịch bản & settings hiện tại."""
+    """Render lại Job Reup từ bước TTS (nếu thiếu source/thoại thì tự chạy lại prepare tại chỗ)."""
     import reup_studio
     job = reup_studio.get_job(job_id)
     if not job:
         return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
     body = request.get_json(silent=True) or {}
-    reup_studio.start_render_async(job_id, override_settings=body.get("override_settings"))
-    return jsonify({"success": True, "job_id": job_id})
+    override_cfg = body.get("override_settings") if isinstance(body.get("override_settings"), dict) else None
+    if reup_studio.has_ready_source_for_render(job):
+        reup_studio.job_store.update_job(
+            job_id,
+            {"status": "queued", "step": "queued", "progress": 52, "error": "", "message": "Đang xếp hàng render lại từ TTS..."},
+        )
+        reup_studio.start_render_async(job_id, override_settings=override_cfg)
+        return jsonify({"success": True, "job_id": job_id, "mode": "render", "job": reup_studio.get_job(job_id)})
+    res = reup_studio.retry_job(
+        job_id,
+        custom_cookies=str(body.get("custom_cookies") or ""),
+        override_settings=override_cfg,
+        auto_render=True,
+    )
+    if res.get("skipped"):
+        return jsonify({
+            "success": False,
+            "skipped": True,
+            "error": "Job này đang chạy hoặc đang chờ trong hàng đợi.",
+            "job": res.get("job"),
+        }), 409
+    return jsonify({"success": True, "job_id": job_id, "mode": res.get("mode", "prepare_and_render"), "job": res.get("job")})
 
 
 @app.route("/api/reup/jobs/<job_id>/preview_frame", methods=["GET"])
