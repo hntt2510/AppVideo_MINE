@@ -125,3 +125,84 @@ def test_app_ui_has_file_import_event_and_persistent_requested_count():
     assert '@change="importCreatorManualJson($event)"' in src
     assert "async importCreatorManualJson(event)" in src
     assert "app_video_creator_requested_count" in src
+    assert "bypass_filter: Boolean(!opts || opts.bypassFilter !== false)" in src
+
+
+def test_run_selected_bypass_filter_allows_approved_filtered_out_but_blocks_unapproved(tmp_path, monkeypatch):
+    from unittest import mock
+
+    store = CreatorReupStore(data_dir=str(tmp_path / "creator_bypass_db"))
+
+    class _DummyClient:
+        pass
+
+    sync_svc = CreatorDriveSyncService(store, _DummyClient())
+    monkeypatch.setattr(app_ui, "get_creator_reup_runtime", lambda: {"store": store, "sync_service": sync_svc})
+    client = app_ui.app.test_client()
+
+    payload = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "request_id": "creq_bypass_01",
+        "crawl_id": "ccr_20261209_0856_douyin_bypass",
+        "creator": {
+            "creator_id": "MS4wLjABAAAA_BYPASS",
+            "creator_name": "Tester",
+            "profile_url": "https://www.douyin.com/user/MS4wLjABAAAA_BYPASS",
+        },
+        "crawl": {
+            "crawled_at": "2026-12-09T01:56:00Z",
+            "method": "douyin_web_ui",
+            "stop_reason": "profile_exhausted",
+            "filters": {"min_likes": 50000, "max_duration_seconds": 300, "published_within_days": 365, "target_count": 2},
+        },
+        "stats": {"target_count": 2, "stop_reason": "profile_exhausted"},
+        "items": [
+            {
+                "video_id": "7700000000000000001",
+                "video_url": "https://www.douyin.com/video/7700000000000000001",
+                "creator_id": "MS4wLjABAAAA_BYPASS",
+                "content_type": "video",
+                "title": "Approved low-like video",
+                "duration_seconds": 58,
+                "published_at": "2026-12-08T10:00:00Z",
+                "likes": 3200,
+                "views": None,
+            },
+            {
+                "video_id": "7700000000000000002",
+                "video_url": "https://www.douyin.com/video/7700000000000000002",
+                "creator_id": "MS4wLjABAAAA_BYPASS",
+                "content_type": "video",
+                "title": "Unapproved video",
+                "duration_seconds": 55,
+                "published_at": "2026-12-08T10:00:00Z",
+                "likes": 90000,
+                "views": None,
+            },
+        ],
+    }
+    res_imp = client.post("/api/creator_reup/import_json", json={"payload": payload})
+    assert res_imp.status_code == 200
+
+    k_filtered = "douyin:7700000000000000001"
+    k_unapproved = "douyin:7700000000000000002"
+    store.update_video_rights([k_filtered], rights_status="approved_for_reup")
+
+    # Strict default (bypass_filter=False) rejects filtered_out with Vietnamese explanation
+    r_strict = client.post("/api/creator_reup/run_selected", json={"video_keys": [k_filtered]})
+    assert r_strict.status_code == 400
+    assert "Chưa đạt ngưỡng lọc cũ" in r_strict.get_json()["error"]
+
+    # Unapproved video stays blocked even with bypass_filter=True
+    r_unapp = client.post("/api/creator_reup/run_selected", json={"video_keys": [k_unapproved], "bypass_filter": True})
+    assert r_unapp.status_code == 400
+    assert "Chưa bấm Duyệt" in r_unapp.get_json()["error"]
+
+    # Approved filtered_out video succeeds when bypass_filter=True (like UI click)
+    with mock.patch.object(app_ui, "_get_creator_reup_executor", return_value=mock.MagicMock()):
+        r_ok = client.post("/api/creator_reup/run_selected", json={"video_keys": [k_filtered], "bypass_filter": True})
+    assert r_ok.status_code == 200
+    assert r_ok.get_json()["ok"] is True
+    assert r_ok.get_json()["queued"] == 1
+

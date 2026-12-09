@@ -7641,6 +7641,8 @@
                 <div class="flex flex-wrap items-center gap-1 text-[10px]">
                   <span class="px-1.5 py-0.5 rounded bg-slate-500/15 font-mono">{{ v.crawl_id || v.request_id || 'legacy' }}</span>
                   <span>{{ v.duration_seconds ? (v.duration_seconds + 's') : '--' }}</span>
+                  <span v-if="v.likes_display || v.likes_approx || v.likes" class="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 font-semibold">❤️ {{ v.likes_display || formatCreatorCount(v.likes_approx ?? v.likes) }}</span>
+                  <span v-if="v.filter_status && v.filter_status !== 'passed'" class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-semibold" :title="(v.exclusion_reasons || []).join(', ')">⚠️ Chưa đạt lọc</span>
                   <span class="px-1.5 py-0.5 rounded font-semibold"
                     :class="v.rights_status === 'approved_for_reup' ? 'bg-emerald-500/15 text-emerald-700' : (v.rights_status === 'rejected' ? 'bg-rose-500/15 text-rose-500' : 'bg-amber-500/15 text-amber-700')">
                     {{ v.rights_status === 'approved_for_reup' ? '✅ Đã duyệt' : (v.rights_status === 'rejected' ? '⛔ Đã loại' : '⏳ Chờ duyệt') }}
@@ -12041,6 +12043,7 @@
             const payload = {
               video_keys: videoKeys,
               force_reprocess: Boolean(opts && opts.forceReprocess),
+              bypass_filter: Boolean(!opts || opts.bypassFilter !== false),
               voice: this.reup?.voice || this.reupSettings?.voice || 'capcut:BV075_streaming',
               translation_mode: this.reup?.translationMode || this.reupSettings?.translation_mode || 'review_phim',
               frame_mode: this.reup?.frameMode || this.reupSettings?.frame_mode || 'blur_bg',
@@ -12087,16 +12090,20 @@
           }
         },
         async runSelectedCreatorVideos() {
-          await this._dispatchCreatorReup(this.creatorCrawler.selectedKeys.slice());
+          await this._dispatchCreatorReup(this.creatorCrawler.selectedKeys.slice(), { bypassFilter: true });
         },
         async runSingleCreatorVideo(videoObj) {
           if (!videoObj || !videoObj.video_key) return;
-          await this._dispatchCreatorReup([videoObj.video_key]);
+          if (videoObj.rights_status && videoObj.rights_status !== 'approved_for_reup' && videoObj.rights_status !== 'rejected') {
+            await this.updateCreatorVideoRights(videoObj.video_key, 'approved_for_reup');
+            videoObj.rights_status = 'approved_for_reup';
+          }
+          await this._dispatchCreatorReup([videoObj.video_key], { bypassFilter: true });
         },
         async reprocessSingleCreatorVideo(videoObj) {
           if (!videoObj || !videoObj.video_key) return;
           if (!confirm('Video này đã từng Reup trước đó. Bạn chắc chắn muốn đưa vào hàng đợi Reup lại không?')) return;
-          await this._dispatchCreatorReup([videoObj.video_key], { forceReprocess: true });
+          await this._dispatchCreatorReup([videoObj.video_key], { forceReprocess: true, bypassFilter: true });
         },
         formatCreatorDuration(sec) {
           if (sec === null || sec === undefined || sec === '') return '--:--';

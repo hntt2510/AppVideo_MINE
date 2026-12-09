@@ -8235,6 +8235,8 @@ HTML_TEMPLATE = """
                 <div class="flex flex-wrap items-center gap-1 text-[10px]">
                   <span class="px-1.5 py-0.5 rounded bg-slate-500/15 font-mono">{{ v.crawl_id || v.request_id || 'legacy' }}</span>
                   <span>{{ v.duration_seconds ? (v.duration_seconds + 's') : '--' }}</span>
+                  <span v-if="v.likes_display || v.likes_approx || v.likes" class="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 font-semibold">❤️ {{ v.likes_display || formatCreatorCount(v.likes_approx ?? v.likes) }}</span>
+                  <span v-if="v.filter_status && v.filter_status !== 'passed'" class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-semibold" :title="(v.exclusion_reasons || []).join(', ')">⚠️ Chưa đạt lọc</span>
                   <span class="px-1.5 py-0.5 rounded font-semibold"
                     :class="v.rights_status === 'approved_for_reup' ? 'bg-emerald-500/15 text-emerald-700' : (v.rights_status === 'rejected' ? 'bg-rose-500/15 text-rose-500' : 'bg-amber-500/15 text-amber-700')">
                     {{ v.rights_status === 'approved_for_reup' ? '✅ Đã duyệt' : (v.rights_status === 'rejected' ? '⛔ Đã loại' : '⏳ Chờ duyệt') }}
@@ -12635,6 +12637,7 @@ HTML_TEMPLATE = """
             const payload = {
               video_keys: videoKeys,
               force_reprocess: Boolean(opts && opts.forceReprocess),
+              bypass_filter: Boolean(!opts || opts.bypassFilter !== false),
               voice: this.reup?.voice || this.reupSettings?.voice || 'capcut:BV075_streaming',
               translation_mode: this.reup?.translationMode || this.reupSettings?.translation_mode || 'review_phim',
               frame_mode: this.reup?.frameMode || this.reupSettings?.frame_mode || 'blur_bg',
@@ -12681,16 +12684,20 @@ HTML_TEMPLATE = """
           }
         },
         async runSelectedCreatorVideos() {
-          await this._dispatchCreatorReup(this.creatorCrawler.selectedKeys.slice());
+          await this._dispatchCreatorReup(this.creatorCrawler.selectedKeys.slice(), { bypassFilter: true });
         },
         async runSingleCreatorVideo(videoObj) {
           if (!videoObj || !videoObj.video_key) return;
-          await this._dispatchCreatorReup([videoObj.video_key]);
+          if (videoObj.rights_status && videoObj.rights_status !== 'approved_for_reup' && videoObj.rights_status !== 'rejected') {
+            await this.updateCreatorVideoRights(videoObj.video_key, 'approved_for_reup');
+            videoObj.rights_status = 'approved_for_reup';
+          }
+          await this._dispatchCreatorReup([videoObj.video_key], { bypassFilter: true });
         },
         async reprocessSingleCreatorVideo(videoObj) {
           if (!videoObj || !videoObj.video_key) return;
           if (!confirm('Video này đã từng Reup trước đó. Bạn chắc chắn muốn đưa vào hàng đợi Reup lại không?')) return;
-          await this._dispatchCreatorReup([videoObj.video_key], { forceReprocess: true });
+          await this._dispatchCreatorReup([videoObj.video_key], { forceReprocess: true, bypassFilter: true });
         },
         formatCreatorDuration(sec) {
           if (sec === null || sec === undefined || sec === '') return '--:--';
@@ -18107,12 +18114,15 @@ def api_creator_reup_run_selected():
     store = rt["store"]
     skipped_duplicates = []
     force_reprocess = bool(body.get("force_reprocess", False))
+    bypass_filter = bool(body.get("bypass_filter", False))
 
     with _creator_reup_run_lock:
         if sync_execution and tracker.get_state().get("is_running"):
             return jsonify({"ok": False, "error": "Hệ thống đang chạy một tiến trình render khác."}), 409
 
-        jobs, blocked = store.claim_and_create_reup_jobs(video_keys, config=safe_job_cfg, force_reprocess=force_reprocess)
+        jobs, blocked = store.claim_and_create_reup_jobs(
+            video_keys, config=safe_job_cfg, force_reprocess=force_reprocess, bypass_filter=bypass_filter
+        )
         if blocked and not sync_execution:
             dup_keys = {
                 str(b.get("video_key") or "")
@@ -18124,7 +18134,9 @@ def api_creator_reup_run_selected():
                 remaining = [k for k in video_keys if k not in dup_keys]
                 if remaining:
                     skipped_duplicates = sorted(dup_keys)
-                    jobs, blocked = store.claim_and_create_reup_jobs(remaining, config=safe_job_cfg, force_reprocess=force_reprocess)
+                    jobs, blocked = store.claim_and_create_reup_jobs(
+                        remaining, config=safe_job_cfg, force_reprocess=force_reprocess, bypass_filter=bypass_filter
+                    )
 
         if blocked:
             has_dup = any(str(b.get("reason") or "").startswith("already_") for b in blocked)
@@ -18133,10 +18145,27 @@ def api_creator_reup_run_selected():
                 for b in blocked
             )
             status_code = 409 if has_dup and not has_hard_block else 400
-            reasons_desc = "; ".join(f"{b['video_key']}: {b['reason']}" for b in blocked)
+
+            def _fmt_block_reason(reason: str) -> str:
+                r = str(reason or "")
+                if r.startswith("rights_not_approved:"):
+                    return "Chưa bấm Duyệt (chờ duyệt quyền)"
+                if r.startswith("filter_not_passed:"):
+                    return "Chưa đạt ngưỡng lọc cũ (bấm Duyệt + Reup lại để bỏ qua ngưỡng lọc)"
+                if r == "needs_verification":
+                    return "Cần xác minh số liệu"
+                if r == "already_processed":
+                    return "Đã Reup trước đó"
+                if r == "already_in_queue":
+                    return "Đang nằm trong hàng đợi Reup"
+                if r == "video_not_found":
+                    return "Không tìm thấy video trong kho"
+                return r
+
+            reasons_desc = "; ".join(f"{b['video_key']}: {_fmt_block_reason(b.get('reason', ''))}" for b in blocked)
             return jsonify({
                 "ok": False,
-                "error": f"Video chưa đủ điều kiện bộ lọc/quyền sử dụng hoặc bị trùng lặp ({reasons_desc}).",
+                "error": f"Không thể Reup: {reasons_desc}.",
                 "blocked": blocked,
                 "ready_count": 0,
             }), status_code

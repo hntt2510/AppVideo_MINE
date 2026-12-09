@@ -1529,8 +1529,9 @@ class CreatorReupStore:
         *,
         exclude_job_id: Optional[str] = None,
         force_reprocess: bool = False,
+        bypass_filter: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """Validate filter=passed, not needs_verification, approved rights, and local dedup."""
+        """Validate filter=passed (unless bypassed), not needs_verification, approved rights, and local dedup."""
         row = conn.execute("SELECT * FROM creator_videos WHERE video_key = ?", (vk,)).fetchone()
         if not row:
             return None, {"video_key": vk, "reason": "video_not_found"}
@@ -1572,17 +1573,18 @@ class CreatorReupStore:
                 "matched_job_id": job_row["job_id"] if job_row else vid.get("matched_job_id"),
             }
 
-        if vid.get("needs_verification"):
-            return None, {
-                "video_key": vk,
-                "reason": "needs_verification",
-            }
+        if not bypass_filter:
+            if vid.get("needs_verification"):
+                return None, {
+                    "video_key": vk,
+                    "reason": "needs_verification",
+                }
 
-        if vid.get("filter_status") != "passed" or not vid.get("passed_filter"):
-            return None, {
-                "video_key": vk,
-                "reason": f"filter_not_passed:{vid.get('filter_status')}",
-            }
+            if vid.get("filter_status") != "passed" or not vid.get("passed_filter"):
+                return None, {
+                    "video_key": vk,
+                    "reason": f"filter_not_passed:{vid.get('filter_status')}",
+                }
 
         if vid.get("rights_status") != "approved_for_reup":
             return None, {
@@ -1632,6 +1634,7 @@ class CreatorReupStore:
         config: Optional[Dict[str, Any]] = None,
         *,
         force_reprocess: bool = False,
+        bypass_filter: bool = False,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Atomically validate ALL rules and insert Reup jobs inside a single BEGIN IMMEDIATE transaction.
 
@@ -1660,6 +1663,7 @@ class CreatorReupStore:
                         conn,
                         vk,
                         force_reprocess=force_reprocess,
+                        bypass_filter=bypass_filter,
                     )
                     if blk is not None:
                         blocked.append(blk)
