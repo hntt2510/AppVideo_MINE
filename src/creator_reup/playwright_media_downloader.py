@@ -593,6 +593,95 @@ def download_bilibili_with_playwright(
     }
 
 
+def inspect_douyin_video_with_playwright(
+    url: str,
+    *,
+    custom_cookies: str = "",
+    cookies_file: Optional[str] = None,
+    headless: bool = True,
+    timeout_sec: float = 30.0,
+    playwright_factory: Optional[Callable[[], Any]] = None,
+) -> Dict[str, Any]:
+    """Fetch single Douyin video metadata (title, thumbnail, duration, author) via Playwright without downloading."""
+    clean_url = resolve_short_url(url)
+    m_vid = re.search(r"/video/(\d+)", clean_url)
+    target_vid = m_vid.group(1) if m_vid else ""
+
+    cookies = load_platform_cookies_for_playwright(
+        "douyin",
+        custom_cookies=custom_cookies,
+        cookies_file=cookies_file,
+    )
+
+    aweme_detail: Optional[Dict[str, Any]] = None
+    dom_title = ""
+    current_page_url = ""
+
+    with PlaywrightSessionManager(
+        cookies=cookies,
+        platform="douyin",
+        headless=headless,
+        playwright_factory=playwright_factory,
+    ) as session:
+        page = session.page
+
+        def _on_response(response: Any) -> None:
+            nonlocal aweme_detail
+            r_url = str(getattr(response, "url", "") or "")
+            status = int(getattr(response, "status", 0) or 0)
+            if aweme_detail is None and (
+                "aweme/v1/web/aweme/detail" in r_url or "aweme/detail/" in r_url or "aweme/iteminfo/" in r_url
+            ) and status == 200:
+                try:
+                    data = response.json()
+                    cand = _find_aweme_dict(data, target_vid=target_vid)
+                    if isinstance(cand, dict):
+                        aweme_detail = cand
+                except Exception:
+                    pass
+
+        page.on("response", _on_response)
+        page.goto(clean_url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+
+        deadline = time.monotonic() + min(12.0, float(timeout_sec) * 0.5)
+        while time.monotonic() < deadline and aweme_detail is None:
+            try:
+                current_page_url = getattr(page, "url", "") or current_page_url
+            except Exception:
+                pass
+            aweme_detail = _extract_douyin_ssr_aweme(page, target_vid=target_vid)
+            if aweme_detail is not None:
+                break
+            _, dom_title = _extract_douyin_dom_streams(page, target_vid=target_vid)
+            page.wait_for_timeout(1000)
+
+    if aweme_detail is None and not dom_title:
+        raise RuntimeError(
+            f"Không lấy được thông tin video Douyin (ID={target_vid or '?'}). "
+            "Cookie Douyin có thể hết hạn hoặc bị yêu cầu xác minh."
+        )
+
+    vid = str((aweme_detail or {}).get("aweme_id") or target_vid or "1")
+    title = str((aweme_detail or {}).get("desc") or dom_title or f"Video Douyin {vid}").strip()
+    dur_ms = float(((aweme_detail or {}).get("video") or {}).get("duration") or 0)
+    dur_sec = dur_ms / 1000.0 if dur_ms > 300 else dur_ms
+    cover_urls = ((((aweme_detail or {}).get("video") or {}).get("cover") or {}).get("url_list") or [])
+    thumb = str(cover_urls[0]) if cover_urls else ""
+    author = str(((aweme_detail or {}).get("author") or {}).get("nickname") or "").strip()
+    stats = (aweme_detail or {}).get("statistics") or {}
+    views = int(stats.get("play_count") or stats.get("digg_count") or 0)
+
+    return {
+        "id": vid,
+        "title": title,
+        "url": f"https://www.douyin.com/video/{vid}" if vid.isdigit() else clean_url,
+        "thumbnail": thumb,
+        "duration": dur_sec,
+        "uploader": author,
+        "view_count": views,
+    }
+
+
 def download_douyin_with_playwright(
     url: str,
     work_dir: str,

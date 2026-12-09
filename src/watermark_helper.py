@@ -1,0 +1,395 @@
+"""Shared channel watermark (logo + semi-transparent channel name) helper for FFmpeg pipelines."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import List, Tuple
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+LOGOS_DIR = BASE_DIR / "assets" / "logos"
+ALLOWED_LOGO_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+WATERMARK_POSITIONS = {
+    "top_right",
+    "top_left",
+    "top_center",
+    "bottom_right",
+    "bottom_left",
+    "center",
+}
+
+
+def get_logos_dir() -> Path:
+    LOGOS_DIR.mkdir(parents=True, exist_ok=True)
+    return LOGOS_DIR
+
+
+def list_logos() -> List[str]:
+    """Return sorted list of uploaded logo filenames in assets/logos/."""
+    logos_dir = get_logos_dir()
+    items = [
+        p.name
+        for p in logos_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in ALLOWED_LOGO_EXTS
+    ]
+    return sorted(items, key=lambda s: s.lower())
+
+
+def resolve_logo_path(logo_path: str) -> str:
+    """Resolve an absolute, relative, or filename-only logo path if it exists."""
+    raw = str(logo_path or "").strip()
+    if not raw:
+        return ""
+
+    candidates = [
+        Path(raw),
+        get_logos_dir() / raw,
+        BASE_DIR / raw,
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand.resolve())
+        except OSError:
+            continue
+    return ""
+
+
+def resolve_font_path() -> str:
+    """Find an existing TTF/OTF font supporting Vietnamese diacritics."""
+    candidates = [
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def _fetch_autopub_accounts() -> List[dict]:
+    """Fetch connected social accounts from AutoPub backend DB (best-effort)."""
+    try:
+        import requests
+        import autopub_proxy
+
+        api_base = autopub_proxy.autopub_api_base()
+        headers = {"x-user-id": autopub_proxy.DEFAULT_USER_ID}
+        res = requests.get(f"{api_base}/social-accounts", headers=headers, timeout=3.0)
+        if res.status_code < 400 and res.content:
+            data = res.json()
+            if isinstance(data, list):
+                return [a for a in data if isinstance(a, dict)]
+            if isinstance(data, dict):
+                lst = data.get("accounts") or data.get("data") or []
+                if isinstance(lst, list):
+                    return [a for a in lst if isinstance(a, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _download_and_cache_avatar(account_id: str, avatar_url: str) -> str:
+    """Download channel avatarUrl from DB and cache in assets/logos/db_<account_id>.*."""
+    clean_url = str(avatar_url or "").strip()
+    if not clean_url:
+        return ""
+    if os.path.isfile(clean_url):
+        return os.path.abspath(clean_url)
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+        return ""
+
+    import re
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(account_id or "default")).strip("_") or "default"
+    logos_dir = get_logos_dir()
+    meta_file = logos_dir / f"db_{safe_id}.url"
+
+    # Reuse cached file if URL matches
+    existing_cached = ""
+    for ext in (".png", ".jpg", ".jpeg", ".webp"):
+        cand = logos_dir / f"db_{safe_id}{ext}"
+        if cand.is_file() and cand.stat().st_size > 100:
+            existing_cached = str(cand.resolve())
+            break
+
+    if existing_cached and meta_file.is_file():
+        try:
+            if meta_file.read_text(encoding="utf-8").strip() == clean_url:
+                return existing_cached
+        except OSError:
+            pass
+
+    try:
+        import requests
+
+        resp = requests.get(clean_url, timeout=6.0)
+        if resp.status_code == 200 and len(resp.content) > 100:
+            ct = str(resp.headers.get("Content-Type") or "").lower()
+            ext = ".png"
+            if "jpeg" in ct or "jpg" in ct:
+                ext = ".jpg"
+            elif "webp" in ct:
+                ext = ".webp"
+            target = logos_dir / f"db_{safe_id}{ext}"
+            target.write_bytes(resp.content)
+            try:
+                meta_file.write_text(clean_url, encoding="utf-8")
+            except OSError:
+                pass
+            return str(target.resolve())
+    except Exception:
+        pass
+
+    return existing_cached
+
+
+def resolve_channel_watermark_from_db(vault: str = "reup", profile_slug: str = "default") -> dict:
+    """
+    Resolve channel name and logo file path directly from Vault Profile + AutoPub SocialAccount DB.
+
+    Returns dict:
+        {"logo_path": str, "channel_name": str, "account_id": str, "avatar_url": str, "source": str}
+    """
+    result = {
+        "logo_path": "",
+        "channel_name": "",
+        "account_id": "",
+        "avatar_url": "",
+        "source": "none",
+    }
+    try:
+        import vault_manager
+
+        prof = vault_manager.get_profile(vault, profile_slug or "default")
+    except Exception:
+        prof = {}
+
+    prof_name = str(prof.get("name") or "").strip()
+    bound_ids = [str(a).strip() for a in (prof.get("account_ids") or []) if str(a).strip()]
+
+    accounts = _fetch_autopub_accounts()
+    matched_account = None
+    if accounts:
+        if bound_ids:
+            by_id = {str(a.get("id") or ""): a for a in accounts}
+            for aid in bound_ids:
+                acc = by_id.get(aid)
+                if acc:
+                    matched_account = acc
+                    if acc.get("avatarUrl") and acc.get("accountName"):
+                        break
+        elif len(accounts) == 1:
+            matched_account = accounts[0]
+
+    if matched_account:
+        acc_id = str(matched_account.get("id") or "")
+        acc_name = str(matched_account.get("accountName") or "").strip()
+        avatar_url = str(matched_account.get("avatarUrl") or "").strip()
+        cached_logo = _download_and_cache_avatar(acc_id, avatar_url) if avatar_url else ""
+        result["account_id"] = acc_id
+        result["avatar_url"] = avatar_url
+        result["logo_path"] = cached_logo
+        result["channel_name"] = acc_name or prof_name
+        result["source"] = "autopub_db"
+        return result
+
+    if prof_name and prof_name not in ("Reup Chung", "Threads Chung", "Profile"):
+        result["channel_name"] = prof_name
+        result["source"] = "profile_name"
+
+    return result
+
+
+def resolve_effective_watermark(
+    *,
+    vault: str,
+    profile_slug: str = "default",
+    use_db: bool = True,
+    manual_logo_path: str = "",
+    manual_text: str = "",
+) -> Tuple[str, str]:
+    """Return (effective_logo_path, effective_watermark_text) preferring DB channel info when use_db=True."""
+    db_logo = ""
+    db_name = ""
+    if use_db:
+        db_info = resolve_channel_watermark_from_db(vault=vault, profile_slug=profile_slug)
+        db_logo = db_info.get("logo_path") or ""
+        db_name = db_info.get("channel_name") or ""
+
+    eff_logo = db_logo or resolve_logo_path(manual_logo_path)
+    eff_text = db_name or str(manual_text or "").strip()
+    return eff_logo, eff_text
+
+
+def _escape_ffmpeg_path(path: str) -> str:
+    return os.path.abspath(path).replace("\\", "/").replace(":", "\\:")
+
+
+def _escape_drawtext_text(text: str) -> str:
+    # Escape special FFmpeg drawtext characters
+    s = str(text or "")
+    s = s.replace("\\", "\\\\")
+    s = s.replace(":", "\\:")
+    s = s.replace("'", "\\'")
+    s = s.replace("%", "\\%")
+    return s
+
+
+def _get_scaled_logo_dims(logo_path: str, target_w: int) -> Tuple[int, int]:
+    """Return (scaled_w, scaled_h) preserving aspect ratio."""
+    try:
+        from PIL import Image
+
+        with Image.open(logo_path) as im:
+            ow, oh = im.size
+            if ow > 0 and oh > 0:
+                scaled_h = max(16, int(round(oh * (target_w / float(ow)))))
+                return target_w, scaled_h
+    except Exception:
+        pass
+    return target_w, target_w
+
+
+def _ffmpeg_color(hex_or_name: str, alpha: float) -> str:
+    c = str(hex_or_name or "#FFFFFF").strip()
+    if c.startswith("#") and len(c) == 7:
+        c = "0x" + c[1:]
+    elif not c:
+        c = "white"
+    return f"{c}@{alpha:.2f}"
+
+
+def build_watermark_filters(
+    cur_stream: str,
+    next_input_idx: int,
+    *,
+    canvas_w: int = 1080,
+    canvas_h: int = 1920,
+    logo_path: str = "",
+    watermark_text: str = "",
+    opacity: float = 0.45,
+    position: str = "top_right",
+    logo_size: int = 96,
+    text_size: int = 32,
+    text_color: str = "#FFFFFF",
+) -> Tuple[List[str], List[str], str, int]:
+    """
+    Build FFmpeg extra_inputs and filter_complex stages for channel logo + watermark text.
+
+    Returns:
+        (extra_inputs, filters, output_stream_label, updated_next_input_idx)
+    """
+    resolved_logo = resolve_logo_path(logo_path)
+    clean_text = str(watermark_text or "").strip()
+
+    if not resolved_logo and not clean_text:
+        return [], [], cur_stream, next_input_idx
+
+    pos = str(position or "top_right").strip().lower()
+    if pos not in WATERMARK_POSITIONS:
+        pos = "top_right"
+
+    op = max(0.10, min(float(opacity if opacity is not None else 0.45), 1.0))
+    l_size = max(40, min(int(logo_size or 96), 360))
+    t_size = max(16, min(int(text_size or 32), 120))
+
+    margin_x = 36
+    top_y = 48
+    bottom_y_margin = 140  # Keep clear of bottom progress bar & TikTok/Reels UI
+    gap = 14
+
+    extra_inputs: List[str] = []
+    filters: List[str] = []
+    stream = cur_stream
+
+    lw, lh = (0, 0)
+    logo_y_px = top_y
+
+    if resolved_logo:
+        lw, lh = _get_scaled_logo_dims(resolved_logo, l_size)
+        extra_inputs.extend(["-i", resolved_logo])
+        l_in = f"[{next_input_idx}:v]"
+        next_input_idx += 1
+
+        if pos == "top_left":
+            lx_expr, ly_expr = str(margin_x), str(top_y)
+            logo_y_px = top_y
+        elif pos == "top_center":
+            lx_expr, ly_expr = "(W-w)/2", str(top_y)
+            logo_y_px = top_y
+        elif pos == "bottom_left":
+            logo_y_px = max(top_y, canvas_h - bottom_y_margin - lh)
+            lx_expr, ly_expr = str(margin_x), f"H-h-{bottom_y_margin}"
+        elif pos == "bottom_right":
+            logo_y_px = max(top_y, canvas_h - bottom_y_margin - lh)
+            lx_expr, ly_expr = f"W-w-{margin_x}", f"H-h-{bottom_y_margin}"
+        elif pos == "center":
+            offset_up = 24 if clean_text else 0
+            logo_y_px = max(0, (canvas_h - lh) // 2 - offset_up)
+            lx_expr = "(W-w)/2"
+            ly_expr = f"(H-h)/2-{offset_up}" if offset_up else "(H-h)/2"
+        else:  # top_right
+            lx_expr, ly_expr = f"W-w-{margin_x}", str(top_y)
+            logo_y_px = top_y
+
+        filters.append(
+            f"{l_in}format=rgba,scale={l_size}:-1:flags=lanczos,colorchannelmixer=aa={op:.2f}[wm_logo]"
+        )
+        filters.append(f"{stream}[wm_logo]overlay={lx_expr}:{ly_expr}:format=auto[wm_with_logo]")
+        stream = "[wm_with_logo]"
+
+    if clean_text:
+        font_path = resolve_font_path()
+        font_opt = f"fontfile='{_escape_ffmpeg_path(font_path)}':" if font_path else ""
+        escaped_text = _escape_drawtext_text(clean_text)
+        font_col = _ffmpeg_color(text_color, op)
+        shadow_op = max(0.08, op * 0.65)
+        shadow_col = f"black@{shadow_op:.2f}"
+
+        if resolved_logo:
+            # Align text cleanly beside or below the logo
+            if pos == "top_right":
+                tx_expr = f"w-{margin_x + lw + gap}-tw"
+                ty_expr = f"{logo_y_px + max(0, lh // 2)}-th/2"
+            elif pos == "bottom_right":
+                tx_expr = f"w-{margin_x + lw + gap}-tw"
+                ty_expr = f"h-{bottom_y_margin + max(0, lh // 2)}-th/2"
+            elif pos == "top_left":
+                tx_expr = str(margin_x + lw + gap)
+                ty_expr = f"{logo_y_px + max(0, lh // 2)}-th/2"
+            elif pos == "bottom_left":
+                tx_expr = str(margin_x + lw + gap)
+                ty_expr = f"h-{bottom_y_margin + max(0, lh // 2)}-th/2"
+            elif pos == "top_center":
+                tx_expr = "(w-tw)/2"
+                ty_expr = str(top_y + lh + 10)
+            else:  # center
+                tx_expr = "(w-tw)/2"
+                ty_expr = f"(h/2)+{max(10, lh // 2 - 8)}"
+        else:
+            if pos == "top_left":
+                tx_expr, ty_expr = str(margin_x), str(top_y)
+            elif pos == "top_center":
+                tx_expr, ty_expr = "(w-tw)/2", str(top_y)
+            elif pos == "bottom_left":
+                tx_expr, ty_expr = str(margin_x), f"h-th-{bottom_y_margin}"
+            elif pos == "bottom_right":
+                tx_expr, ty_expr = f"w-tw-{margin_x}", f"h-th-{bottom_y_margin}"
+            elif pos == "center":
+                tx_expr, ty_expr = "(w-tw)/2", "(h-th)/2"
+            else:  # top_right
+                tx_expr, ty_expr = f"w-tw-{margin_x}", str(top_y)
+
+        filters.append(
+            f"{stream}drawtext={font_opt}text='{escaped_text}':fontsize={t_size}:"
+            f"fontcolor={font_col}:shadowcolor={shadow_col}:shadowx=2:shadowy=2:"
+            f"x='{tx_expr}':y='{ty_expr}'[wm_with_text]"
+        )
+        stream = "[wm_with_text]"
+
+    return extra_inputs, filters, stream, next_input_idx

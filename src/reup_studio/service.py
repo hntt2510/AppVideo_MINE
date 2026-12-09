@@ -786,6 +786,14 @@ def run_render_stage(
             os.makedirs(video_folder, exist_ok=True)
             out_name = f"reup/{profile_slug}/{job_id}/{mp4_filename}"
         out_mp4 = os.path.join(video_folder, mp4_filename)
+        import watermark_helper
+        _eff_logo, _eff_wm_text = watermark_helper.resolve_effective_watermark(
+            vault="reup",
+            profile_slug=str(job.get("profile_slug") or cfg.get("default_profile_slug") or "default"),
+            use_db=bool(cfg.get("use_db_channel_watermark", True)),
+            manual_logo_path=str(cfg.get("logo_path") or ""),
+            manual_text=str(cfg.get("watermark_text") or ""),
+        )
         reup_pipeline.render_reup_video(
             source_video=source_video,
             mixed_audio_wav=mixed_wav,
@@ -806,8 +814,13 @@ def run_render_stage(
             mask_boxes=render_boxes,
             zoom_percent=int(cfg.get("zoom_percent", 102)),
             meme_inserts=meme_inserts,
-            logo_path=str(cfg.get("logo_path") or ""),
-            logo_opacity=float(cfg.get("logo_opacity", 0.8)),
+            logo_path=_eff_logo,
+            logo_opacity=float(cfg.get("logo_opacity", 0.45)),
+            watermark_text=_eff_wm_text,
+            watermark_position=str(cfg.get("watermark_position") or "top_right"),
+            watermark_text_size=int(cfg.get("watermark_text_size", 32)),
+            watermark_logo_size=int(cfg.get("watermark_logo_size", 96)),
+            watermark_text_color=str(cfg.get("watermark_text_color") or "#FFFFFF"),
         )
 
         # Save caption.txt, clean cover thumbnail.jpg (yellow_pill by default), meta.json inside the job folder

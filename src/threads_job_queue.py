@@ -184,6 +184,7 @@ def _run_single_job(job_id: str, payload: Dict[str, Any], settings: Dict[str, An
                 platform=settings.get("platform", "threads"),
                 work_dir=work_dir,
                 progress_cb=_cb,
+                profile_slug=str(settings.get("profile_slug") or payload.get("profile_slug") or "default"),
             )
 
         rel_video = ""
