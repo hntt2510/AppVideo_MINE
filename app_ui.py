@@ -1077,6 +1077,9 @@ HTML_TEMPLATE = """
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <button v-if="['failed','cancelled'].includes(selectedReupJob.status)" type="button" @click="retryReupJob(selectedReupJob)" class="px-3 py-1.5 rounded-lg text-xs bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer">🔄 Thử Lại</button>
+                <button v-if="['done','ready_for_edit'].includes(selectedReupJob.status)" type="button" @click="recreateReupJobFromScratch(selectedReupJob)"
+                  class="px-3 py-1.5 rounded-lg text-xs border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 font-semibold cursor-pointer"
+                  title="Tải, AI OCR, dịch thoại &amp; render lại toàn bộ từ đầu trên đúng Job này (dùng cài đặt mới nhất)">🔁 Tạo lại từ đầu</button>
                 <button type="button" @click="saveReupJobSegments()" class="px-3 py-1.5 rounded-lg text-xs datta-btn-purple cursor-pointer">💾 Lưu Kịch Bản</button>
                 <button type="button" @click="renderSelectedReupJob()" :disabled="['queued','preparing','rendering'].includes(selectedReupJob.status)"
                   class="px-3.5 py-1.5 rounded-lg text-xs datta-btn-teal cursor-pointer disabled:opacity-50">🎬 Lưu &amp; Render Từ TTS</button>
@@ -1331,12 +1334,27 @@ HTML_TEMPLATE = """
                   </div>
                 </div>
 
-                <div v-if="selectedReupJob.output_filename" class="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span class="font-bold text-emerald-400">✅ Video xuất: {{ selectedReupJob.output_filename }}</span>
-                  <div class="flex flex-wrap items-center gap-2">
-                    <a :href="'/api/video/' + encodeURIComponent(selectedReupJob.output_filename)" target="_blank" class="px-3 py-1 rounded datta-btn-teal">Mở / Tải MP4</a>
-                    <a v-if="selectedReupJob.drive_url" :href="selectedReupJob.drive_url" target="_blank" rel="noreferrer" class="px-3 py-1 rounded border border-emerald-500/40 text-emerald-400 font-semibold hover:underline">☁️ Drive ↗</a>
-                    <button type="button" @click="openAutopub('create', { rel_video: selectedReupJob.output_filename, title: selectedReupJob.title || selectedReupJob.output_filename, caption: [selectedReupJob.caption, selectedReupJob.hashtags].filter(Boolean).join(String.fromCharCode(10, 10)), vault: 'reup', profileSlug: selectedReupJob.profile_slug || 'default', profileName: selectedReupJob.profile_name || '', creatorName: selectedReupJob.creator_name || '', targetAccountIds: selectedReupJob.target_account_ids || [] })" class="px-3 py-1 rounded datta-btn-purple cursor-pointer">🚀 Đăng 1-Click ({{ (selectedReupJob.target_account_ids || []).length || 'Profile' }})</button>
+                <div v-if="selectedReupJob.output_filename" class="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="min-w-0 flex flex-wrap items-center gap-2">
+                      <span class="font-bold text-emerald-400 break-all">✅ Video xuất: {{ selectedReupJob.output_filename }}</span>
+                      <span v-if="selectedReupJob.drive_url" class="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/35 text-[10px] font-semibold">☁️ Đã lên Drive</span>
+                      <span v-else-if="selectedReupJob.drive_status === 'uploading'" class="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35 text-[10px] font-semibold">⏳ Đang đẩy Drive...</span>
+                      <span v-else-if="selectedReupJob.drive_status === 'failed'" class="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/35 text-[10px] font-semibold">⚠️ Lỗi đẩy Drive</span>
+                      <span v-else class="px-2 py-0.5 rounded-full bg-slate-500/20 text-slate-300 border border-slate-500/30 text-[10px] font-semibold">💾 Chỉ trên PC</span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <a :href="'/api/video/' + encodeURIComponent(selectedReupJob.output_filename)" target="_blank" class="px-3 py-1 rounded datta-btn-teal">Mở / Tải MP4</a>
+                      <a v-if="selectedReupJob.drive_url" :href="selectedReupJob.drive_url" target="_blank" rel="noreferrer" class="px-3 py-1 rounded border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold hover:underline">☁️ Mở Drive ↗</a>
+                      <button v-else type="button" @click="uploadReupJobToDrive(selectedReupJob)" :disabled="selectedReupJob.drive_status === 'uploading' || uploadingDriveKey === selectedReupJob.job_id"
+                        class="px-3 py-1 rounded border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-semibold cursor-pointer disabled:opacity-50">
+                        {{ (selectedReupJob.drive_status === 'uploading' || uploadingDriveKey === selectedReupJob.job_id) ? '⏳ Đang đẩy...' : (selectedReupJob.drive_status === 'failed' ? '☁️ Đẩy lại Drive' : '☁️ Đẩy lên Drive') }}
+                      </button>
+                      <button type="button" @click="openAutopub('create', { rel_video: selectedReupJob.output_filename, title: selectedReupJob.title || selectedReupJob.output_filename, caption: [selectedReupJob.caption, selectedReupJob.hashtags].filter(Boolean).join(String.fromCharCode(10, 10)), vault: 'reup', profileSlug: selectedReupJob.profile_slug || 'default', profileName: selectedReupJob.profile_name || '', creatorName: selectedReupJob.creator_name || '', targetAccountIds: selectedReupJob.target_account_ids || [] })" class="px-3 py-1 rounded datta-btn-purple cursor-pointer">🚀 Đăng 1-Click ({{ (selectedReupJob.target_account_ids || []).length || 'Profile' }})</button>
+                    </div>
+                  </div>
+                  <div v-if="selectedReupJob.drive_status === 'failed' && selectedReupJob.drive_error" class="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded px-2.5 py-1.5 break-all">
+                    ⚠️ Chi tiết lỗi Drive: {{ selectedReupJob.drive_error }}
                   </div>
                 </div>
 
@@ -1390,8 +1408,11 @@ HTML_TEMPLATE = """
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button v-if="hasLegacyReupFiles" type="button" @click="migrateLegacyVault('reup')" class="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 font-semibold cursor-pointer">📦 Gom video Reup cũ</button>
+            <button type="button" @click="cleanSelectedReupVaultLocal()" class="px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold cursor-pointer" title="Xóa file MP4 nặng trên PC cho các video đã lên Drive — vẫn giữ Drive &amp; lịch sử chống đăng trùng">
+              🧹 Dọn nhẹ PC (Giữ Drive)
+            </button>
             <button v-if="reupDripSelectedFiles.length" type="button" @click="deleteSelectedReupVaultVideos()" class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-rose-400 font-semibold cursor-pointer">
-              🗑️ Xóa đã chọn ({{ reupDripSelectedFiles.length }})
+              🗑️ Xóa hẳn đã chọn ({{ reupDripSelectedFiles.length }})
             </button>
             <button type="button" @click="openProfileModal('reup')" class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">+ Tạo Profile Reup</button>
             <button type="button" @click="openDripModal('reup')" class="px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-400 font-semibold cursor-pointer">
@@ -1452,6 +1473,9 @@ HTML_TEMPLATE = """
                 <div class="flex flex-wrap items-center gap-1 text-[10px]">
                   <span class="px-1.5 py-0.5 rounded sage-badge font-semibold">👤 {{ item.profile_name || item.profile_slug || 'default' }}</span>
                   <span v-if="item.lifecycle_label" class="px-1.5 py-0.5 rounded border border-slate-500/30 font-semibold">{{ item.lifecycle_label }}</span>
+                  <span v-if="item.drive_url && item.local_deleted" class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 font-semibold">☁️ Drive · Nhẹ PC</span>
+                  <span v-else-if="item.drive_url" class="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold">☁️ Đã lên Drive</span>
+                  <span v-else class="px-1.5 py-0.5 rounded bg-slate-500/15 text-slate-300 border border-slate-500/30 font-semibold">💾 Chỉ trên PC</span>
                   <span v-if="item.duration_sec">{{ item.duration_sec }}s</span>
                 </div>
                 <div v-if="(apFindVaultProfile('reup', item.profile_slug || 'default')?.account_ids || []).length" class="flex flex-wrap gap-1 pt-0.5 text-[10px]">
@@ -1474,12 +1498,19 @@ HTML_TEMPLATE = """
             </div>
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
-              <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive</a>
+              <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive ↗</a>
+              <button v-else-if="!item.local_deleted && item.rel_video" type="button" @click="uploadVaultVideoToDrive(item)" :disabled="uploadingDriveKey === item.rel_video"
+                class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Đẩy video này lên Google Drive">
+                {{ uploadingDriveKey === item.rel_video ? '⏳ Đang đẩy...' : '☁️ Đẩy Drive' }}
+              </button>
+              <button v-if="item.drive_url && !item.local_deleted" type="button" @click="cleanReupVaultLocal(item)"
+                class="px-2 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 text-[11px] font-semibold cursor-pointer"
+                title="Xóa file MP4 nặng trên PC cho nhẹ máy — vẫn giữ file trên Google Drive &amp; lịch sử chống đăng trùng">🧹 Dọn PC</button>
               <button v-if="!item.local_deleted && item.folder" type="button" @click="regenerateVideoThumbnail(item.folder)" :disabled="regeneratingThumbFolder === item.folder" class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Tạo lại ảnh bìa (Cắt frame + Nhãn vàng)">
                 {{ regeneratingThumbFolder === item.folder ? '⏳' : '🖼️ Tạo bìa' }}
               </button>
               <button v-if="!item.local_deleted" type="button" @click="sendOutputToAutopub(item)" class="px-2.5 py-1 rounded datta-btn-purple text-[11px] font-semibold cursor-pointer">🚀 Đăng 1-Click</button>
-              <button type="button" @click="deleteReupVaultVideo(item)" class="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px] font-semibold cursor-pointer" title="Xóa video rác (chặn đẩy Drive &amp; mở khóa Reup lại)">🗑️ Xóa</button>
+              <button type="button" @click="deleteReupVaultVideo(item)" class="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px] font-semibold cursor-pointer" title="Xóa hẳn khỏi PC &amp; Google Drive (Thùng rác) + mở khóa Reup lại">🗑️ Xóa</button>
             </div>
           </div>
         </div>
@@ -5298,12 +5329,19 @@ HTML_TEMPLATE = """
             </div>
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
-              <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive</a>
+              <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive ↗</a>
+              <button v-else-if="!item.local_deleted && item.rel_video" type="button" @click="uploadVaultVideoToDrive(item)" :disabled="uploadingDriveKey === item.rel_video"
+                class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Đẩy video này lên Google Drive">
+                {{ uploadingDriveKey === item.rel_video ? '⏳ Đang đẩy...' : '☁️ Đẩy Drive' }}
+              </button>
+              <button v-if="item.drive_url && !item.local_deleted" type="button" @click="cleanReupVaultLocal(item)"
+                class="px-2 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 text-[11px] font-semibold cursor-pointer"
+                title="Xóa file MP4 nặng trên PC cho nhẹ máy — vẫn giữ file trên Google Drive &amp; lịch sử chống đăng trùng">🧹 Dọn PC</button>
               <button v-if="!item.local_deleted && item.folder" type="button" @click="regenerateVideoThumbnail(item.folder)" :disabled="regeneratingThumbFolder === item.folder" class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Tạo lại ảnh bìa (Cắt frame + Nhãn vàng)">
                 {{ regeneratingThumbFolder === item.folder ? '⏳' : '🖼️ Tạo bìa' }}
               </button>
               <button v-if="!item.local_deleted" type="button" @click="sendOutputToAutopub(item)" class="px-2.5 py-1 rounded datta-btn-purple text-[11px] font-semibold cursor-pointer">🚀 Đăng 1-Click</button>
-              <button type="button" @click="deleteReupVaultVideo(item)" class="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px] font-semibold cursor-pointer" title="Xóa video rác (chặn đẩy Drive &amp; mở khóa Reup lại)">🗑️ Xóa</button>
+              <button type="button" @click="deleteReupVaultVideo(item)" class="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px] font-semibold cursor-pointer" title="Xóa hẳn khỏi PC &amp; Google Drive (Thùng rác) + mở khóa Reup lại">🗑️ Xóa</button>
             </div>
           </div>
         </div>
@@ -8756,6 +8794,7 @@ HTML_TEMPLATE = """
             post_times_text: '09:00, 18:00'
           },
           regeneratingThumbFolder: '',
+          uploadingDriveKey: '',
           reupJobs: [],
           selectedReupJob: null,
           selectedReupJobIds: [],
@@ -13984,21 +14023,30 @@ HTML_TEMPLATE = """
         async deleteReupVaultVideo(item) {
           if (!item) return;
           const label = item.title || item.folder || item.rel_video || 'video này';
-          if (!confirm('Xóa "' + label + '" khỏi máy & kho? Video sẽ không bao giờ đẩy lên Google Drive và sẽ được mở khóa để Reup lại nếu cần.')) return;
+          if (item.lifecycle_status === 'published') {
+            if (!confirm('⚠️ CẢNH BÁO: "' + label + '" ĐÃ ĐĂNG LÊN KÊNH! Nếu chỉ muốn giải phóng dung lượng ổ cứng PC hãy bấm "🧹 Dọn PC" thay vì Xóa hẳn. Bạn vẫn chắc chắn muốn XÓA HẲN (PC + Drive + lịch sử chống trùng)?')) return;
+          } else if (item.drive_url) {
+            if (!confirm('XÓA HẲN "' + label + '" trên cả PC và Google Drive (chuyển vào Thùng rác Drive), đồng thời mở khóa Reup lại?')) return;
+          } else {
+            if (!confirm('Xóa "' + label + '" khỏi máy & kho? Video sẽ được mở khóa để Reup lại nếu cần.')) return;
+          }
           try {
             const res = await fetch('/api/vault/videos/delete', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 items: [{ rel_video: item.rel_video || '', folder: item.folder || '' }],
-                unlock_dedup: true
+                unlock_dedup: true,
+                delete_drive: true,
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
               })
             });
             const data = await res.json();
             if (data.success) {
               const key = item.rel_video || item.folder;
               this.reupDripSelectedFiles = (this.reupDripSelectedFiles || []).filter(x => x !== key);
-              this.notify('🗑️ Đã xóa video rác & mở khóa dedup!', 'success');
+              const dMsg = data.drive_trashed_count > 0 ? ' + đã chuyển bản Drive vào Thùng rác' : (data.drive_errors && data.drive_errors.length ? ' (cảnh báo Drive: ' + data.drive_errors[0] + ')' : '');
+              this.notify('🗑️ Đã xóa video & mở khóa dedup' + dMsg + '!', data.drive_errors && data.drive_errors.length ? 'warning' : 'success');
               await this.loadVaultVideos();
               if (this.creatorCrawler) await this.loadCreatorCrawlerAll();
             } else {
@@ -14008,10 +14056,93 @@ HTML_TEMPLATE = """
             this.notify('Lỗi xóa video: ' + e, 'error');
           }
         },
+        async cleanReupVaultLocal(item) {
+          if (!item) return;
+          const label = item.title || item.folder || item.rel_video || 'video này';
+          if (!item.drive_url) {
+            this.notify('⚠️ Video này chưa lên Google Drive nên không dọn bản PC.', 'error');
+            return;
+          }
+          if (!confirm('Dọn file MP4 nặng của "' + label + '" khỏi PC cho nhẹ máy? Bản trên Google Drive và lịch sử chống đăng trùng vẫn được giữ nguyên.')) return;
+          try {
+            const res = await fetch('/api/vault/videos/clean_local', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ items: [{ rel_video: item.rel_video || '', folder: item.folder || '' }] })
+            });
+            const data = await res.json();
+            if (data.success && (data.cleaned_count || 0) > 0) {
+              this.notify('🧹 Đã dọn nhẹ PC (' + (data.freed_mb || 0) + ' MB) — vẫn giữ file trên Drive & khóa chống trùng!', 'success');
+              await this.loadVaultVideos();
+            } else {
+              this.notify((data.errors && data.errors[0]) || data.error || 'Không có file PC nào được dọn.', 'warning');
+            }
+          } catch (e) {
+            this.notify('Lỗi dọn nhẹ PC: ' + e, 'error');
+          }
+        },
+        async cleanSelectedReupVaultLocal() {
+          const allDriveLocal = (this.reupVaultOutputs || []).filter(v => v.drive_url && !v.local_deleted);
+          const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
+          let targets = [];
+          if (sel.length) {
+            const selSet = new Set(sel);
+            targets = allDriveLocal.filter(v => selSet.has(v.rel_video || v.folder));
+          } else {
+            targets = allDriveLocal;
+          }
+          if (!targets.length) {
+            this.notify('Không có video nào đã lên Drive mà còn giữ file MP4 trên PC để dọn.', 'warning');
+            return;
+          }
+          if (!confirm('Dọn nhẹ ' + targets.length + ' file MP4 trên PC (đã có bản sao an toàn trên Google Drive)? Drive & lịch sử chống đăng trùng vẫn được giữ nguyên!')) return;
+          try {
+            const res = await fetch('/api/vault/videos/clean_local', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ items: targets.map(v => ({ rel_video: v.rel_video || '', folder: v.folder || '' })) })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.notify('🧹 Đã dọn ' + (data.cleaned_count || 0) + ' MP4 trên PC (giải phóng ' + (data.freed_mb || 0) + ' MB)!', 'success');
+              await this.loadVaultVideos();
+            } else {
+              this.notify(data.error || 'Lỗi dọn nhẹ PC.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi dọn nhẹ PC: ' + e, 'error');
+          }
+        },
+        async uploadVaultVideoToDrive(item) {
+          if (!item || !item.rel_video || this.uploadingDriveKey) return;
+          this.uploadingDriveKey = item.rel_video;
+          try {
+            const res = await fetch('/api/vault/videos/upload_drive', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                rel_video: item.rel_video,
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.notify('☁️ Đã đẩy video lên Google Drive thành công!', 'success');
+              await this.loadVaultVideos();
+              await this.loadReupJobs();
+            } else {
+              this.notify('⚠️ Đẩy Drive thất bại: ' + (data.error || 'Không rõ lỗi'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi đẩy Drive: ' + (e.message || e), 'error');
+          } finally {
+            this.uploadingDriveKey = '';
+          }
+        },
         async deleteSelectedReupVaultVideos() {
           const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
           if (!sel.length) return;
-          if (!confirm('Xóa ' + sel.length + ' video đã chọn khỏi máy & kho? Các video này sẽ không đẩy lên Drive và sẽ mở khóa dedup.')) return;
+          if (!confirm('XÓA HẲN ' + sel.length + ' video đã chọn trên PC + Google Drive (Thùng rác Drive) và mở khóa dedup? (Nếu chỉ muốn nhẹ ổ cứng PC mà giữ Drive, hãy dùng nút "🧹 Dọn nhẹ PC").')) return;
           const byKey = new Map();
           for (const v of (this.reupVaultOutputs || [])) {
             const k = v.rel_video || v.folder;
@@ -14027,12 +14158,18 @@ HTML_TEMPLATE = """
             const res = await fetch('/api/vault/videos/delete', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ items, unlock_dedup: true })
+              body: JSON.stringify({
+                items,
+                unlock_dedup: true,
+                delete_drive: true,
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
             });
             const data = await res.json();
             if (data.success) {
               this.reupDripSelectedFiles = [];
-              this.notify('🗑️ Đã xóa ' + (data.deleted_count || items.length) + ' video rác & mở khóa dedup!', 'success');
+              const dMsg = data.drive_trashed_count > 0 ? ` (${data.drive_trashed_count} bản Drive -> Thùng rác)` : '';
+              this.notify('🗑️ Đã xóa ' + (data.deleted_count || items.length) + ' video & mở khóa dedup' + dMsg + '!', 'success');
               await this.loadVaultVideos();
               if (this.creatorCrawler) await this.loadCreatorCrawlerAll();
             } else {
@@ -14614,6 +14751,9 @@ HTML_TEMPLATE = """
                     this.selectedReupJob.progress = updated.progress;
                     if (updated.output_filename) this.selectedReupJob.output_filename = updated.output_filename;
                     if (updated.drive_url) this.selectedReupJob.drive_url = updated.drive_url;
+                    this.selectedReupJob.drive_status = updated.drive_status || '';
+                    this.selectedReupJob.drive_error = updated.drive_error || '';
+                    if (updated.drive_file_id) this.selectedReupJob.drive_file_id = updated.drive_file_id;
                   } else {
                     this.selectedReupJob = updated;
                     if (prevSt !== nextSt && nextSt === 'ready_for_edit') {
@@ -14742,6 +14882,66 @@ HTML_TEMPLATE = """
             }
           } catch (e) {
             this.notify('❌ Lỗi chạy lại Job: ' + (e.message || e), 'error');
+          }
+        },
+        async recreateReupJobFromScratch(job) {
+          if (!job || !job.job_id) return;
+          if (!confirm('Tạo lại từ đầu (tải, AI OCR, dịch thoại & render mới) trên đúng Job "' + (job.title || job.job_id) + '" bằng cài đặt hiện tại? (Không tạo job trùng)')) return;
+          try {
+            const res = await fetch('/api/reup/jobs/' + encodeURIComponent(job.job_id) + '/retry', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                force_prepare: true,
+                auto_render: true,
+                custom_cookies: (this.reup.customCookiesText || '').trim()
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              if (this.selectedReupJob && this.selectedReupJob.job_id === job.job_id && data.job) {
+                this.selectedReupJob = data.job;
+              }
+              await this.loadReupJobs();
+              this.startReupPolling();
+              this.notify('🔁 Đang tạo lại toàn bộ Job từ đầu (dùng cài đặt mới nhất)!', 'success');
+            } else {
+              this.notify('⚠️ ' + (data.error || 'Không thể tạo lại Job này'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi tạo lại Job: ' + (e.message || e), 'error');
+          }
+        },
+        async uploadReupJobToDrive(job) {
+          if (!job || !job.job_id || this.uploadingDriveKey) return;
+          this.uploadingDriveKey = job.job_id;
+          job.drive_status = 'uploading';
+          job.drive_error = '';
+          try {
+            const res = await fetch('/api/reup/jobs/' + encodeURIComponent(job.job_id) + '/upload_drive', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.job && this.selectedReupJob && this.selectedReupJob.job_id === job.job_id) {
+              this.selectedReupJob = data.job;
+            }
+            if (data.success) {
+              this.notify('☁️ Đã đẩy video lên Google Drive thành công!', 'success');
+              await this.loadReupJobs();
+              await this.loadVaultVideos();
+            } else {
+              this.notify('⚠️ Đẩy Drive thất bại: ' + (data.error || 'Kiểm tra kết nối Drive'), 'error');
+            }
+          } catch (e) {
+            job.drive_status = 'failed';
+            job.drive_error = String(e.message || e);
+            this.notify('❌ Lỗi đẩy Drive: ' + job.drive_error, 'error');
+          } finally {
+            this.uploadingDriveKey = '';
           }
         },
         async bulkRetryReupJobs() {
@@ -18053,13 +18253,107 @@ def api_vault_migrate_legacy():
     return jsonify({"success": True, **res})
 
 
+@app.route("/api/vault/videos/upload_drive", methods=["POST"])
+def api_vault_videos_upload_drive():
+    """Đẩy 1 video thành phẩm trong Kho lên Google Drive và đồng bộ trạng thái Job/Lifecycle."""
+    from pathlib import Path
+    import gdrive_uploader
+
+    body = request.get_json(silent=True) or {}
+    rel_v = str(body.get("rel_video") or "").strip().replace("\\", "/").lstrip("/")
+    if not rel_v:
+        return jsonify({"success": False, "error": "Thiếu rel_video để đẩy lên Drive."}), 400
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
+    final_dir = Path(FINAL_DIR).resolve()
+    api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+    try:
+        headers = gdrive_uploader.build_drive_auth_headers(final_dir, auth_token=token)
+        res = gdrive_uploader.upload_studio_video_to_drive(
+            file_name=rel_v,
+            final_dir=final_dir,
+            registry_path=final_dir.parent / "published_registry.json",
+            api_base=api_base,
+            auth_headers=headers,
+            delete_local=False,
+        )
+        fid = str(res.get("driveFileId") or "").strip()
+        durl = str(res.get("driveUrl") or "").strip()
+        try:
+            import reup_studio
+
+            for j in reup_studio.list_jobs(limit=200):
+                if str(j.get("output_filename") or "").strip().replace("\\", "/") == rel_v:
+                    reup_studio.update_job(
+                        j["job_id"],
+                        {"drive_status": "uploaded", "drive_file_id": fid, "drive_url": durl, "drive_error": ""},
+                    )
+        except Exception:
+            pass
+        return jsonify({"success": True, "drive_file_id": fid, "drive_url": durl, "result": res})
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 502
+
+
+@app.route("/api/vault/videos/clean_local", methods=["POST"])
+def api_vault_videos_clean_local():
+    """Dọn nhẹ file MP4 nặng trên PC cho các video đã lên Google Drive (giữ Drive & lịch sử chống trùng)."""
+    import vault_manager
+
+    body = request.get_json(silent=True) or {}
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        rel_v = str(body.get("rel_video") or "").strip()
+        folder_v = str(body.get("folder") or "").strip()
+        if not rel_v and not folder_v:
+            return jsonify({"success": False, "error": "Thiếu thông tin video cần dọn nhẹ."}), 400
+        raw_items = [{"rel_video": rel_v, "folder": folder_v}]
+
+    cleaned_count = 0
+    skipped_count = 0
+    freed_mb = 0.0
+    errors = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        rel_v = str(item.get("rel_video") or "").strip()
+        folder_v = str(item.get("folder") or "").strip()
+        try:
+            res = vault_manager.clean_local_video_keep_drive(
+                FINAL_DIR,
+                rel_video=rel_v,
+                folder=folder_v,
+                sync_db=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
+            )
+            if res.get("cleaned"):
+                cleaned_count += 1
+                freed_mb += float(res.get("freed_mb") or 0.0)
+            else:
+                skipped_count += 1
+                if res.get("error"):
+                    errors.append(str(res["error"]))
+        except Exception as exc:
+            errors.append(f"{rel_v or folder_v}: {exc}")
+
+    return jsonify({
+        "success": True,
+        "cleaned_count": cleaned_count,
+        "skipped_count": skipped_count,
+        "freed_mb": round(freed_mb, 2),
+        "errors": errors,
+    })
+
+
 @app.route("/api/vault/videos/delete", methods=["POST"])
 def api_vault_videos_delete():
-    """Xóa 1 hoặc nhiều video rác khỏi Kho Thành Phẩm + mở khóa dedup + chặn đẩy lên Drive."""
+    """Xóa 1 hoặc nhiều video khỏi Kho Thành Phẩm + tùy chọn chuyển Thùng rác Google Drive + mở khóa dedup."""
     import vault_manager
 
     body = request.get_json(silent=True) or {}
     unlock_dedup = bool(body.get("unlock_dedup", True))
+    delete_drive = bool(body.get("delete_drive", False))
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
     raw_items = body.get("items")
     if not isinstance(raw_items, list) or not raw_items:
         rel_v = str(body.get("rel_video") or "").strip()
@@ -18069,6 +18363,8 @@ def api_vault_videos_delete():
         raw_items = [{"rel_video": rel_v, "folder": folder_v}]
 
     deleted_count = 0
+    drive_trashed_count = 0
+    drive_errors = []
     unlocked_keys = []
     candidate_urls = []
     errors = []
@@ -18083,10 +18379,16 @@ def api_vault_videos_delete():
                 rel_video=rel_v,
                 folder=folder_v,
                 unlock_dedup=unlock_dedup,
+                delete_drive=delete_drive,
+                auth_token=token,
                 sync_db=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
             )
             if res.get("deleted"):
                 deleted_count += 1
+            if res.get("drive_trashed"):
+                drive_trashed_count += 1
+            if res.get("drive_error"):
+                drive_errors.append(str(res["drive_error"]))
             unlocked_keys.extend(res.get("source_post_ids") or [])
             candidate_urls.extend(res.get("post_urls") or [])
         except Exception as exc:
@@ -18121,6 +18423,8 @@ def api_vault_videos_delete():
     return jsonify({
         "success": True,
         "deleted_count": deleted_count,
+        "drive_trashed_count": drive_trashed_count,
+        "drive_errors": drive_errors,
         "unlocked_dedup_keys": reset_dedup_keys or list(dict.fromkeys(unlocked_keys)),
         "errors": errors,
     })
@@ -18158,6 +18462,21 @@ def api_reup_job_cancel(job_id: str):
         except Exception:
             pass
     return jsonify({"success": True, "job": job})
+
+
+@app.route("/api/reup/jobs/<job_id>/upload_drive", methods=["POST"])
+def api_reup_job_upload_drive(job_id: str):
+    """Đẩy thủ công (hoặc đẩy lại) video thành phẩm của 1 Job Reup lên Google Drive."""
+    import reup_studio
+
+    body = request.get_json(silent=True) or {}
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
+    res = reup_studio.upload_job_to_drive(job_id, auth_token=token)
+    if res.get("ok"):
+        return jsonify({"success": True, **res})
+    status_code = int(res.get("status_code") or 502)
+    return jsonify({"success": False, **res}), status_code
 
 
 @app.route("/api/reup/jobs/<job_id>/retry", methods=["POST"])

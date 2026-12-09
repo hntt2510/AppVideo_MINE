@@ -23,6 +23,7 @@ from .service import (
     start_job_async,
     start_render_async,
     update_mask_config,
+    upload_job_to_drive,
 )
 
 __all__ = [
@@ -46,4 +47,5 @@ __all__ = [
     "run_render_stage",
     "start_job_async",
     "start_render_async",
+    "upload_job_to_drive",
 ]

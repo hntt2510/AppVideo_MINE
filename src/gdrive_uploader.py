@@ -475,6 +475,65 @@ def load_drive_prefs(final_dir: Path) -> Dict[str, Any]:
     return {"auto_upload": False, "delete_local": False, "retention_mode": "keep_latest_5", "token": ""}
 
 
+def build_drive_auth_headers(final_dir: Path, auth_token: str = "") -> Dict[str, str]:
+    """Build AutoPub authorization headers using explicit token or saved local Drive prefs."""
+    headers: Dict[str, str] = {"x-user-id": "demo-user-id-00000000-0000-0000"}
+    tok = str(auth_token or "").strip()
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    if not tok:
+        tok = str(load_drive_prefs(final_dir).get("token") or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+def trash_drive_file(
+    *,
+    file_id: str,
+    api_base: str,
+    auth_headers: Dict[str, str],
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Move a Google Drive file to Trash via Drive v3 API using an AutoPub OAuth token."""
+    fid = str(file_id or "").strip()
+    if not fid:
+        return {"trashed": False, "skipped": True, "reason": "no_file_id"}
+
+    http = session or requests.Session()
+    tok_resp = http.get(
+        f"{api_base.rstrip('/')}/media/gdrive/upload-token",
+        headers=auth_headers,
+        timeout=20,
+    )
+    if tok_resp.status_code >= 400:
+        try:
+            err = tok_resp.json().get("message") or tok_resp.text[:240]
+        except Exception:
+            err = tok_resp.text[:240]
+        raise RuntimeError(f"Không lấy được token Google Drive để xóa ({tok_resp.status_code}): {err}")
+
+    tok_data = tok_resp.json() or {}
+    access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+    if not access_token:
+        raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
+
+    patch_resp = http.patch(
+        f"https://www.googleapis.com/drive/v3/files/{fid}?supportsAllDrives=true",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        },
+        json={"trashed": True},
+        timeout=20,
+    )
+    if patch_resp.status_code in (200, 204):
+        return {"trashed": True, "file_id": fid, "already_missing": False}
+    if patch_resp.status_code == 404:
+        return {"trashed": True, "file_id": fid, "already_missing": True}
+    raise RuntimeError(f"Google Drive trash failed ({patch_resp.status_code}): {patch_resp.text[:240]}")
+
+
 def maybe_auto_upload_rendered_video(
     *,
     final_dir: Path,

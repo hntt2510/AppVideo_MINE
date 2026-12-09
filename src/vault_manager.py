@@ -431,7 +431,16 @@ def _read_video_dir_record(
         except Exception:
             meta = {}
     vid_p = _find_video_mp4_in_dir(entry_dir, meta)
-    if not vid_p:
+    drive_meta: Dict[str, Any] = {}
+    dm_p = entry_dir / "drive_meta.json"
+    if dm_p.is_file():
+        try:
+            drive_meta = json.loads(dm_p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    has_drive_copy = bool(str(drive_meta.get("driveFileId") or "").strip())
+    if not vid_p and not has_drive_copy:
         return None
     cap_txt = ""
     cap_p = entry_dir / "caption.txt"
@@ -441,17 +450,20 @@ def _read_video_dir_record(
         except Exception:
             pass
     rel_dir = entry_dir.resolve().relative_to(final_root).as_posix()
-    rel_video = f"{rel_dir}/{vid_p.name}"
+    if vid_p:
+        rel_video = f"{rel_dir}/{vid_p.name}"
+        local_deleted = False
+        mtime_val = vid_p.stat().st_mtime
+        file_size_val = vid_p.stat().st_size
+    else:
+        dm_fn = str(drive_meta.get("fileName") or "").strip().replace("\\", "/").lstrip("/")
+        vid_name = str(meta.get("video_file") or f"{entry_dir.name}.mp4").strip()
+        rel_video = dm_fn or f"{rel_dir}/{vid_name}"
+        local_deleted = True
+        mtime_val = dm_p.stat().st_mtime if dm_p.is_file() else (meta_p.stat().st_mtime if meta_p.is_file() else 0)
+        file_size_val = 0
     thumb_p = entry_dir / "thumbnail.jpg"
     rel_thumb = f"{rel_dir}/thumbnail.jpg" if thumb_p.is_file() else ""
-
-    drive_meta: Dict[str, Any] = {}
-    dm_p = entry_dir / "drive_meta.json"
-    if dm_p.is_file():
-        try:
-            drive_meta = json.loads(dm_p.read_text(encoding="utf-8"))
-        except Exception:
-            pass
 
     vault, pslug = infer_vault_and_profile(rel_video, meta)
     if vault_hint in VALID_VAULTS:
@@ -473,10 +485,11 @@ def _read_video_dir_record(
         "duration_sec": meta.get("duration_sec") or 0,
         "thumbnail_source": meta.get("thumbnail_source") or "",
         "caption": cap_txt,
+        "local_deleted": local_deleted,
         "drive_url": drive_meta.get("driveUrl") or "",
         "drive_file_id": drive_meta.get("driveFileId") or "",
-        "mtime": vid_p.stat().st_mtime,
-        "file_size": vid_p.stat().st_size,
+        "mtime": mtime_val,
+        "file_size": file_size_val,
     }
 
 
@@ -1047,16 +1060,258 @@ def migrate_legacy_videos_to_vaults(
     return {"moved": len(moved_items), "items": moved_items, "errors": errors}
 
 
+def _resolve_vault_entry(
+    final_resolved: Path,
+    clean_rel: str,
+    clean_folder: str,
+) -> Tuple[Optional[Path], str]:
+    """Safely resolve a leaf video folder inside `final_resolved`."""
+
+    def _is_safe_child(p: Path) -> bool:
+        try:
+            rp = p.resolve()
+            return rp != final_resolved and os.path.commonpath([str(final_resolved), str(rp)]) == str(final_resolved)
+        except Exception:
+            return False
+
+    def _is_video_leaf_dir(p: Path) -> bool:
+        if not _is_safe_child(p) or not p.is_dir():
+            return False
+        rel_parts = p.resolve().relative_to(final_resolved).parts
+        if len(rel_parts) == 1 and rel_parts[0] not in VALID_VAULTS:
+            return True
+        if len(rel_parts) >= 3 and rel_parts[0] in VALID_VAULTS:
+            return True
+        return False
+
+    candidate_dir: Optional[Path] = None
+    eff_folder = clean_folder
+    if eff_folder:
+        cand = final_resolved / eff_folder
+        if _is_video_leaf_dir(cand):
+            candidate_dir = cand
+    if candidate_dir is None and clean_rel and "/" in clean_rel:
+        cand = (final_resolved / clean_rel).parent
+        if _is_video_leaf_dir(cand):
+            candidate_dir = cand
+            if not eff_folder:
+                eff_folder = cand.resolve().relative_to(final_resolved).as_posix()
+    return candidate_dir, eff_folder
+
+
+def _find_confirmed_drive_info(
+    final_resolved: Path,
+    candidate_dir: Optional[Path],
+    clean_rel: str,
+    clean_folder: str,
+    *,
+    registry_path: Optional[Path | str] = None,
+) -> Tuple[str, str]:
+    """Locate confirmed `(drive_file_id, drive_url)` from drive_meta, published_registry, or lifecycle."""
+    drive_file_id = ""
+    drive_url = ""
+
+    if candidate_dir is not None and candidate_dir.is_dir():
+        dm_p = candidate_dir / "drive_meta.json"
+        if dm_p.is_file():
+            try:
+                dm = json.loads(dm_p.read_text(encoding="utf-8"))
+                drive_file_id = str(dm.get("driveFileId") or "").strip()
+                drive_url = str(dm.get("driveUrl") or "").strip()
+            except Exception:
+                pass
+    elif clean_rel:
+        rel_p = final_resolved / clean_rel
+        alt_dm = rel_p.with_name(f"{rel_p.stem}_drive_meta.json")
+        if alt_dm.is_file():
+            try:
+                dm = json.loads(alt_dm.read_text(encoding="utf-8"))
+                drive_file_id = str(dm.get("driveFileId") or "").strip()
+                drive_url = str(dm.get("driveUrl") or "").strip()
+            except Exception:
+                pass
+
+    if not drive_file_id:
+        pub_reg_path = final_resolved.parent / "published_registry.json"
+        if pub_reg_path.is_file():
+            try:
+                pub_data = json.loads(pub_reg_path.read_text(encoding="utf-8"))
+                if isinstance(pub_data, dict):
+                    for reg_key, reg_val in pub_data.items():
+                        if not isinstance(reg_val, dict):
+                            continue
+                        rk_norm = str(reg_key).replace("\\", "/").lstrip("/")
+                        if (clean_rel and (rk_norm == clean_rel or rk_norm == Path(clean_rel).name)) or (
+                            clean_folder and (rk_norm == clean_folder or rk_norm.startswith(clean_folder + "/"))
+                        ):
+                            fid = str(reg_val.get("gdriveFileId") or "").strip()
+                            if fid:
+                                drive_file_id = fid
+                                drive_url = drive_url or str(reg_val.get("gdriveUrl") or "").strip()
+                                break
+            except Exception:
+                pass
+
+    if not drive_file_id:
+        try:
+            import video_lifecycle_store
+
+            reg = video_lifecycle_store.load_lifecycle_registry(registry_path=registry_path)
+            for rec in (reg.get("items") or {}).values():
+                if not isinstance(rec, dict):
+                    continue
+                fn = str(rec.get("file_name") or "").replace("\\", "/").lstrip("/")
+                if (clean_rel and (fn == clean_rel or fn == Path(clean_rel).name)) or (
+                    clean_folder and fn.startswith(clean_folder + "/")
+                ):
+                    fid = str(rec.get("drive_file_id") or "").strip()
+                    durl = str(rec.get("drive_url") or "").strip()
+                    if fid or durl:
+                        drive_file_id = fid
+                        drive_url = drive_url or durl
+                        break
+        except Exception:
+            pass
+
+    if drive_file_id and not drive_url:
+        drive_url = f"https://drive.google.com/file/d/{drive_file_id}/view"
+    return drive_file_id, drive_url
+
+
+def clean_local_video_keep_drive(
+    final_dir: Path | str,
+    *,
+    rel_video: str = "",
+    folder: str = "",
+    registry_path: Optional[Path | str] = None,
+    sync_db: bool = True,
+) -> Dict[str, Any]:
+    """Delete ONLY the heavy local .mp4 for Drive-backed videos while keeping Drive + published/dedup locks."""
+    final_resolved = Path(final_dir).resolve()
+    clean_rel = str(rel_video or "").strip().replace("\\", "/").lstrip("/")
+    clean_folder = str(folder or "").strip().replace("\\", "/").strip("/")
+    if ".." in clean_rel.split("/") or ".." in clean_folder.split("/"):
+        raise ValueError("Đường dẫn dọn video không hợp lệ.")
+
+    candidate_dir, clean_folder = _resolve_vault_entry(final_resolved, clean_rel, clean_folder)
+    drive_file_id, drive_url = _find_confirmed_drive_info(
+        final_resolved,
+        candidate_dir,
+        clean_rel,
+        clean_folder,
+        registry_path=registry_path,
+    )
+    if not drive_file_id and not drive_url:
+        return {
+            "cleaned": False,
+            "skipped": True,
+            "reason": "not_on_drive",
+            "error": "Video này chưa lên Google Drive nên không dọn bản PC để tránh mất file.",
+            "rel_video": clean_rel,
+            "folder": clean_folder,
+        }
+
+    mp4_targets: List[Path] = []
+    if candidate_dir is not None and candidate_dir.is_dir():
+        mp4_targets.extend(p for p in candidate_dir.glob("*.mp4") if p.is_file())
+    elif clean_rel:
+        cand_file = final_resolved / clean_rel
+        try:
+            rp = cand_file.resolve()
+            if final_resolved in rp.parents and cand_file.is_file() and cand_file.suffix.lower() == ".mp4":
+                mp4_targets.append(cand_file)
+        except Exception:
+            pass
+
+    freed_bytes = 0
+    deleted_any = False
+    for mp4_p in mp4_targets:
+        try:
+            sz = mp4_p.stat().st_size
+            mp4_p.unlink()
+            freed_bytes += sz
+            deleted_any = True
+        except OSError:
+            pass
+
+    pub_reg_path = final_resolved.parent / "published_registry.json"
+    if pub_reg_path.is_file():
+        try:
+            pub_data = json.loads(pub_reg_path.read_text(encoding="utf-8"))
+            if isinstance(pub_data, dict):
+                pub_changed = False
+                for reg_key, reg_val in pub_data.items():
+                    if not isinstance(reg_val, dict):
+                        continue
+                    rk_norm = str(reg_key).replace("\\", "/").lstrip("/")
+                    if (clean_rel and (rk_norm == clean_rel or rk_norm == Path(clean_rel).name)) or (
+                        clean_folder and (rk_norm == clean_folder or rk_norm.startswith(clean_folder + "/"))
+                    ):
+                        reg_val["localDeleted"] = True
+                        pub_changed = True
+                if pub_changed:
+                    pub_reg_path.write_text(json.dumps(pub_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    # Update local_deleted=True in lifecycle WITHOUT touching published status or unlocking dedup!
+    try:
+        import video_lifecycle_store
+
+        eff_rel = clean_rel
+        if not eff_rel and candidate_dir is not None:
+            dm_p = candidate_dir / "drive_meta.json"
+            if dm_p.is_file():
+                eff_rel = str((json.loads(dm_p.read_text(encoding="utf-8")) or {}).get("fileName") or "").strip()
+        if eff_rel:
+            reg = video_lifecycle_store.load_lifecycle_registry(registry_path=registry_path)
+            existing_rec = None
+            for rec in (reg.get("items") or {}).values():
+                if isinstance(rec, dict) and str(rec.get("file_name") or "").replace("\\", "/").lstrip("/") == eff_rel:
+                    existing_rec = rec
+                    break
+            payload: Dict[str, Any] = {
+                "file_name": eff_rel,
+                "drive_file_id": drive_file_id,
+                "drive_url": drive_url,
+                "local_deleted": True,
+            }
+            if existing_rec:
+                payload["status"] = existing_rec.get("status") or "ready_on_drive"
+            else:
+                payload["status"] = "ready_on_drive"
+            video_lifecycle_store.upsert_lifecycle_record(
+                payload,
+                registry_path=registry_path,
+                sync_db=sync_db,
+            )
+    except Exception:
+        pass
+
+    return {
+        "cleaned": True,
+        "deleted_mp4": deleted_any,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "drive_file_id": drive_file_id,
+        "drive_url": drive_url,
+        "rel_video": clean_rel,
+        "folder": clean_folder,
+    }
+
+
 def delete_vault_video(
     final_dir: Path | str,
     *,
     rel_video: str = "",
     folder: str = "",
     unlock_dedup: bool = True,
+    delete_drive: bool = False,
+    api_base: Optional[str] = None,
+    auth_token: str = "",
     sync_db: bool = True,
     registry_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
-    """Safely delete a vault video (folder + files + published_registry + lifecycle) so it never pushes to Drive."""
+    """Delete a vault video (local folder/files + optional Drive Trash + registry/lifecycle + optional dedup unlock)."""
     final_resolved = Path(final_dir).resolve()
     clean_rel = str(rel_video or "").strip().replace("\\", "/").lstrip("/")
     clean_folder = str(folder or "").strip().replace("\\", "/").strip("/")
@@ -1068,35 +1323,40 @@ def delete_vault_video(
     post_urls: List[str] = []
     deleted_local = False
 
+    candidate_dir, clean_folder = _resolve_vault_entry(final_resolved, clean_rel, clean_folder)
+    drive_file_id, _ = _find_confirmed_drive_info(
+        final_resolved,
+        candidate_dir,
+        clean_rel,
+        clean_folder,
+        registry_path=registry_path,
+    )
+
+    drive_trashed = False
+    drive_error = ""
+    if delete_drive and drive_file_id:
+        try:
+            import gdrive_uploader
+
+            eff_api_base = str(
+                api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
+            ).strip()
+            headers = gdrive_uploader.build_drive_auth_headers(final_resolved, auth_token=auth_token)
+            tres = gdrive_uploader.trash_drive_file(
+                file_id=drive_file_id,
+                api_base=eff_api_base,
+                auth_headers=headers,
+            )
+            drive_trashed = bool(tres.get("trashed"))
+        except Exception as exc:
+            drive_error = str(exc)
+
     def _is_safe_child(p: Path) -> bool:
         try:
             rp = p.resolve()
             return rp != final_resolved and os.path.commonpath([str(final_resolved), str(rp)]) == str(final_resolved)
         except Exception:
             return False
-
-    # Never delete top-level vault folders (`reup`, `threads`) or profile root (`reup/<slug>`)
-    def _is_video_leaf_dir(p: Path) -> bool:
-        if not _is_safe_child(p) or not p.is_dir():
-            return False
-        rel_parts = p.resolve().relative_to(final_resolved).parts
-        if len(rel_parts) == 1 and rel_parts[0] not in VALID_VAULTS:
-            return True  # legacy output/final/<video_folder>
-        if len(rel_parts) >= 3 and rel_parts[0] in VALID_VAULTS:
-            return True  # output/final/<vault>/<profile>/<video_folder>
-        return False
-
-    candidate_dir: Optional[Path] = None
-    if clean_folder:
-        cand = final_resolved / clean_folder
-        if _is_video_leaf_dir(cand):
-            candidate_dir = cand
-    if candidate_dir is None and clean_rel and "/" in clean_rel:
-        cand = (final_resolved / clean_rel).parent
-        if _is_video_leaf_dir(cand):
-            candidate_dir = cand
-            if not clean_folder:
-                clean_folder = cand.resolve().relative_to(final_resolved).as_posix()
 
     if candidate_dir is not None and candidate_dir.is_dir():
         meta_p = candidate_dir / "meta.json"
@@ -1119,7 +1379,7 @@ def delete_vault_video(
         if _is_safe_child(vid_file) and vid_file.is_file():
             vid_file.unlink()
             deleted_local = True
-            for sib_name in (f"{vid_file.stem}_caption.txt", f"{vid_file.stem}_thumbnail.jpg"):
+            for sib_name in (f"{vid_file.stem}_caption.txt", f"{vid_file.stem}_thumbnail.jpg", f"{vid_file.stem}_drive_meta.json"):
                 sib = vid_file.with_name(sib_name)
                 if _is_safe_child(sib) and sib.is_file():
                     try:
@@ -1163,8 +1423,11 @@ def delete_vault_video(
         pass
 
     return {
-        "deleted": bool(deleted_local or removed_lc > 0 or not clean_rel),
+        "deleted": bool(deleted_local or removed_lc > 0 or drive_trashed or not clean_rel),
         "deleted_local": deleted_local,
+        "drive_file_id": drive_file_id,
+        "drive_trashed": drive_trashed,
+        "drive_error": drive_error,
         "removed_lifecycle": removed_lc,
         "unlock_dedup": bool(unlock_dedup),
         "rel_video": clean_rel,

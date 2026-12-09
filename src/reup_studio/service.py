@@ -93,23 +93,57 @@ def _on_reup_render_complete(job: Dict[str, Any], out_name: str, out_mp4: str, w
     if work_root is None and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
             import reup_pipeline
-            from gdrive_uploader import maybe_auto_upload_rendered_video
+            from gdrive_uploader import load_drive_prefs, maybe_auto_upload_rendered_video
+
+            final_dir = reup_pipeline.Path(reup_pipeline.FINAL_DIR).resolve()
+            prefs = load_drive_prefs(final_dir)
+            if prefs.get("auto_upload"):
+                job_store.update_job(
+                    job_id,
+                    {"drive_status": "uploading", "drive_error": ""},
+                    work_root=work_root,
+                )
+
+            drive_warnings = []
+
+            def _drive_log(msg: str, level: str = "INFO") -> None:
+                job_store.append_log(job_id, msg, work_root=work_root)
+                if str(level).upper() in ("WARN", "WARNING", "ERROR") or "⚠️" in str(msg):
+                    drive_warnings.append(str(msg))
 
             api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
             res = maybe_auto_upload_rendered_video(
-                final_dir=reup_pipeline.Path(reup_pipeline.FINAL_DIR).resolve(),
+                final_dir=final_dir,
                 file_name=out_name,
                 api_base=api_base,
-                log_fn=lambda msg, level="INFO": job_store.append_log(job_id, msg, work_root=work_root),
+                log_fn=_drive_log,
             )
             if isinstance(res, dict) and res.get("driveFileId"):
                 job_store.update_job(
                     job_id,
-                    {"drive_file_id": res.get("driveFileId"), "drive_url": res.get("driveUrl", "")},
+                    {
+                        "drive_status": "uploaded",
+                        "drive_file_id": res.get("driveFileId"),
+                        "drive_url": res.get("driveUrl", ""),
+                        "drive_error": "",
+                    },
                     work_root=work_root,
                 )
-        except Exception:
-            pass
+            elif prefs.get("auto_upload") and drive_warnings:
+                job_store.update_job(
+                    job_id,
+                    {
+                        "drive_status": "failed",
+                        "drive_error": drive_warnings[-1],
+                    },
+                    work_root=work_root,
+                )
+        except Exception as exc:
+            job_store.update_job(
+                job_id,
+                {"drive_status": "failed", "drive_error": str(exc)},
+                work_root=work_root,
+            )
 
 
 def _extract_preview_frame(ffmpeg_exe: str, source_video: str, out_jpg: str, duration_sec: float) -> str:
@@ -944,6 +978,10 @@ def retry_job(
         "step": "queued",
         "progress": 2,
         "error": "",
+        "drive_status": "",
+        "drive_error": "",
+        "drive_url": "",
+        "drive_file_id": "",
         "auto_render": eff_auto_render,
         "settings_snapshot": merged_snap,
         "message": (
@@ -1063,6 +1101,70 @@ def bulk_delete_jobs(
         "deleted_count": len(deleted_ids),
         "not_found_ids": not_found_ids,
     }
+
+
+def upload_job_to_drive(
+    job_id: str,
+    *,
+    auth_token: str = "",
+    api_base: Optional[str] = None,
+    final_dir: Optional[str] = None,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Manually upload/retry uploading a finished Reup job's MP4 to Google Drive."""
+    from pathlib import Path
+    import gdrive_uploader
+    import reup_pipeline
+
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return {"ok": False, "job_id": job_id, "error": "Không tìm thấy Job Reup.", "status_code": 404}
+
+    out_name = str(job.get("output_filename") or "").strip().replace("\\", "/")
+    if not out_name:
+        return {"ok": False, "job_id": job_id, "error": "Job này chưa có file MP4 hoàn chỉnh để đẩy lên Drive.", "status_code": 400}
+
+    resolved_final = Path(final_dir or reup_pipeline.FINAL_DIR).resolve()
+    eff_api_base = str(
+        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
+    ).strip()
+
+    job_store.update_job(job_id, {"drive_status": "uploading", "drive_error": ""}, work_root=work_root)
+    job_store.append_log(job_id, f"☁️ Đang đẩy thủ công {out_name} lên Google Drive...", work_root=work_root)
+
+    try:
+        auth_headers = gdrive_uploader.build_drive_auth_headers(resolved_final, auth_token=auth_token)
+        res = gdrive_uploader.upload_studio_video_to_drive(
+            file_name=out_name,
+            final_dir=resolved_final,
+            registry_path=resolved_final.parent / "published_registry.json",
+            api_base=eff_api_base,
+            auth_headers=auth_headers,
+            delete_local=False,
+        )
+        fid = str(res.get("driveFileId") or "").strip()
+        durl = str(res.get("driveUrl") or "").strip()
+        updated = job_store.update_job(
+            job_id,
+            {
+                "drive_status": "uploaded",
+                "drive_file_id": fid,
+                "drive_url": durl,
+                "drive_error": "",
+            },
+            work_root=work_root,
+        )
+        job_store.append_log(job_id, f"☁️ Đẩy lên Google Drive thành công: {fid}", work_root=work_root)
+        return {"ok": True, "job_id": job_id, "drive_file_id": fid, "drive_url": durl, "job": updated}
+    except Exception as exc:
+        err_msg = str(exc)
+        updated = job_store.update_job(
+            job_id,
+            {"drive_status": "failed", "drive_error": err_msg},
+            work_root=work_root,
+        )
+        job_store.append_log(job_id, f"⚠️ Lỗi đẩy Google Drive: {err_msg}", work_root=work_root)
+        return {"ok": False, "job_id": job_id, "error": err_msg, "job": updated, "status_code": 502}
 
 
 def start_render_async(
@@ -1147,6 +1249,10 @@ def retry_job(
         "step": "queued",
         "progress": 2,
         "error": "",
+        "drive_status": "",
+        "drive_error": "",
+        "drive_url": "",
+        "drive_file_id": "",
         "auto_render": eff_auto_render,
         "settings_snapshot": merged_snap,
         "message": (
@@ -1266,3 +1372,67 @@ def bulk_delete_jobs(
         "deleted_count": len(deleted_ids),
         "not_found_ids": not_found_ids,
     }
+
+
+def upload_job_to_drive(
+    job_id: str,
+    *,
+    auth_token: str = "",
+    api_base: Optional[str] = None,
+    final_dir: Optional[str] = None,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Manually upload/retry uploading a finished Reup job's MP4 to Google Drive."""
+    from pathlib import Path
+    import gdrive_uploader
+    import reup_pipeline
+
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return {"ok": False, "job_id": job_id, "error": "Không tìm thấy Job Reup.", "status_code": 404}
+
+    out_name = str(job.get("output_filename") or "").strip().replace("\\", "/")
+    if not out_name:
+        return {"ok": False, "job_id": job_id, "error": "Job này chưa có file MP4 hoàn chỉnh để đẩy lên Drive.", "status_code": 400}
+
+    resolved_final = Path(final_dir or reup_pipeline.FINAL_DIR).resolve()
+    eff_api_base = str(
+        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
+    ).strip()
+
+    job_store.update_job(job_id, {"drive_status": "uploading", "drive_error": ""}, work_root=work_root)
+    job_store.append_log(job_id, f"☁️ Đang đẩy thủ công {out_name} lên Google Drive...", work_root=work_root)
+
+    try:
+        auth_headers = gdrive_uploader.build_drive_auth_headers(resolved_final, auth_token=auth_token)
+        res = gdrive_uploader.upload_studio_video_to_drive(
+            file_name=out_name,
+            final_dir=resolved_final,
+            registry_path=resolved_final.parent / "published_registry.json",
+            api_base=eff_api_base,
+            auth_headers=auth_headers,
+            delete_local=False,
+        )
+        fid = str(res.get("driveFileId") or "").strip()
+        durl = str(res.get("driveUrl") or "").strip()
+        updated = job_store.update_job(
+            job_id,
+            {
+                "drive_status": "uploaded",
+                "drive_file_id": fid,
+                "drive_url": durl,
+                "drive_error": "",
+            },
+            work_root=work_root,
+        )
+        job_store.append_log(job_id, f"☁️ Đẩy lên Google Drive thành công: {fid}", work_root=work_root)
+        return {"ok": True, "job_id": job_id, "drive_file_id": fid, "drive_url": durl, "job": updated}
+    except Exception as exc:
+        err_msg = str(exc)
+        updated = job_store.update_job(
+            job_id,
+            {"drive_status": "failed", "drive_error": err_msg},
+            work_root=work_root,
+        )
+        job_store.append_log(job_id, f"⚠️ Lỗi đẩy Google Drive: {err_msg}", work_root=work_root)
+        return {"ok": False, "job_id": job_id, "error": err_msg, "job": updated, "status_code": 502}
