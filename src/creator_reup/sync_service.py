@@ -107,6 +107,7 @@ class CreatorDriveSyncService:
         crawl_id: Optional[str] = None,
         filter_overrides: Optional[Dict[str, Any]] = None,
         reference_time: Any = None,
+        allow_standalone_manual: bool = False,
     ) -> Dict[str, Any]:
         """Validate and ingest a manually uploaded or pasted Creator JSON string."""
         text = str(raw_text or "").strip()
@@ -120,6 +121,7 @@ class CreatorDriveSyncService:
             crawl_id=crawl_id,
             filter_overrides=filter_overrides,
             reference_time=reference_time,
+            allow_standalone_manual=allow_standalone_manual,
         )
 
     def sync_now(self, trigger_source: str = "manual_ui") -> Dict[str, Any]:

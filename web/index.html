@@ -7507,7 +7507,7 @@
         <div v-if="showReupAdvanced" class="p-3.5 rounded-xl border border-slate-200/80 flex flex-wrap items-center gap-2.5 text-xs">
           <div class="flex items-center gap-1.5">
             <span class="opacity-70">Số bài Crawl:</span>
-            <input v-model.number="creatorCrawler.form.requestedCount" type="number" min="1" max="200" class="w-20 glass-input rounded-lg px-2 py-1 text-xs">
+            <input v-model.number="creatorCrawler.form.requestedCount" @change="saveCreatorRequestedCount()" type="number" min="1" max="200" class="w-20 glass-input rounded-lg px-2 py-1 text-xs">
           </div>
           <button type="button" @click="syncCreatorDriveNow()" class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">
             <i class="fa-brands fa-google-drive mr-1 text-emerald-600"></i>Đồng bộ Drive
@@ -7517,7 +7517,7 @@
           </button>
           <label class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">
             <i class="fa-solid fa-file-import mr-1 text-amber-600"></i>Import JSON
-            <input type="file" accept=".json,application/json" class="hidden" @change="importCreatorManualJson">
+            <input type="file" accept=".json,application/json" class="hidden" @change="importCreatorManualJson($event)">
           </label>
         </div>
       </section>
@@ -8162,7 +8162,7 @@
             form: {
               platform: 'auto',
               profileUrl: '',
-              requestedCount: 20,
+              requestedCount: (() => { try { const v = Number(localStorage.getItem('app_video_creator_requested_count')); return (v >= 1 && v <= 200) ? v : 100; } catch (e) { return 100; } })(),
               driveFolderId: '',
               cookiesText: ''
             },
@@ -11910,9 +11910,31 @@
           };
           reader.readAsText(f, 'utf-8');
         },
-        async importCreatorManualJson() {
-          const txt = (this.creatorCrawler.manualJsonText || '').trim();
-          if (!txt) return;
+        saveCreatorRequestedCount() {
+          const v = Math.max(1, Math.min(200, Math.round(Number(this.creatorCrawler?.form?.requestedCount) || 100)));
+          if (this.creatorCrawler && this.creatorCrawler.form) this.creatorCrawler.form.requestedCount = v;
+          try { localStorage.setItem('app_video_creator_requested_count', String(v)); } catch (e) {}
+        },
+        async importCreatorManualJson(event) {
+          let txt = (this.creatorCrawler.manualJsonText || '').trim();
+          let fileName = this.creatorCrawler.manualFileName || 'manual_import.json';
+          const inputEl = event && event.target && event.target.files ? event.target : null;
+          if (inputEl && inputEl.files && inputEl.files[0]) {
+            const f = inputEl.files[0];
+            fileName = f.name || fileName;
+            try {
+              txt = String(await f.text()).trim();
+            } catch (readErr) {
+              this.notify('Không đọc được file JSON: ' + readErr, 'error');
+              inputEl.value = '';
+              return;
+            }
+            inputEl.value = '';
+          }
+          if (!txt) {
+            this.notify('File JSON trống hoặc chưa chọn file.', 'error');
+            return;
+          }
           this.creatorCrawler.isImporting = true;
           try {
             const res = await fetch('/api/creator_reup/import_json', {
@@ -11920,21 +11942,25 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 json_text: txt,
-                file_name: this.creatorCrawler.manualFileName || 'manual_import.json',
+                file_name: fileName,
                 request_id: this.creatorCrawler.manualImportRequestId || null,
-                filters: this.buildCreatorFiltersPayload()
+                filters: null
               })
             });
             const data = await res.json();
             if (data.ok) {
               const r = data.import_result || {};
               this.creatorCrawler.manualJsonText = '';
+              if (r.creators && r.creators[0] && r.creators[0].creator_id) {
+                this.creatorCrawler.query.platform = r.platform || 'all';
+                this.creatorCrawler.query.creatorId = r.creators[0].creator_id;
+              }
               await this.loadCreatorCrawlerAll();
               if (r.acceptance_only) {
                 this.notify(`Đã kiểm tra mẫu ${r.platform}: ${r.valid_videos_count} video, ${r.passed_count} đạt lọc. Dữ liệu mẫu chỉ dùng nghiệm thu.`, 'success');
               } else {
                 const reason = r.stop_reason ? ` · ${r.stop_reason}` : '';
-                this.notify(`📥 Đã nhập ${r.valid_videos_count || 0} video (loại ${r.notes_excluded || 0} note, đạt lọc ${r.passed_count || 0})${reason}.`, 'success');
+                this.notify(`📥 Đã nhập ${r.valid_videos_count || 0} video (mới: ${r.videos_inserted || 0}, đạt lọc: ${r.passed_count || 0}, loại note: ${r.notes_excluded || 0})${reason}.`, 'success');
               }
             } else {
               this.notify(data.error || 'Import JSON thất bại.', 'error');

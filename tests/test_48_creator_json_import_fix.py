@@ -1,0 +1,127 @@
+"""Tests for standalone Creator JSON import, aged_out_streak stop_reason, filter hint honoring,
+and default/persisted requestedCount UI wiring.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT_DIR / "src"
+for p in (str(SRC_DIR), str(ROOT_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import app_ui
+from creator_reup.storage import CreatorReupStore
+from creator_reup.sync_service import CreatorDriveSyncService
+
+
+def test_flask_import_standalone_muse_v11_json_aged_out_streak(tmp_path, monkeypatch):
+    store = CreatorReupStore(data_dir=str(tmp_path / "creator_db"))
+
+    class _DummyClient:
+        pass
+
+    sync_svc = CreatorDriveSyncService(store, _DummyClient())
+    monkeypatch.setattr(app_ui, "get_creator_reup_runtime", lambda: {"store": store, "sync_service": sync_svc})
+    client = app_ui.app.test_client()
+
+    payload = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "request_id": "creq_20261208_manual_01",
+        "crawl_id": "ccr_20261209_0024_douyin_fp0cf02a",
+        "creator": {
+            "creator_id": "MS4wLjABAAAAYuLWaQ20MjZrIhc9ytVEOgfFMTU8DD2Y0E9h96jLq6I",
+            "creator_name": "江能能",
+            "creator_handle": "Jnn6688",
+            "profile_url": "https://www.douyin.com/user/MS4wLjABAAAAYuLWaQ20MjZrIhc9ytVEOgfFMTU8DD2Y0E9h96jLq6I",
+        },
+        "crawl": {
+            "crawled_at": "2026-12-08T17:24:00Z",
+            "method": "douyin_web_ui",
+            "stop_reason": "aged_out_streak",
+            "filters": {
+                "min_likes": 2000,
+                "min_views": None,
+                "max_duration_seconds": 300,
+                "published_within_days": 365,
+                "target_count": 200,
+            },
+        },
+        "stats": {
+            "target_count": 200,
+            "listed_count": 216,
+            "enriched_count": 158,
+            "qualified_count": 2,
+            "notes_excluded": 0,
+            "filter_excluded": 20,
+            "filter_exclusion_reasons": {"low_likes": 10, "too_old": 10},
+            "duplicates_in_registry": None,
+            "stop_reason": "aged_out_streak",
+        },
+        "items": [
+            {
+                "video_id": "7661618866522508594",
+                "video_url": "https://www.douyin.com/video/7661618866522508594",
+                "creator_id": "MS4wLjABAAAAYuLWaQ20MjZrIhc9ytVEOgfFMTU8DD2Y0E9h96jLq6I",
+                "content_type": "video",
+                "title": "第24集",
+                "thumbnail": None,
+                "duration_seconds": 53,
+                "published_at": "2026-07-12T11:34:00Z",
+                "likes": None,
+                "likes_display": "80.3K",
+                "likes_approx": 80300,
+                "views": None,
+                "views_display": None,
+                "views_approx": None,
+                "comments": 560,
+                "shares": None,
+                "metrics_precision": "display_rounded",
+            },
+            {
+                "video_id": "7707262644012469504",
+                "video_url": "https://www.douyin.com/video/7707262644012469504",
+                "creator_id": "MS4wLjABAAAAYuLWaQ20MjZrIhc9ytVEOgfFMTU8DD2Y0E9h96jLq6I",
+                "content_type": "video",
+                "title": "2002 likes item respects JSON min_likes=2000",
+                "thumbnail": None,
+                "duration_seconds": 59,
+                "published_at": "2026-11-12T11:35:00Z",
+                "likes": 2002,
+                "likes_display": "2002",
+                "likes_approx": 2002,
+                "views": None,
+                "views_display": None,
+                "views_approx": None,
+                "comments": 10,
+                "shares": 272,
+                "metrics_precision": "exact",
+            },
+        ],
+    }
+
+    resp = client.post(
+        "/api/creator_reup/import_json",
+        json={"json_text": json.dumps(payload, ensure_ascii=False), "file_name": "jnn.json"},
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["ok"] is True
+    ir = data["import_result"]
+    assert ir["valid_videos_count"] == 2
+    assert ir["videos_inserted"] == 2
+    assert ir["passed_count"] == 2
+    assert ir["stop_reason"] == "aged_out_streak"
+    assert len(store.query_videos()) == 2
+
+
+def test_app_ui_has_file_import_event_and_persistent_requested_count():
+    src = (ROOT_DIR / "app_ui.py").read_text(encoding="utf-8")
+    assert '@change="importCreatorManualJson($event)"' in src
+    assert "async importCreatorManualJson(event)" in src
+    assert "app_video_creator_requested_count" in src

@@ -11,10 +11,10 @@ from urllib.parse import parse_qs, urlparse
 CREATOR_SCHEMA_VERSION = "1.1"
 SUPPORTED_CREATOR_SCHEMA_VERSIONS = ("1.0", CREATOR_SCHEMA_VERSION)
 CREATOR_STOP_REASONS = (
-    "target_reached", "profile_exhausted", "scan_limit_reached",
+    "target_reached", "profile_exhausted", "scan_limit_reached", "aged_out_streak",
     "access_blocked", "captcha_required", "login_required", "rate_limited",
 )
-CREATOR_BLOCKED_STOP_REASONS = frozenset(CREATOR_STOP_REASONS[3:])
+CREATOR_BLOCKED_STOP_REASONS = frozenset(("access_blocked", "captcha_required", "login_required", "rate_limited"))
 SUPPORTED_PLATFORMS = ("douyin", "bilibili")
 
 RIGHTS_STATUSES = (

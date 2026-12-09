@@ -756,6 +756,7 @@ class CreatorReupStore:
         crawl_id: Optional[str] = None,
         filter_overrides: Optional[Dict[str, Any]] = None,
         reference_time: Any = None,
+        allow_standalone_manual: bool = False,
     ) -> Dict[str, Any]:
         """Parse, correlate strictly with request, evaluate filters, and dedup idempotently."""
         if isinstance(raw_payload, (bytes, bytearray)):
@@ -846,17 +847,45 @@ class CreatorReupStore:
 
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                matched_req = self._find_matching_request(
-                    conn,
-                    platform=platform,
-                    source_format=bundle["source_format"],
-                    explicit_request_id=eff_req_id,
-                    explicit_crawl_id=eff_crawl_id,
-                    drive_folder_id=eff_folder_id,
-                    creator_ids=creator_ids,
-                    creator_profile_urls=creator_urls,
-                    muse_crawl_id=muse_crawl_id,
-                )
+                try:
+                    matched_req = self._find_matching_request(
+                        conn,
+                        platform=platform,
+                        source_format=bundle["source_format"],
+                        explicit_request_id=eff_req_id,
+                        explicit_crawl_id=eff_crawl_id,
+                        drive_folder_id=eff_folder_id,
+                        creator_ids=creator_ids,
+                        creator_profile_urls=creator_urls,
+                        muse_crawl_id=muse_crawl_id,
+                    )
+                except CreatorRequestCorrelationError:
+                    if not (allow_standalone_manual and source_kind == "manual" and not request_id):
+                        raise
+                    # Standalone manual JSON import: allow when request_id does not exist in DB and crawl_id does not conflict
+                    req_exists = bool(
+                        eff_req_id
+                        and conn.execute(
+                            "SELECT 1 FROM creator_crawl_requests WHERE request_id = ? LIMIT 1",
+                            (eff_req_id,),
+                        ).fetchone()
+                    )
+                    crawl_conflict = bool(
+                        eff_crawl_id
+                        and conn.execute(
+                            """
+                            SELECT 1 FROM creator_crawl_requests WHERE crawl_id = ? AND request_id != ?
+                            UNION ALL
+                            SELECT 1 FROM creator_raw_files WHERE crawl_id = ? AND request_id != ?
+                            LIMIT 1
+                            """,
+                            (eff_crawl_id, eff_req_id or "", eff_crawl_id, eff_req_id or ""),
+                        ).fetchone()
+                    )
+                    if req_exists or crawl_conflict:
+                        raise
+                    matched_req = None
+
                 if matched_req:
                     eff_req_id = eff_req_id or matched_req["request_id"]
                     eff_crawl_id = eff_crawl_id or matched_req["crawl_id"]
@@ -876,7 +905,11 @@ class CreatorReupStore:
                         if prior and (prior["request_id"], prior["crawl_id"]) != (eff_req_id, eff_crawl_id):
                             raise CreatorRequestCorrelationError("File Drive đã liên kết với kết quả crawl khác.")
                 else:
-                    active_filter_overrides = filter_overrides
+                    active_filter_overrides = (
+                        filter_overrides
+                        if filter_overrides is not None
+                        else (bundle.get("filters_hint") or None)
+                    )
 
                 for c in bundle["creators"]:
                     conn.execute(
@@ -1211,6 +1244,7 @@ class CreatorReupStore:
         request_id: Optional[str] = None,
         filter_overrides: Optional[Dict[str, Any]] = None,
         reference_time: Any = None,
+        allow_standalone_manual: bool = False,
     ) -> Dict[str, Any]:
         """Re-evaluate filter verdicts on stored videos while preserving rights/dedup states."""
         with self._lock, self._connect() as conn:
