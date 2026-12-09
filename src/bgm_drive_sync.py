@@ -7,6 +7,7 @@ and downloads requested tracks on-demand into `assets/bgm/`.
 
 from __future__ import annotations
 
+import html as _html
 import json
 import os
 import random
@@ -23,9 +24,10 @@ BGM_MANIFEST_PATH = BASE_DIR / "data" / "bgm_drive_manifest.json"
 
 DEFAULT_BGM_DRIVE_FOLDER_ID = "1Uuv6Mw_-7FvVzeS5pd1rpUALPHIHiddH"
 DEFAULT_BGM_MANIFEST_FILE_ID = "13xPT7Qqal6LQU5nbstBQygfv2WZvlXZj"
-AUDIO_EXTS = (".mp3", ".wav", ".m4a")
+AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac")
 
 BGM_CATEGORY_LABELS: Dict[str, str] = {
+    "custom": "🎵 Nhạc Drive (Tùy chỉnh)",
     "funny": "😂 Hài hước / Meme",
     "gentle": "🎹 Piano nhẹ / Tâm sự",
     "lofi": "☕ Lofi Chill / Thư giãn",
@@ -64,7 +66,7 @@ def list_drive_bgm_files(folder_id: str = DEFAULT_BGM_DRIVE_FOLDER_ID) -> List[D
     items: List[Dict[str, str]] = []
     seen = set()
     for fid, raw_name in entries:
-        name = raw_name.strip()
+        name = _html.unescape(raw_name.strip())
         low = name.lower()
         if fid in seen:
             continue
@@ -102,20 +104,38 @@ def _download_bgm_file(file_id: str, dest_path: Path, oauth_token: str = "") -> 
         return False
 
 
+def _clean_bgm_display_name(filename: str) -> str:
+    """Turn raw downloader filenames (e.g. `YTSave.to_YouTube_Media_<id>_Title_008_128k.m4a`) into clean labels."""
+    stem = Path(str(filename or "")).stem.strip()
+    if not stem:
+        return "Track"
+    stem = re.sub(r"^YTSave\.to_YouTube_Media_[A-Za-z0-9_-]{6,15}_", "", stem, flags=re.I)
+    stem = re.sub(r"_(?:\d{2,4}k|\d{3}_\d{2,4}k)$", "", stem, flags=re.I)
+    stem = re.sub(r"[-_]+", " ", stem)
+    stem = re.sub(r"\s{2,}", " ", stem).strip(" -_")
+    return stem or Path(str(filename)).stem
+
+
 def _infer_bgm_category(filename: str) -> str:
     low = (filename or "").lower()
     for prefix in sorted(BGM_CATEGORY_LABELS.keys(), key=len, reverse=True):
         if low.startswith(prefix):
             return prefix
+    if any(k in low for k in ("horror", "scary", "creepy", "ghost")):
+        return "horror"
+    if any(k in low for k in ("two-steps", "two steps", "epic", "ost", "orchestra", "battle", "star-sky", "star sky")):
+        return "cine_epic"
+    if any(k in low for k in ("phonk", "drift", "edm", "remix", "tiktok", "bad-style", "bad style")):
+        return "phonk"
+    if any(k in low for k in ("funny", "meme", "duck")):
+        return "funny"
+    if any(k in low for k in ("sad", "melancholy", "despair", "nỗi-nhớ", "nỗi nhớ", "buồn")):
+        return "sad"
+    if any(k in low for k in ("piano", "gentle", "daytime", "guitar")):
+        return "gentle"
     if "chill" in low or "lofi" in low:
         return "lofi"
-    if "piano" in low or "gentle" in low:
-        return "gentle"
-    if "sad" in low:
-        return "sad"
-    if "funny" in low or "meme" in low:
-        return "funny"
-    return "lofi"
+    return "custom"
 
 
 def sync_bgm_manifest(
@@ -123,7 +143,7 @@ def sync_bgm_manifest(
     oauth_token: str = "",
     manifest_path: Path = BGM_MANIFEST_PATH,
 ) -> Dict[str, Any]:
-    """Download `music_manifest.json` from Drive, merge live entries, and cache locally."""
+    """Sync BGM catalog directly from live Google Drive folder files (Drive folder is source of truth)."""
     fid = _resolve_bgm_folder_id(folder_id)
     live_entries: List[Dict[str, str]] = []
     try:
@@ -132,56 +152,62 @@ def sync_bgm_manifest(
         live_entries = []
 
     manifest_fid = DEFAULT_BGM_MANIFEST_FILE_ID
+    live_audio: List[Dict[str, str]] = []
     for e in live_entries:
-        if e["name"].lower() == "music_manifest.json":
+        nm = str(e.get("name") or "").strip()
+        if nm.lower() == "music_manifest.json":
             manifest_fid = e["drive_id"]
-            break
+        elif nm.lower().endswith(AUDIO_EXTS):
+            live_audio.append({"drive_id": e["drive_id"], "name": nm})
 
+    # Load optional remote manifest ONLY as a metadata lookup map (never keeps deleted Drive tracks)
+    meta_by_filename: Dict[str, Dict[str, Any]] = {}
     remote_manifest = _download_json_from_drive(manifest_fid)
-    items: List[Dict[str, Any]] = []
-    by_filename: Dict[str, Dict[str, Any]] = {}
-
     if isinstance(remote_manifest, dict) and isinstance(remote_manifest.get("items"), list):
         for raw_it in remote_manifest["items"]:
             if not isinstance(raw_it, dict):
                 continue
             fname = str(raw_it.get("filename") or "").strip()
-            if not fname:
-                continue
-            item = {
+            if fname:
+                meta_by_filename[fname.lower()] = raw_it
+
+    items: List[Dict[str, Any]] = []
+    live_synced = bool(live_audio)
+    if live_audio:
+        for idx, e in enumerate(live_audio, 1):
+            fname = e["name"]
+            meta = meta_by_filename.get(fname.lower()) or {}
+            inferred_cat = _infer_bgm_category(fname)
+            cat = str(meta.get("category") or inferred_cat).strip()
+            disp = str(meta.get("name") or _clean_bgm_display_name(fname)).strip()
+            items.append({
+                **meta,
+                "id": str(meta.get("id") or f"mus-live-{idx:03d}"),
+                "filename": fname,
+                "name": disp,
+                "category": cat,
+                "drive_file_id": e["drive_id"],
+                "mood": str(meta.get("mood") or ""),
+                "tags": [str(t).strip() for t in (meta.get("tags") or [cat]) if str(t).strip()],
+                "duration_sec": float(meta.get("duration_sec") or 0.0),
+            })
+    else:
+        for raw_it in meta_by_filename.values():
+            fname = str(raw_it.get("filename") or "").strip()
+            cat = str(raw_it.get("category") or _infer_bgm_category(fname)).strip()
+            items.append({
                 **raw_it,
                 "filename": fname,
-                "category": str(raw_it.get("category") or _infer_bgm_category(fname)).strip(),
+                "name": str(raw_it.get("name") or _clean_bgm_display_name(fname)).strip(),
+                "category": cat,
                 "drive_file_id": str(raw_it.get("drive_file_id") or "").strip(),
-                "tags": [str(t).strip() for t in (raw_it.get("tags") or []) if str(t).strip()],
-            }
-            items.append(item)
-            by_filename[fname.lower()] = item
-
-    # Merge extra audio files discovered in folder listing that are not yet in music_manifest.json
-    for e in live_entries:
-        fname = e["name"]
-        if not fname.lower().endswith(AUDIO_EXTS):
-            continue
-        if fname.lower() not in by_filename:
-            item = {
-                "id": f"mus-live-{len(items) + 1:03d}",
-                "filename": fname,
-                "name": Path(fname).stem.replace("_", " ").title(),
-                "category": _infer_bgm_category(fname),
-                "drive_file_id": e["drive_id"],
-                "mood": "",
-                "tags": [_infer_bgm_category(fname)],
-                "duration_sec": 0.0,
-            }
-            items.append(item)
-            by_filename[fname.lower()] = item
-        elif not by_filename[fname.lower()].get("drive_file_id"):
-            by_filename[fname.lower()]["drive_file_id"] = e["drive_id"]
+                "tags": [str(t).strip() for t in (raw_it.get("tags") or [cat]) if str(t).strip()],
+            })
 
     payload = {
         "folder_id": fid,
         "updated_at": datetime.now(timezone.utc).isoformat(),
+        "live_synced": live_synced,
         "count": len(items),
         "items": items,
     }
@@ -237,13 +263,13 @@ def get_bgm_catalog(
         cat = str(it.get("category") or _infer_bgm_category(fname)).strip()
         by_cat.setdefault(cat, []).append(it)
 
-    if include_local_only and bgm_dir.is_dir():
+    if include_local_only and (not manifest.get("live_synced") or not raw_items) and bgm_dir.is_dir():
         for p in sorted(bgm_dir.iterdir()):
             if p.is_file() and p.suffix.lower() in AUDIO_EXTS and p.name.lower() not in seen_files:
                 cat = _infer_bgm_category(p.name)
                 entry = {
                     "filename": p.name,
-                    "name": p.stem.replace("_", " ").title(),
+                    "name": _clean_bgm_display_name(p.name),
                     "category": cat,
                     "drive_file_id": "",
                     "duration_sec": 0.0,

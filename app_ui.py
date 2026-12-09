@@ -1615,7 +1615,7 @@ HTML_TEMPLATE = """
               </div>
               <div class="col-span-3 space-y-2">
                 <div class="flex items-center justify-between mb-1">
-                  <label class="opacity-70">Nhạc nền mặc định (Kho 40 bài Drive + Random Tag)</label>
+                  <label class="opacity-70">Nhạc nền mặc định (Đồng bộ trực tiếp từ Drive)</label>
                   <button type="button" @click="syncBgmCatalog(false)" :disabled="isSyncingBgm" class="text-[11px] font-semibold text-emerald-500 hover:underline cursor-pointer">
                     {{ isSyncingBgm ? '⏳ Đang đồng bộ...' : '🔄 Đồng bộ Drive' }}
                   </button>

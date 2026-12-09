@@ -216,6 +216,42 @@ def test_bgm_preview_endpoint(tmp_path, monkeypatch):
     assert "X-Bgm-Track-Name" in r_stream.headers
 
 
+def test_sync_bgm_manifest_prunes_deleted_drive_files_and_cleans_names(tmp_path, monkeypatch):
+    bgm_dir = tmp_path / "bgm"
+    bgm_dir.mkdir(parents=True)
+    # Stale local file from previously deleted Drive track
+    (bgm_dir / "old_deleted_track.mp3").write_bytes(b"ID3" + b"\x00" * 3000)
+
+    manifest_p = tmp_path / "bgm_drive_manifest.json"
+    live_files = [
+        {"drive_id": "1manifestOldId", "name": "music_manifest.json"},
+        {"drive_id": "1abcLiveId001", "name": "YTSave.to_YouTube_Media_QHUvOflpXKM_Vietsub-Nỗi-Nhớ-Tựa-Thiên-Hà_008_128k.m4a"},
+        {"drive_id": "1abcLiveId002", "name": "YTSave.to_YouTube_Media_p-ORlc2b4-0_Two-Steps-From-Hell-Star-Sky_005_128k.m4a"},
+    ]
+    stale_remote_manifest = {
+        "items": [
+            {"id": "mus-001", "filename": "old_deleted_track.mp3", "name": "Deleted Old Track", "category": "funny"},
+        ]
+    }
+
+    monkeypatch.setattr(bgm_drive_sync, "list_drive_bgm_files", lambda _fid: live_files)
+    monkeypatch.setattr(bgm_drive_sync, "_download_json_from_drive", lambda _fid: stale_remote_manifest)
+
+    synced = bgm_drive_sync.sync_bgm_manifest(manifest_path=manifest_p)
+    assert synced["live_synced"] is True
+    assert synced["count"] == 2
+    fnames = [it["filename"] for it in synced["items"]]
+    assert "old_deleted_track.mp3" not in fnames
+    assert synced["items"][0]["name"] == "Vietsub Nỗi Nhớ Tựa Thiên Hà"
+    assert synced["items"][0]["category"] == "sad"
+    assert synced["items"][1]["category"] == "cine_epic"
+
+    cat = bgm_drive_sync.get_bgm_catalog(include_local_only=True, manifest_path=manifest_p, bgm_dir=bgm_dir)
+    track_opts = [o for o in cat["options"] if o.get("kind") == "track"]
+    assert len(track_opts) == 2
+    assert all("old_deleted_track" not in o["id"] for o in track_opts)
+
+
 def test_creator_json_profile_assignment_filters_and_profile_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("APP_VIDEO_DISABLE_SUPABASE", "1")
     rs_p = tmp_path / "reup_settings.json"

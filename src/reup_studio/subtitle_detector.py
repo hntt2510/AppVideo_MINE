@@ -818,8 +818,6 @@ def detect_subtitle_band(
     tmode = (tracking_mode or "static_sub_only").strip().lower()
     if tmode not in ("auto", "dynamic_sub_only", "static_sub_only", "all_text"):
         tmode = "static_sub_only"
-    elif tmode == "auto":
-        tmode = "static_sub_only"
 
     discovery: Optional[Dict[str, Any]] = None
     if eng == "easyocr" and use_easyocr:
