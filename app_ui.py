@@ -1024,6 +1024,11 @@ HTML_TEMPLATE = """
                 class="px-2 py-1 rounded-lg bg-amber-600/85 hover:bg-amber-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
                 🔄 Chạy lại ({{ selectedReupJobsCount }})
               </button>
+              <button type="button" @click="bulkUploadSelectedReupJobsToDrive()" :disabled="!selectedQueueDriveUploadableCount || bulkDriveUpload.running"
+                class="px-2 py-1 rounded-lg bg-sky-600/85 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                title="Đẩy các Job đã chọn (đã render xong, chưa có Drive) lên Google Drive hàng loạt">
+                ☁️ Drive ({{ selectedQueueDriveUploadableCount }})
+              </button>
               <button type="button" @click="bulkDeleteReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
                 class="px-2 py-1 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
                 🗑️ Xóa ({{ selectedReupJobsCount }})
@@ -1044,6 +1049,9 @@ HTML_TEMPLATE = """
                   <span v-if="j.profile_name || j.profile_slug" class="text-[10px] px-1.5 py-0.5 rounded border border-[#789575]/40 truncate max-w-[110px]">👤 {{ j.profile_name || j.profile_slug }}</span>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
+                  <span v-if="j.status === 'done' && j.drive_url" class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 font-semibold" title="Đã lên Google Drive">☁️</span>
+                  <span v-else-if="j.status === 'done' && j.drive_status === 'failed'" class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 font-semibold" :title="j.drive_error || 'Lỗi đẩy Drive'">⚠️ Drive</span>
+                  <span v-else-if="j.status === 'done'" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-500/20 text-slate-300 border border-slate-500/30 font-semibold" title="Chưa đẩy lên Google Drive">💾</span>
                   <span :class="['text-[11px] font-semibold inline-flex items-center gap-1',
                     j.status === 'done' ? 'text-emerald-400' : (j.status === 'failed' || j.status === 'cancelled' ? 'text-rose-400' : (j.status === 'ready_for_edit' ? 'text-amber-400' : 'text-sky-400'))]">
                     <i v-if="['queued','preparing','rendering'].includes(j.status)" class="fa-solid fa-spinner fa-spin text-[10px]"></i>
@@ -1408,6 +1416,11 @@ HTML_TEMPLATE = """
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button v-if="hasLegacyReupFiles" type="button" @click="migrateLegacyVault('reup')" class="px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 font-semibold cursor-pointer">📦 Gom video Reup cũ</button>
+            <button type="button" @click="bulkUploadReupVaultToDrive()" :disabled="!bulkUploadReupCandidateCount || bulkDriveUpload.running"
+              class="px-3 py-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title="Đẩy hàng loạt các video đã tick (hoặc toàn bộ video chưa lên Drive trong bộ lọc) lên Google Drive">
+              {{ bulkDriveUpload.running ? ('⏳ Đang đẩy (' + bulkDriveUpload.processed + '/' + bulkDriveUpload.total + ')') : ('☁️ Đẩy Drive (' + bulkUploadReupCandidateCount + ')') }}
+            </button>
             <button type="button" @click="cleanSelectedReupVaultLocal()" class="px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold cursor-pointer" title="Xóa file MP4 nặng trên PC cho các video đã lên Drive — vẫn giữ Drive &amp; lịch sử chống đăng trùng">
               🧹 Dọn nhẹ PC (Giữ Drive)
             </button>
@@ -1439,6 +1452,67 @@ HTML_TEMPLATE = """
           </div>
         </div>
 
+        <!-- Admin Analytics Strip + Lọc Trạng Thái Drive/Kênh + Tìm kiếm + Chọn tất cả -->
+        <div v-if="reupVaultOutputs.length" class="p-3 rounded-xl border border-slate-500/25 bg-black/15 flex flex-wrap items-center justify-between gap-2.5 text-[11px]">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" @click="reupVaultStatusFilter = 'all'"
+              :class="['px-2.5 py-1 rounded-full border font-semibold cursor-pointer transition', reupVaultStatusFilter === 'all' ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-85 hover:opacity-100']">
+              Tất cả ({{ reupVaultStats.total }}) · {{ reupVaultStats.localMb }} MB
+            </button>
+            <button type="button" @click="reupVaultStatusFilter = 'local_only'"
+              :class="['px-2.5 py-1 rounded-full border font-semibold cursor-pointer transition', reupVaultStatusFilter === 'local_only' ? 'bg-amber-600 text-white border-transparent' : 'border-amber-500/35 text-amber-300 opacity-85 hover:opacity-100']">
+              💾 Chưa lên Drive ({{ reupVaultStats.localOnly }})
+            </button>
+            <button type="button" @click="reupVaultStatusFilter = 'on_drive'"
+              :class="['px-2.5 py-1 rounded-full border font-semibold cursor-pointer transition', reupVaultStatusFilter === 'on_drive' ? 'bg-sky-600 text-white border-transparent' : 'border-sky-500/35 text-sky-300 opacity-85 hover:opacity-100']">
+              ☁️ Đã lên Drive ({{ reupVaultStats.onDrive }})
+            </button>
+            <button type="button" @click="reupVaultStatusFilter = 'published'"
+              :class="['px-2.5 py-1 rounded-full border font-semibold cursor-pointer transition', reupVaultStatusFilter === 'published' ? 'bg-emerald-600 text-white border-transparent' : 'border-emerald-500/35 text-emerald-300 opacity-85 hover:opacity-100']">
+              ✅ Đã đăng ({{ reupVaultStats.published }})
+            </button>
+            <button type="button" @click="reupVaultStatusFilter = 'cloud_only'"
+              :class="['px-2.5 py-1 rounded-full border font-semibold cursor-pointer transition', reupVaultStatusFilter === 'cloud_only' ? 'bg-indigo-600 text-white border-transparent' : 'border-indigo-500/35 text-indigo-300 opacity-85 hover:opacity-100']">
+              ☁️ Nhẹ PC ({{ reupVaultStats.cloudOnly }})
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <input v-model="reupVaultSearch" type="text" placeholder="🔎 Tìm tên video / profile..." class="glass-input rounded-lg px-2.5 py-1 text-[11px] w-48">
+            <button type="button" @click="toggleSelectAllFilteredReupVault()" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-500/30 font-semibold cursor-pointer hover:bg-slate-500/10">
+              <input type="checkbox" :checked="allFilteredReupVaultSelected" @click.stop="toggleSelectAllFilteredReupVault()" class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer">
+              <span>{{ allFilteredReupVaultSelected ? 'Bỏ chọn' : 'Chọn tất cả' }} ({{ filteredReupVaultOutputs.length }})</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tiến trình Đẩy Google Drive Hàng Loạt (Live Progress Banner) -->
+        <div v-if="!bulkDriveUpload.dismissed && (bulkDriveUpload.running || bulkDriveUpload.total > 0)"
+          class="p-3 rounded-xl border border-sky-500/40 bg-sky-500/10 space-y-2 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-sky-300 flex items-center gap-2">
+              <i v-if="bulkDriveUpload.running" class="fa-solid fa-spinner fa-spin"></i>
+              <span>☁️ Tiến trình đẩy Drive hàng loạt: {{ bulkDriveUpload.processed }}/{{ bulkDriveUpload.total }}</span>
+              <span class="text-[11px] font-normal opacity-85">
+                (✅ Thành công: {{ bulkDriveUpload.uploaded_count }} · ⏭️ Bỏ qua: {{ bulkDriveUpload.skipped_count }} · ❌ Lỗi: {{ bulkDriveUpload.failed_count }})
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button v-if="bulkDriveUpload.running" type="button" @click="cancelBulkDriveUpload()" class="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer">⏹️ Dừng</button>
+              <button v-else type="button" @click="bulkDriveUpload.dismissed = true" class="px-2 py-0.5 rounded border border-slate-500/30 text-[11px] cursor-pointer">✕ Ẩn</button>
+            </div>
+          </div>
+          <div class="w-full h-2 rounded-full bg-slate-800/80 overflow-hidden">
+            <div class="h-full bg-sky-400 transition-all" :style="{ width: (bulkDriveUpload.total ? Math.round((bulkDriveUpload.processed / bulkDriveUpload.total) * 100) : 0) + '%' }"></div>
+          </div>
+          <div v-if="bulkDriveUpload.current_file && bulkDriveUpload.running" class="text-[11px] opacity-80 truncate">Đang tải lên: {{ bulkDriveUpload.current_file }}</div>
+          <div v-if="bulkDriveUpload.aborted_reason" class="text-[11px] text-rose-300 bg-rose-500/15 border border-rose-500/35 rounded px-2.5 py-1.5">
+            ⚠️ {{ bulkDriveUpload.aborted_reason }}
+          </div>
+          <div v-else-if="bulkDriveUpload.errors && bulkDriveUpload.errors.length" class="text-[11px] text-amber-300 break-all">
+            ⚠️ Lỗi gần nhất: {{ bulkDriveUpload.errors[bulkDriveUpload.errors.length - 1] }}
+          </div>
+        </div>
+
         <!-- Thanh Quản lý Page cần đăng của Profile đang chọn -->
         <div v-if="selectedReupVaultProfileObj" class="p-3 rounded-xl border border-slate-500/25 bg-slate-500/5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="flex flex-wrap items-center gap-1.5">
@@ -1456,11 +1530,11 @@ HTML_TEMPLATE = """
           </div>
         </div>
 
-        <div v-if="!reupVaultOutputs.length" class="text-xs opacity-70 py-8 text-center">
-          Chưa có video thành phẩm nào trong Kho Reup cho Profile này. Hãy chọn video từ <strong>Tạo Job &amp; Crawl Nguồn</strong> hoặc render một Job Reup ở trên.
+        <div v-if="!filteredReupVaultOutputs.length" class="text-xs opacity-70 py-8 text-center">
+          {{ reupVaultOutputs.length ? 'Không có video nào khớp bộ lọc hoặc từ khóa tìm kiếm.' : 'Chưa có video thành phẩm nào trong Kho Reup cho Profile này. Hãy chọn video từ Tạo Job & Crawl Nguồn hoặc render một Job Reup ở trên.' }}
         </div>
         <div v-else class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 text-xs">
-          <div v-for="item in reupVaultOutputs" :key="'rv-' + (item.rel_video || item.folder)"
+          <div v-for="item in filteredReupVaultOutputs" :key="'rv-' + (item.rel_video || item.folder)"
             class="p-3.5 rounded-xl border border-slate-500/25 space-y-2.5 sage-card-interactive">
             <div class="flex items-start gap-2.5">
               <input type="checkbox" :value="item.rel_video || item.folder" v-model="reupDripSelectedFiles" class="mt-1 accent-[#789575]">
@@ -5274,6 +5348,13 @@ HTML_TEMPLATE = """
             <p class="opacity-70 mt-0.5">Tách biệt hoàn toàn khỏi Kho Reup · Mỗi Profile giữ Stock Runway, tài khoản AutoPub &amp; giờ đăng riêng.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            <button type="button" @click="bulkUploadThreadsVaultToDrive()" :disabled="!bulkUploadThreadsCandidateCount || bulkDriveUpload.running"
+              class="px-3 py-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+              ☁️ Đẩy Drive ({{ bulkUploadThreadsCandidateCount }})
+            </button>
+            <button type="button" @click="cleanThreadsVaultLocal()" class="px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold cursor-pointer" title="Xóa file MP4 nặng trên PC cho video Threads đã lên Drive">
+              🧹 Dọn nhẹ PC
+            </button>
             <button type="button" @click="openProfileModal('threads')" class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">+ Tạo Profile Threads</button>
             <button type="button" @click="openDripModal('threads')" class="px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-400 font-semibold cursor-pointer">
               📅 Lên lịch nhỏ giọt ({{ threadsDripSelectedFiles.length || threadsVaultOutputs.filter(v => !v.local_deleted && v.lifecycle_status !== 'published').length }})
@@ -8795,6 +8876,21 @@ HTML_TEMPLATE = """
           },
           regeneratingThumbFolder: '',
           uploadingDriveKey: '',
+          reupVaultStatusFilter: 'all',
+          reupVaultSearch: '',
+          bulkDriveUpload: {
+            running: false,
+            total: 0,
+            processed: 0,
+            uploaded_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            current_file: '',
+            aborted_reason: '',
+            errors: [],
+            dismissed: true
+          },
+          bulkDrivePollTimer: null,
           reupJobs: [],
           selectedReupJob: null,
           selectedReupJobIds: [],
@@ -9325,6 +9421,67 @@ HTML_TEMPLATE = """
           const list = (this.vaultVideos || []).filter(v => (v.vault || (String(v.rel_video || '').startsWith('reup') ? 'reup' : 'threads')) === 'reup');
           const pf = String(this.reupVaultSelectedProfile || 'all');
           return pf === 'all' ? list : list.filter(v => String(v.profile_slug || 'default') === pf);
+        },
+        reupVaultStats() {
+          const list = this.reupVaultOutputs || [];
+          let localOnly = 0;
+          let onDrive = 0;
+          let published = 0;
+          let cloudOnly = 0;
+          let totalBytes = 0;
+          for (const v of list) {
+            if (!v.local_deleted) totalBytes += Number(v.file_size || 0);
+            if (v.drive_url) onDrive += 1;
+            else if (!v.local_deleted) localOnly += 1;
+            if (v.local_deleted && v.drive_url) cloudOnly += 1;
+            if (String(v.lifecycle_status || '').toLowerCase() === 'published') published += 1;
+          }
+          return {
+            total: list.length,
+            localOnly,
+            onDrive,
+            published,
+            cloudOnly,
+            localMb: (totalBytes / (1024 * 1024)).toFixed(1)
+          };
+        },
+        filteredReupVaultOutputs() {
+          const list = this.reupVaultOutputs || [];
+          const st = String(this.reupVaultStatusFilter || 'all');
+          const q = String(this.reupVaultSearch || '').trim().toLowerCase();
+          return list.filter(v => {
+            if (st === 'local_only' && (v.drive_url || v.local_deleted)) return false;
+            if (st === 'on_drive' && !v.drive_url) return false;
+            if (st === 'published' && String(v.lifecycle_status || '').toLowerCase() !== 'published') return false;
+            if (st === 'cloud_only' && (!v.local_deleted || !v.drive_url)) return false;
+            if (!q) return true;
+            const hay = [v.title, v.folder, v.rel_video, v.profile_name, v.profile_slug].join(' ').toLowerCase();
+            return hay.includes(q);
+          });
+        },
+        allFilteredReupVaultSelected() {
+          const list = this.filteredReupVaultOutputs || [];
+          const sel = new Set(this.reupDripSelectedFiles || []);
+          return list.length > 0 && list.every(v => sel.has(v.rel_video || v.folder));
+        },
+        bulkUploadReupCandidateCount() {
+          const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
+          const list = sel.length
+            ? (this.reupVaultOutputs || []).filter(v => sel.includes(v.rel_video || v.folder))
+            : (this.filteredReupVaultOutputs || []);
+          return list.filter(v => !v.local_deleted && !v.drive_url && v.rel_video).length;
+        },
+        bulkUploadThreadsCandidateCount() {
+          const sel = (this.threadsDripSelectedFiles || []).filter(Boolean);
+          const list = sel.length
+            ? (this.threadsVaultOutputs || []).filter(v => sel.includes(v.rel_video || v.folder))
+            : (this.threadsVaultOutputs || []);
+          return list.filter(v => !v.local_deleted && !v.drive_url && v.rel_video).length;
+        },
+        selectedQueueDriveUploadableCount() {
+          const sel = new Set(this.selectedReupJobIds || []);
+          if (!sel.size) return 0;
+          return (this.reupJobs || []).filter(j => sel.has(j.job_id) && j.output_filename && !j.drive_url).length;
         },
         selectedReupVaultProfileObj() {
           const slug = String(this.reupVaultSelectedProfile || 'all');
@@ -14139,6 +14296,157 @@ HTML_TEMPLATE = """
             this.uploadingDriveKey = '';
           }
         },
+        toggleSelectAllFilteredReupVault() {
+          const list = this.filteredReupVaultOutputs || [];
+          const keys = list.map(v => v.rel_video || v.folder).filter(Boolean);
+          if (!keys.length) return;
+          const cur = new Set(this.reupDripSelectedFiles || []);
+          if (this.allFilteredReupVaultSelected) {
+            keys.forEach(k => cur.delete(k));
+          } else {
+            keys.forEach(k => cur.add(k));
+          }
+          this.reupDripSelectedFiles = Array.from(cur);
+        },
+        stopBulkDrivePoll() {
+          if (this.bulkDrivePollTimer) {
+            clearTimeout(this.bulkDrivePollTimer);
+            this.bulkDrivePollTimer = null;
+          }
+        },
+        pollBulkDriveUploadStatus() {
+          this.stopBulkDrivePoll();
+          const tick = async () => {
+            try {
+              const res = await fetch('/api/vault/videos/bulk_upload_drive/status');
+              const data = await res.json();
+              if (data.success && data.state) {
+                this.bulkDriveUpload = { ...data.state, dismissed: false };
+                await this.loadVaultVideos();
+                await this.loadReupJobs();
+                if (data.state.running) {
+                  this.bulkDrivePollTimer = setTimeout(tick, 1400);
+                } else {
+                  const st = data.state;
+                  if (st.aborted_reason) {
+                    this.notify('⚠️ ' + st.aborted_reason, 'warning');
+                  } else {
+                    this.notify(`☁️ Xong đẩy Drive hàng loạt: ✅ ${st.uploaded_count || 0} lên Drive · ⏭️ ${st.skipped_count || 0} bỏ qua · ❌ ${st.failed_count || 0} lỗi`, (st.failed_count || 0) > 0 && !(st.uploaded_count || 0) ? 'error' : 'success');
+                  }
+                }
+              }
+            } catch (e) {}
+          };
+          this.bulkDrivePollTimer = setTimeout(tick, 1100);
+        },
+        async cancelBulkDriveUpload() {
+          try {
+            const res = await fetch('/api/vault/videos/bulk_upload_drive/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const data = await res.json();
+            if (data.success && data.state) {
+              this.bulkDriveUpload = { ...data.state, dismissed: false };
+              this.notify('⏹️ Đã gửi lệnh dừng đẩy Drive hàng loạt...', 'warning');
+            }
+          } catch (e) {}
+        },
+        async _startBulkDriveUpload(payload, confirmText) {
+          if (this.bulkDriveUpload && this.bulkDriveUpload.running) {
+            this.notify('⏳ Đang có tiến trình đẩy Google Drive hàng loạt chạy nền.', 'warning');
+            return;
+          }
+          if (confirmText && !confirm(confirmText)) return;
+          try {
+            const res = await fetch('/api/vault/videos/bulk_upload_drive', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ...payload,
+                async_mode: true,
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.success && data.started && data.state) {
+              this.bulkDriveUpload = { ...data.state, dismissed: false };
+              this.notify(`☁️ Bắt đầu đẩy ${data.state.total || 0} video lên Google Drive hàng loạt...`, 'success');
+              this.pollBulkDriveUploadStatus();
+            } else if (data.success && !data.started) {
+              this.notify(data.message || 'Không có video nào cần đẩy lên Drive.', 'warning');
+            } else {
+              this.notify('⚠️ ' + (data.error || 'Không khởi chạy được đẩy Drive hàng loạt'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi đẩy Drive hàng loạt: ' + (e.message || e), 'error');
+          }
+        },
+        async bulkUploadReupVaultToDrive() {
+          const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
+          const list = sel.length
+            ? (this.reupVaultOutputs || []).filter(v => sel.includes(v.rel_video || v.folder))
+            : (this.filteredReupVaultOutputs || []);
+          const rels = list.filter(v => !v.local_deleted && !v.drive_url && v.rel_video).map(v => v.rel_video);
+          if (!rels.length) {
+            this.notify('Không có video Reup nào trên PC chưa lên Drive để đẩy.', 'warning');
+            return;
+          }
+          await this._startBulkDriveUpload(
+            { rel_videos: rels },
+            `Đẩy hàng loạt ${rels.length} video Reup chưa có bản sao lên Google Drive? (Tự bỏ qua video đã có Drive, tự dừng ngay nếu token Drive hết hạn/403)`
+          );
+        },
+        async bulkUploadThreadsVaultToDrive() {
+          const sel = (this.threadsDripSelectedFiles || []).filter(Boolean);
+          const list = sel.length
+            ? (this.threadsVaultOutputs || []).filter(v => sel.includes(v.rel_video || v.folder))
+            : (this.threadsVaultOutputs || []);
+          const rels = list.filter(v => !v.local_deleted && !v.drive_url && v.rel_video).map(v => v.rel_video);
+          if (!rels.length) {
+            this.notify('Không có video Threads nào trên PC chưa lên Drive để đẩy.', 'warning');
+            return;
+          }
+          await this._startBulkDriveUpload(
+            { rel_videos: rels },
+            `Đẩy hàng loạt ${rels.length} video Threads lên Google Drive?`
+          );
+        },
+        async cleanThreadsVaultLocal() {
+          const allDriveLocal = (this.threadsVaultOutputs || []).filter(v => v.drive_url && !v.local_deleted);
+          const sel = (this.threadsDripSelectedFiles || []).filter(Boolean);
+          const targets = sel.length ? allDriveLocal.filter(v => sel.includes(v.rel_video || v.folder)) : allDriveLocal;
+          if (!targets.length) {
+            this.notify('Không có video Threads nào đã lên Drive còn giữ MP4 trên PC để dọn.', 'warning');
+            return;
+          }
+          if (!confirm(`Dọn nhẹ ${targets.length} file MP4 Threads trên PC (vẫn giữ Drive & lịch sử chống trùng)?`)) return;
+          try {
+            const res = await fetch('/api/vault/videos/clean_local', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ items: targets.map(v => ({ rel_video: v.rel_video || '', folder: v.folder || '' })) })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.notify(`🧹 Đã dọn ${data.cleaned_count || 0} MP4 Threads (${data.freed_mb || 0} MB)!`, 'success');
+              await this.loadVaultVideos();
+            }
+          } catch (e) {
+            this.notify('Lỗi dọn nhẹ PC Threads: ' + e, 'error');
+          }
+        },
+        async bulkUploadSelectedReupJobsToDrive() {
+          const sel = new Set(this.selectedReupJobIds || []);
+          const jids = (this.reupJobs || [])
+            .filter(j => sel.has(j.job_id) && j.output_filename && !j.drive_url)
+            .map(j => j.job_id);
+          if (!jids.length) {
+            this.notify('Không có Job nào được chọn thỏa điều kiện (đã render xong & chưa có link Drive).', 'warning');
+            return;
+          }
+          await this._startBulkDriveUpload(
+            { job_ids: jids },
+            `Đẩy ${jids.length} video thành phẩm của các Job đã chọn lên Google Drive?`
+          );
+        },
         async deleteSelectedReupVaultVideos() {
           const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
           if (!sel.length) return;
@@ -14943,6 +15251,157 @@ HTML_TEMPLATE = """
           } finally {
             this.uploadingDriveKey = '';
           }
+        },
+        toggleSelectAllFilteredReupVault() {
+          const list = this.filteredReupVaultOutputs || [];
+          const keys = list.map(v => v.rel_video || v.folder).filter(Boolean);
+          if (!keys.length) return;
+          const cur = new Set(this.reupDripSelectedFiles || []);
+          if (this.allFilteredReupVaultSelected) {
+            keys.forEach(k => cur.delete(k));
+          } else {
+            keys.forEach(k => cur.add(k));
+          }
+          this.reupDripSelectedFiles = Array.from(cur);
+        },
+        stopBulkDrivePoll() {
+          if (this.bulkDrivePollTimer) {
+            clearTimeout(this.bulkDrivePollTimer);
+            this.bulkDrivePollTimer = null;
+          }
+        },
+        pollBulkDriveUploadStatus() {
+          this.stopBulkDrivePoll();
+          const tick = async () => {
+            try {
+              const res = await fetch('/api/vault/videos/bulk_upload_drive/status');
+              const data = await res.json();
+              if (data.success && data.state) {
+                this.bulkDriveUpload = { ...data.state, dismissed: false };
+                await this.loadVaultVideos();
+                await this.loadReupJobs();
+                if (data.state.running) {
+                  this.bulkDrivePollTimer = setTimeout(tick, 1400);
+                } else {
+                  const st = data.state;
+                  if (st.aborted_reason) {
+                    this.notify('⚠️ ' + st.aborted_reason, 'warning');
+                  } else {
+                    this.notify(`☁️ Xong đẩy Drive hàng loạt: ✅ ${st.uploaded_count || 0} lên Drive · ⏭️ ${st.skipped_count || 0} bỏ qua · ❌ ${st.failed_count || 0} lỗi`, (st.failed_count || 0) > 0 && !(st.uploaded_count || 0) ? 'error' : 'success');
+                  }
+                }
+              }
+            } catch (e) {}
+          };
+          this.bulkDrivePollTimer = setTimeout(tick, 1100);
+        },
+        async cancelBulkDriveUpload() {
+          try {
+            const res = await fetch('/api/vault/videos/bulk_upload_drive/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const data = await res.json();
+            if (data.success && data.state) {
+              this.bulkDriveUpload = { ...data.state, dismissed: false };
+              this.notify('⏹️ Đã gửi lệnh dừng đẩy Drive hàng loạt...', 'warning');
+            }
+          } catch (e) {}
+        },
+        async _startBulkDriveUpload(payload, confirmText) {
+          if (this.bulkDriveUpload && this.bulkDriveUpload.running) {
+            this.notify('⏳ Đang có tiến trình đẩy Google Drive hàng loạt chạy nền.', 'warning');
+            return;
+          }
+          if (confirmText && !confirm(confirmText)) return;
+          try {
+            const res = await fetch('/api/vault/videos/bulk_upload_drive', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ...payload,
+                async_mode: true,
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.success && data.started && data.state) {
+              this.bulkDriveUpload = { ...data.state, dismissed: false };
+              this.notify(`☁️ Bắt đầu đẩy ${data.state.total || 0} video lên Google Drive hàng loạt...`, 'success');
+              this.pollBulkDriveUploadStatus();
+            } else if (data.success && !data.started) {
+              this.notify(data.message || 'Không có video nào cần đẩy lên Drive.', 'warning');
+            } else {
+              this.notify('⚠️ ' + (data.error || 'Không khởi chạy được đẩy Drive hàng loạt'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi đẩy Drive hàng loạt: ' + (e.message || e), 'error');
+          }
+        },
+        async bulkUploadReupVaultToDrive() {
+          const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
+          const list = sel.length
+            ? (this.reupVaultOutputs || []).filter(v => sel.includes(v.rel_video || v.folder))
+            : (this.filteredReupVaultOutputs || []);
+          const rels = list.filter(v => !v.local_deleted && !v.drive_url && v.rel_video).map(v => v.rel_video);
+          if (!rels.length) {
+            this.notify('Không có video Reup nào trên PC chưa lên Drive để đẩy.', 'warning');
+            return;
+          }
+          await this._startBulkDriveUpload(
+            { rel_videos: rels },
+            `Đẩy hàng loạt ${rels.length} video Reup chưa có bản sao lên Google Drive? (Tự bỏ qua video đã có Drive, tự dừng ngay nếu token Drive hết hạn/403)`
+          );
+        },
+        async bulkUploadThreadsVaultToDrive() {
+          const sel = (this.threadsDripSelectedFiles || []).filter(Boolean);
+          const list = sel.length
+            ? (this.threadsVaultOutputs || []).filter(v => sel.includes(v.rel_video || v.folder))
+            : (this.threadsVaultOutputs || []);
+          const rels = list.filter(v => !v.local_deleted && !v.drive_url && v.rel_video).map(v => v.rel_video);
+          if (!rels.length) {
+            this.notify('Không có video Threads nào trên PC chưa lên Drive để đẩy.', 'warning');
+            return;
+          }
+          await this._startBulkDriveUpload(
+            { rel_videos: rels },
+            `Đẩy hàng loạt ${rels.length} video Threads lên Google Drive?`
+          );
+        },
+        async cleanThreadsVaultLocal() {
+          const allDriveLocal = (this.threadsVaultOutputs || []).filter(v => v.drive_url && !v.local_deleted);
+          const sel = (this.threadsDripSelectedFiles || []).filter(Boolean);
+          const targets = sel.length ? allDriveLocal.filter(v => sel.includes(v.rel_video || v.folder)) : allDriveLocal;
+          if (!targets.length) {
+            this.notify('Không có video Threads nào đã lên Drive còn giữ MP4 trên PC để dọn.', 'warning');
+            return;
+          }
+          if (!confirm(`Dọn nhẹ ${targets.length} file MP4 Threads trên PC (vẫn giữ Drive & lịch sử chống trùng)?`)) return;
+          try {
+            const res = await fetch('/api/vault/videos/clean_local', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ items: targets.map(v => ({ rel_video: v.rel_video || '', folder: v.folder || '' })) })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.notify(`🧹 Đã dọn ${data.cleaned_count || 0} MP4 Threads (${data.freed_mb || 0} MB)!`, 'success');
+              await this.loadVaultVideos();
+            }
+          } catch (e) {
+            this.notify('Lỗi dọn nhẹ PC Threads: ' + e, 'error');
+          }
+        },
+        async bulkUploadSelectedReupJobsToDrive() {
+          const sel = new Set(this.selectedReupJobIds || []);
+          const jids = (this.reupJobs || [])
+            .filter(j => sel.has(j.job_id) && j.output_filename && !j.drive_url)
+            .map(j => j.job_id);
+          if (!jids.length) {
+            this.notify('Không có Job nào được chọn thỏa điều kiện (đã render xong & chưa có link Drive).', 'warning');
+            return;
+          }
+          await this._startBulkDriveUpload(
+            { job_ids: jids },
+            `Đẩy ${jids.length} video thành phẩm của các Job đã chọn lên Google Drive?`
+          );
         },
         async bulkRetryReupJobs() {
           const ids = (this.selectedReupJobIds || []).slice();
@@ -18251,6 +18710,197 @@ def api_vault_migrate_legacy():
     import vault_manager
     res = vault_manager.migrate_legacy_videos_to_vaults(FINAL_DIR)
     return jsonify({"success": True, **res})
+
+
+_BULK_DRIVE_LOCK = threading.Lock()
+_BULK_DRIVE_STATE: Dict[str, Any] = {
+    "running": False,
+    "cancel_requested": False,
+    "total": 0,
+    "processed": 0,
+    "uploaded_count": 0,
+    "skipped_count": 0,
+    "failed_count": 0,
+    "current_file": "",
+    "aborted_reason": "",
+    "errors": [],
+    "results": [],
+    "started_at": "",
+    "finished_at": "",
+}
+
+
+def _sync_uploaded_drive_to_reup_jobs(rel_video: str, file_id: str, drive_url: str) -> None:
+    rel_norm = str(rel_video or "").strip().replace("\\", "/").lstrip("/")
+    if not rel_norm or not file_id:
+        return
+    try:
+        import reup_studio
+
+        for j in reup_studio.list_jobs(limit=250):
+            if str(j.get("output_filename") or "").strip().replace("\\", "/").lstrip("/") == rel_norm:
+                reup_studio.update_job(
+                    j["job_id"],
+                    {"drive_status": "uploaded", "drive_file_id": file_id, "drive_url": drive_url, "drive_error": ""},
+                )
+    except Exception:
+        pass
+
+
+@app.route("/api/vault/videos/bulk_upload_drive/status", methods=["GET"])
+def api_vault_videos_bulk_upload_drive_status():
+    with _BULK_DRIVE_LOCK:
+        snap = dict(_BULK_DRIVE_STATE)
+        snap["errors"] = list(_BULK_DRIVE_STATE.get("errors") or [])
+        snap["results"] = list(_BULK_DRIVE_STATE.get("results") or [])
+    return jsonify({"success": True, "state": snap})
+
+
+@app.route("/api/vault/videos/bulk_upload_drive/cancel", methods=["POST"])
+def api_vault_videos_bulk_upload_drive_cancel():
+    with _BULK_DRIVE_LOCK:
+        _BULK_DRIVE_STATE["cancel_requested"] = True
+        snap = dict(_BULK_DRIVE_STATE)
+    return jsonify({"success": True, "state": snap})
+
+
+@app.route("/api/vault/videos/bulk_upload_drive", methods=["POST"])
+def api_vault_videos_bulk_upload_drive():
+    """Đẩy hàng loạt video trong Kho/Hàng đợi lên Google Drive (hỗ trợ chạy nền + fail-fast khi lỗi 403/401)."""
+    from datetime import datetime, timezone
+    from pathlib import Path
+    import gdrive_uploader
+    import vault_manager
+
+    with _BULK_DRIVE_LOCK:
+        if _BULK_DRIVE_STATE.get("running"):
+            return jsonify({
+                "success": False,
+                "error": "Đang có tiến trình đẩy Google Drive hàng loạt chạy nền.",
+                "state": dict(_BULK_DRIVE_STATE),
+            }), 409
+
+    body = request.get_json(silent=True) or {}
+    raw_rels = [str(r or "").strip().replace("\\", "/").lstrip("/") for r in (body.get("rel_videos") or []) if str(r or "").strip()]
+    job_ids = [str(j or "").strip() for j in (body.get("job_ids") or []) if str(j or "").strip()]
+
+    if job_ids:
+        try:
+            import reup_studio
+
+            for jid in job_ids:
+                job = reup_studio.get_job(jid)
+                if job and job.get("output_filename"):
+                    raw_rels.append(str(job["output_filename"]).strip().replace("\\", "/").lstrip("/"))
+        except Exception:
+            pass
+
+    if not raw_rels and body.get("vault"):
+        vault_arg = str(body.get("vault") or "all").strip().lower() or "all"
+        pslug_arg = str(body.get("profile_slug") or "all").strip() or "all"
+        vids = vault_manager.scan_vault_videos(FINAL_DIR, vault=vault_arg, profile_slug=pslug_arg, limit=300, include_lifecycle=True)
+        for v in vids:
+            if not v.get("local_deleted") and not v.get("drive_url") and v.get("rel_video"):
+                raw_rels.append(str(v["rel_video"]).strip().replace("\\", "/").lstrip("/"))
+
+    targets = list(dict.fromkeys(r for r in raw_rels if r))
+    if not targets:
+        return jsonify({
+            "success": True,
+            "started": False,
+            "total": 0,
+            "uploaded_count": 0,
+            "message": "Không có video nào trên PC chưa lên Google Drive.",
+        })
+
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
+    delete_local = bool(body.get("delete_local", False))
+    async_mode = bool(body.get("async_mode", True))
+    final_dir = Path(FINAL_DIR).resolve()
+    api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+    headers = gdrive_uploader.build_drive_auth_headers(final_dir, auth_token=token)
+
+    with _BULK_DRIVE_LOCK:
+        _BULK_DRIVE_STATE.update({
+            "running": True,
+            "cancel_requested": False,
+            "total": len(targets),
+            "processed": 0,
+            "uploaded_count": 0,
+            "skipped_count": 0,
+            "failed_count": 0,
+            "current_file": targets[0],
+            "aborted_reason": "",
+            "errors": [],
+            "results": [],
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": "",
+        })
+        initial_snap = dict(_BULK_DRIVE_STATE)
+
+    def _run_batch():
+        def _on_item(item_res, counters):
+            if item_res.get("status") == "uploaded":
+                _sync_uploaded_drive_to_reup_jobs(
+                    item_res.get("file_name") or "",
+                    item_res.get("drive_file_id") or "",
+                    item_res.get("drive_url") or "",
+                )
+            with _BULK_DRIVE_LOCK:
+                _BULK_DRIVE_STATE["processed"] = counters.get("processed", 0)
+                _BULK_DRIVE_STATE["uploaded_count"] = counters.get("uploaded_count", 0)
+                _BULK_DRIVE_STATE["skipped_count"] = counters.get("skipped_count", 0)
+                _BULK_DRIVE_STATE["failed_count"] = counters.get("failed_count", 0)
+                idx = counters.get("processed", 0)
+                _BULK_DRIVE_STATE["current_file"] = targets[idx] if idx < len(targets) else ""
+                if item_res.get("error"):
+                    _BULK_DRIVE_STATE["errors"] = list(_BULK_DRIVE_STATE.get("errors") or []) + [
+                        f"{item_res.get('file_name')}: {item_res.get('error')}"
+                    ]
+                _BULK_DRIVE_STATE["results"] = list(_BULK_DRIVE_STATE.get("results") or []) + [item_res]
+
+        try:
+            summary = gdrive_uploader.bulk_upload_studio_videos_to_drive(
+                targets,
+                final_dir=final_dir,
+                registry_path=final_dir.parent / "published_registry.json",
+                api_base=api_base,
+                auth_headers=headers,
+                delete_local=delete_local,
+                on_item_done=_on_item,
+                should_cancel=lambda: bool(_BULK_DRIVE_STATE.get("cancel_requested")),
+            )
+            with _BULK_DRIVE_LOCK:
+                _BULK_DRIVE_STATE.update({
+                    "running": False,
+                    "processed": summary.get("processed", 0),
+                    "uploaded_count": summary.get("uploaded_count", 0),
+                    "skipped_count": summary.get("skipped_count", 0),
+                    "failed_count": summary.get("failed_count", 0),
+                    "current_file": "",
+                    "aborted_reason": summary.get("aborted_reason", ""),
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                })
+            return summary
+        except Exception as exc:
+            with _BULK_DRIVE_LOCK:
+                _BULK_DRIVE_STATE.update({
+                    "running": False,
+                    "aborted_reason": str(exc),
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                })
+            return {"total": len(targets), "processed": 0, "uploaded_count": 0, "skipped_count": 0, "failed_count": 1, "aborted_reason": str(exc), "errors": [str(exc)], "results": []}
+
+    if async_mode:
+        t = threading.Thread(target=_run_batch, daemon=True, name="BulkDriveUploadWorker")
+        t.start()
+        return jsonify({"success": True, "started": True, "state": initial_snap})
+
+    summary = _run_batch()
+    with _BULK_DRIVE_LOCK:
+        final_snap = dict(_BULK_DRIVE_STATE)
+    return jsonify({"success": True, "started": False, **summary, "state": final_snap})
 
 
 @app.route("/api/vault/videos/upload_drive", methods=["POST"])

@@ -534,6 +534,149 @@ def trash_drive_file(
     raise RuntimeError(f"Google Drive trash failed ({patch_resp.status_code}): {patch_resp.text[:240]}")
 
 
+def _is_drive_auth_or_scope_error(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "insufficientpermissions",
+            "insufficient authentication scopes",
+            "permission_denied",
+            "(401)",
+            "(403)",
+            "unauthorized",
+            "invalid_grant",
+            "chưa đăng nhập autopub",
+        )
+    )
+
+
+def _read_existing_drive_meta(file_path: Path) -> Optional[Dict[str, Any]]:
+    for cand in (file_path.parent / "drive_meta.json", file_path.with_name(f"{file_path.stem}_drive_meta.json")):
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and str(data.get("driveFileId") or "").strip():
+                return data
+        except Exception:
+            pass
+    return None
+
+
+def bulk_upload_studio_videos_to_drive(
+    file_names: list,
+    *,
+    final_dir: Path,
+    registry_path: Path,
+    api_base: str,
+    auth_headers: Dict[str, str],
+    delete_local: bool = False,
+    on_item_done=None,
+    should_cancel=None,
+) -> Dict[str, Any]:
+    """Upload multiple local studio MP4s to Google Drive with skip-uploaded & auth fast-fail."""
+    seen = set()
+    queue = []
+    for raw in file_names or []:
+        rel = str(raw or "").strip().replace("\\", "/").lstrip("/")
+        if rel and rel not in seen:
+            seen.add(rel)
+            queue.append(rel)
+
+    total = len(queue)
+    processed = 0
+    uploaded_count = 0
+    skipped_count = 0
+    failed_count = 0
+    cancelled = False
+    aborted_reason = ""
+    errors = []
+    results = []
+
+    for rel_name in queue:
+        if should_cancel and should_cancel():
+            cancelled = True
+            aborted_reason = "Người dùng đã dừng tiến trình đẩy Drive hàng loạt."
+            break
+
+        item_res: Dict[str, Any] = {"file_name": rel_name}
+        try:
+            safe_name, file_path = resolve_safe_studio_mp4(final_dir, rel_name)
+        except Exception as exc:
+            skipped_count += 1
+            processed += 1
+            item_res.update({"status": "skipped", "reason": "missing_local", "error": str(exc)})
+            results.append(item_res)
+            if on_item_done:
+                on_item_done(item_res, {"total": total, "processed": processed, "uploaded_count": uploaded_count, "skipped_count": skipped_count, "failed_count": failed_count})
+            continue
+
+        existing = _read_existing_drive_meta(file_path)
+        if existing:
+            skipped_count += 1
+            processed += 1
+            item_res.update({
+                "status": "skipped",
+                "reason": "already_on_drive",
+                "drive_file_id": existing.get("driveFileId") or "",
+                "drive_url": existing.get("driveUrl") or "",
+            })
+            results.append(item_res)
+            if on_item_done:
+                on_item_done(item_res, {"total": total, "processed": processed, "uploaded_count": uploaded_count, "skipped_count": skipped_count, "failed_count": failed_count})
+            continue
+
+        try:
+            up = upload_studio_video_to_drive(
+                file_name=safe_name,
+                final_dir=final_dir,
+                registry_path=registry_path,
+                api_base=api_base,
+                auth_headers=auth_headers,
+                delete_local=delete_local,
+            )
+            uploaded_count += 1
+            processed += 1
+            item_res.update({
+                "status": "uploaded",
+                "drive_file_id": up.get("driveFileId") or "",
+                "drive_url": up.get("driveUrl") or "",
+                "deleted_local": bool(up.get("deletedLocal")),
+            })
+            results.append(item_res)
+            if on_item_done:
+                on_item_done(item_res, {"total": total, "processed": processed, "uploaded_count": uploaded_count, "skipped_count": skipped_count, "failed_count": failed_count})
+        except Exception as exc:
+            err_msg = str(exc)
+            failed_count += 1
+            processed += 1
+            err_short = err_msg[:220]
+            errors.append(f"{rel_name}: {err_short}")
+            item_res.update({"status": "failed", "error": err_short})
+            results.append(item_res)
+            if on_item_done:
+                on_item_done(item_res, {"total": total, "processed": processed, "uploaded_count": uploaded_count, "skipped_count": skipped_count, "failed_count": failed_count})
+            if _is_drive_auth_or_scope_error(err_msg):
+                aborted_reason = (
+                    f"Google Drive từ chối quyền upload ({err_short}). "
+                    "Hãy vào AutoPub/Account Pool kết nối lại Google Drive để cấp đủ quyền rồi đẩy lại hàng loạt."
+                )
+                break
+
+    return {
+        "total": total,
+        "processed": processed,
+        "uploaded_count": uploaded_count,
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
+        "cancelled": cancelled,
+        "aborted_reason": aborted_reason,
+        "errors": errors,
+        "results": results,
+    }
+
+
 def maybe_auto_upload_rendered_video(
     *,
     final_dir: Path,
