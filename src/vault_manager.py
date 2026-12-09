@@ -488,6 +488,9 @@ def _read_video_dir_record(
         "local_deleted": local_deleted,
         "drive_url": drive_meta.get("driveUrl") or "",
         "drive_file_id": drive_meta.get("driveFileId") or "",
+        "drive_folder_id": drive_meta.get("driveVideoFolderId") or "",
+        "drive_folder_url": drive_meta.get("driveFolderUrl") or "",
+        "drive_bundle_files": drive_meta.get("bundleFiles") or [],
         "mtime": mtime_val,
         "file_size": file_size_val,
     }
@@ -1178,6 +1181,43 @@ def _find_confirmed_drive_info(
     return drive_file_id, drive_url
 
 
+def _find_drive_video_folder_id(
+    final_resolved: Path,
+    candidate_dir: Optional[Path],
+    clean_rel: str,
+    clean_folder: str,
+) -> str:
+    """Return dedicated per-video Drive folder ID if uploaded as a bundle, else ''."""
+    if candidate_dir is not None and candidate_dir.is_dir():
+        dm_p = candidate_dir / "drive_meta.json"
+        if dm_p.is_file():
+            try:
+                dm = json.loads(dm_p.read_text(encoding="utf-8"))
+                vfid = str(dm.get("driveVideoFolderId") or "").strip()
+                if vfid:
+                    return vfid
+            except Exception:
+                pass
+    pub_reg_path = final_resolved.parent / "published_registry.json"
+    if pub_reg_path.is_file():
+        try:
+            pub_data = json.loads(pub_reg_path.read_text(encoding="utf-8"))
+            if isinstance(pub_data, dict):
+                for reg_key, reg_val in pub_data.items():
+                    if not isinstance(reg_val, dict):
+                        continue
+                    rk_norm = str(reg_key).replace("\\", "/").lstrip("/")
+                    if (clean_rel and (rk_norm == clean_rel or rk_norm == Path(clean_rel).name)) or (
+                        clean_folder and (rk_norm == clean_folder or rk_norm.startswith(clean_folder + "/"))
+                    ):
+                        vfid = str(reg_val.get("gdriveVideoFolderId") or "").strip()
+                        if vfid:
+                            return vfid
+        except Exception:
+            pass
+    return ""
+
+
 def clean_local_video_keep_drive(
     final_dir: Path | str,
     *,
@@ -1331,10 +1371,14 @@ def delete_vault_video(
         clean_folder,
         registry_path=registry_path,
     )
+    drive_video_folder_id = _find_drive_video_folder_id(
+        final_resolved, candidate_dir, clean_rel, clean_folder
+    )
+    trash_target_id = drive_video_folder_id or drive_file_id
 
     drive_trashed = False
     drive_error = ""
-    if delete_drive and drive_file_id:
+    if delete_drive and trash_target_id:
         try:
             import gdrive_uploader
 
@@ -1343,7 +1387,7 @@ def delete_vault_video(
             ).strip()
             headers = gdrive_uploader.build_drive_auth_headers(final_resolved, auth_token=auth_token)
             tres = gdrive_uploader.trash_drive_file(
-                file_id=drive_file_id,
+                file_id=trash_target_id,
                 api_base=eff_api_base,
                 auth_headers=headers,
             )

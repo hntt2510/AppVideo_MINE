@@ -1353,6 +1353,7 @@ HTML_TEMPLATE = """
                     </div>
                     <div class="flex flex-wrap items-center gap-2">
                       <a :href="'/api/video/' + encodeURIComponent(selectedReupJob.output_filename)" target="_blank" class="px-3 py-1 rounded datta-btn-teal">Mở / Tải MP4</a>
+                      <a v-if="selectedReupJob.drive_folder_url" :href="selectedReupJob.drive_folder_url" target="_blank" rel="noreferrer" class="px-3 py-1 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 font-semibold hover:underline" title="Mở thư mục chứa MP4 + Thumbnail + Caption/Hashtag + Meta.json trên Drive">📁 Thư mục Drive ↗</a>
                       <a v-if="selectedReupJob.drive_url" :href="selectedReupJob.drive_url" target="_blank" rel="noreferrer" class="px-3 py-1 rounded border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold hover:underline">☁️ Mở Drive ↗</a>
                       <button v-else type="button" @click="uploadReupJobToDrive(selectedReupJob)" :disabled="selectedReupJob.drive_status === 'uploading' || uploadingDriveKey === selectedReupJob.job_id"
                         class="px-3 py-1 rounded border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-semibold cursor-pointer disabled:opacity-50">
@@ -1572,6 +1573,7 @@ HTML_TEMPLATE = """
             </div>
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
+              <a v-if="item.drive_folder_url" :href="item.drive_folder_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold hover:underline" title="Mở thư mục chứa MP4 + Thumbnail + Caption + Meta.json">📁 Thư mục Drive ↗</a>
               <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive ↗</a>
               <button v-else-if="!item.local_deleted && item.rel_video" type="button" @click="uploadVaultVideoToDrive(item)" :disabled="uploadingDriveKey === item.rel_video"
                 class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Đẩy video này lên Google Drive">
@@ -5410,6 +5412,7 @@ HTML_TEMPLATE = """
             </div>
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
+              <a v-if="item.drive_folder_url" :href="item.drive_folder_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold hover:underline" title="Mở thư mục chứa MP4 + Thumbnail + Caption + Meta.json">📁 Thư mục Drive ↗</a>
               <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive ↗</a>
               <button v-else-if="!item.local_deleted && item.rel_video" type="button" @click="uploadVaultVideoToDrive(item)" :disabled="uploadingDriveKey === item.rel_video"
                 class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Đẩy video này lên Google Drive">
@@ -15059,9 +15062,11 @@ HTML_TEMPLATE = """
                     this.selectedReupJob.progress = updated.progress;
                     if (updated.output_filename) this.selectedReupJob.output_filename = updated.output_filename;
                     if (updated.drive_url) this.selectedReupJob.drive_url = updated.drive_url;
+                    if (updated.drive_folder_url) this.selectedReupJob.drive_folder_url = updated.drive_folder_url;
                     this.selectedReupJob.drive_status = updated.drive_status || '';
                     this.selectedReupJob.drive_error = updated.drive_error || '';
                     if (updated.drive_file_id) this.selectedReupJob.drive_file_id = updated.drive_file_id;
+                    if (updated.drive_folder_id) this.selectedReupJob.drive_folder_id = updated.drive_folder_id;
                   } else {
                     this.selectedReupJob = updated;
                     if (prevSt !== nextSt && nextSt === 'ready_for_edit') {
@@ -18730,19 +18735,36 @@ _BULK_DRIVE_STATE: Dict[str, Any] = {
 }
 
 
-def _sync_uploaded_drive_to_reup_jobs(rel_video: str, file_id: str, drive_url: str) -> None:
+def _sync_uploaded_drive_to_reup_jobs(
+    rel_video: str,
+    file_id: str,
+    drive_url: str,
+    drive_folder_id: str = "",
+    drive_folder_url: str = "",
+    bundle_files: Optional[List[str]] = None,
+) -> None:
     rel_norm = str(rel_video or "").strip().replace("\\", "/").lstrip("/")
     if not rel_norm or not file_id:
         return
     try:
         import reup_studio
 
+        updates: Dict[str, Any] = {
+            "drive_status": "uploaded",
+            "drive_file_id": file_id,
+            "drive_url": drive_url,
+            "drive_error": "",
+        }
+        if drive_folder_id:
+            updates["drive_folder_id"] = drive_folder_id
+        if drive_folder_url:
+            updates["drive_folder_url"] = drive_folder_url
+        if bundle_files:
+            updates["drive_bundle_files"] = list(bundle_files)
+
         for j in reup_studio.list_jobs(limit=250):
             if str(j.get("output_filename") or "").strip().replace("\\", "/").lstrip("/") == rel_norm:
-                reup_studio.update_job(
-                    j["job_id"],
-                    {"drive_status": "uploaded", "drive_file_id": file_id, "drive_url": drive_url, "drive_error": ""},
-                )
+                reup_studio.update_job(j["job_id"], updates)
     except Exception:
         pass
 
@@ -18846,6 +18868,9 @@ def api_vault_videos_bulk_upload_drive():
                     item_res.get("file_name") or "",
                     item_res.get("drive_file_id") or "",
                     item_res.get("drive_url") or "",
+                    drive_folder_id=item_res.get("drive_video_folder_id") or "",
+                    drive_folder_url=item_res.get("drive_folder_url") or "",
+                    bundle_files=item_res.get("bundle_files") or [],
                 )
             with _BULK_DRIVE_LOCK:
                 _BULK_DRIVE_STATE["processed"] = counters.get("processed", 0)
@@ -18929,18 +18954,26 @@ def api_vault_videos_upload_drive():
         )
         fid = str(res.get("driveFileId") or "").strip()
         durl = str(res.get("driveUrl") or "").strip()
-        try:
-            import reup_studio
-
-            for j in reup_studio.list_jobs(limit=200):
-                if str(j.get("output_filename") or "").strip().replace("\\", "/") == rel_v:
-                    reup_studio.update_job(
-                        j["job_id"],
-                        {"drive_status": "uploaded", "drive_file_id": fid, "drive_url": durl, "drive_error": ""},
-                    )
-        except Exception:
-            pass
-        return jsonify({"success": True, "drive_file_id": fid, "drive_url": durl, "result": res})
+        dfid = str(res.get("driveVideoFolderId") or "").strip()
+        dfurl = str(res.get("driveFolderUrl") or "").strip()
+        bfiles = list(res.get("bundleFiles") or [])
+        _sync_uploaded_drive_to_reup_jobs(
+            rel_v,
+            fid,
+            durl,
+            drive_folder_id=dfid,
+            drive_folder_url=dfurl,
+            bundle_files=bfiles,
+        )
+        return jsonify({
+            "success": True,
+            "drive_file_id": fid,
+            "drive_url": durl,
+            "drive_folder_id": dfid,
+            "drive_folder_url": dfurl,
+            "bundle_files": bfiles,
+            "result": res,
+        })
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 502
 

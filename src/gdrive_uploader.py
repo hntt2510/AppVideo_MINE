@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -285,6 +287,110 @@ def resolve_drive_target_folder(
         return root_folder_id
 
 
+def _parse_caption_and_hashtags(raw_caption: str) -> Dict[str, Any]:
+    text = str(raw_caption or "").strip()
+    if not text:
+        return {"full_caption": "", "caption_text": "", "hashtags": [], "hashtags_text": ""}
+    hashtags = re.findall(r"#[^\s#]+", text)
+    # Remove standalone hashtag lines / trailing hashtag cluster cleanly while preserving paragraph flow
+    body_lines = []
+    for ln in text.splitlines():
+        cleaned = re.sub(r"(?:^|\s)#[^\s#]+", "", ln).strip()
+        if cleaned:
+            body_lines.append(cleaned)
+    caption_text = "\n".join(body_lines).strip()
+    hashtags_unique = list(dict.fromkeys(hashtags))
+    return {
+        "full_caption": text,
+        "caption_text": caption_text,
+        "hashtags": hashtags_unique,
+        "hashtags_text": " ".join(hashtags_unique),
+    }
+
+
+def _locate_companion_files(file_path: Path, final_dir: Path) -> Dict[str, Optional[Path]]:
+    final_resolved = final_dir.resolve()
+    parent_dir = file_path.parent
+    is_dedicated_dir = parent_dir.resolve() != final_resolved
+
+    thumb_p: Optional[Path] = None
+    cap_p: Optional[Path] = None
+    meta_p: Optional[Path] = None
+
+    thumb_candidates = (
+        [parent_dir / "thumbnail.jpg", file_path.with_name(f"{file_path.stem}_thumbnail.jpg")]
+        if is_dedicated_dir
+        else [file_path.with_name(f"{file_path.stem}_thumbnail.jpg")]
+    )
+    for c in thumb_candidates:
+        if c.is_file() and c.stat().st_size > 0:
+            thumb_p = c
+            break
+
+    cap_candidates = (
+        [parent_dir / "caption.txt", file_path.with_name(f"{file_path.stem}_caption.txt")]
+        if is_dedicated_dir
+        else [file_path.with_name(f"{file_path.stem}_caption.txt")]
+    )
+    for c in cap_candidates:
+        if c.is_file() and c.stat().st_size > 0:
+            cap_p = c
+            break
+
+    if is_dedicated_dir and (parent_dir / "meta.json").is_file():
+        meta_p = parent_dir / "meta.json"
+
+    return {"thumbnail": thumb_p, "caption": cap_p, "meta": meta_p}
+
+
+def resolve_drive_video_bundle_folder(
+    access_token: str,
+    profile_folder_id: Optional[str],
+    file_path: Path,
+    final_dir: Path,
+    session: Optional[requests.Session] = None,
+) -> Tuple[Optional[str], str]:
+    """Create/find a dedicated subfolder per video inside `<Profile Name>` so MP4 + thumb + caption + meta sit together."""
+    video_folder_name = (
+        file_path.parent.name
+        if file_path.parent.resolve() != final_dir.resolve()
+        else file_path.stem
+    )
+    if not profile_folder_id:
+        return profile_folder_id, video_folder_name
+    fid = ensure_drive_subfolder(access_token, profile_folder_id, video_folder_name, session=session)
+    return fid, video_folder_name
+
+
+def upload_bytes_to_drive(
+    data: bytes,
+    *,
+    drive_name: str,
+    mime_type: str,
+    access_token: str,
+    folder_id: Optional[str] = None,
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Upload raw bytes (e.g. caption.txt, meta.json) using resumable Drive upload."""
+    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(drive_name).suffix or ".bin") as tf:
+        tf.write(data)
+        tmp_path = Path(tf.name)
+    try:
+        return resumable_upload_to_drive(
+            file_path=tmp_path,
+            access_token=access_token,
+            folder_id=folder_id,
+            drive_name=drive_name,
+            mime_type=mime_type,
+            session=session,
+        )
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def upload_studio_video_to_drive(
     *,
     file_name: str,
@@ -293,6 +399,8 @@ def upload_studio_video_to_drive(
     api_base: str,
     auth_headers: Dict[str, str],
     delete_local: bool = False,
+    upload_bundle: bool = True,
+    create_video_subfolder: Optional[bool] = None,
 ) -> Dict[str, Any]:
     safe_name, file_path = resolve_safe_studio_mp4(final_dir, file_name)
     if not file_path.is_file() or file_path.stat().st_size <= 0:
@@ -317,13 +425,26 @@ def upload_studio_video_to_drive(
     if not access_token:
         raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
 
-    folder_id = (
-        resolve_drive_target_folder(access_token, root_folder_id, safe_name, file_path)
-        if not os.environ.get("PYTEST_CURRENT_TEST")
-        else root_folder_id
+    use_subfolders = (
+        not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        if create_video_subfolder is None
+        else bool(create_video_subfolder)
     )
 
-    drive_display_name = safe_name.replace("/", "_")
+    drive_video_folder_id = ""
+    if use_subfolders and root_folder_id:
+        profile_folder_id = resolve_drive_target_folder(access_token, root_folder_id, safe_name, file_path)
+        target_folder_id, _video_dir_name = resolve_drive_video_bundle_folder(
+            access_token, profile_folder_id, file_path, final_dir
+        )
+        if target_folder_id and target_folder_id != profile_folder_id:
+            drive_video_folder_id = str(target_folder_id)
+        folder_id = target_folder_id or profile_folder_id or root_folder_id
+        drive_display_name = file_path.name
+    else:
+        folder_id = root_folder_id
+        drive_display_name = safe_name.replace("/", "_")
+
     drive_file = resumable_upload_to_drive(
         file_path=file_path,
         access_token=access_token,
@@ -362,31 +483,152 @@ def upload_studio_video_to_drive(
     prev = registry.get(safe_name) if isinstance(registry.get(safe_name), dict) else {}
     uploaded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     drive_url = f"https://drive.google.com/file/d/{file_id}/view"
+    drive_folder_url = (
+        f"https://drive.google.com/drive/folders/{drive_video_folder_id}"
+        if drive_video_folder_id
+        else (f"https://drive.google.com/drive/folders/{folder_id}" if use_subfolders and folder_id else "")
+    )
+
+    # Upload companion bundle (thumbnail.jpg + caption.txt + Muse-ready meta.json) into the same folder
+    companions = _locate_companion_files(file_path, final_dir)
+    thumb_file_id = ""
+    thumb_url = ""
+    caption_file_id = ""
+    caption_url = ""
+    meta_file_id = ""
+    bundle_files = [drive_display_name]
+    bundle_warnings = []
+
+    has_any_companion = any(companions.values())
+    if upload_bundle and (use_subfolders or has_any_companion):
+        local_meta: Dict[str, Any] = {}
+        if companions["meta"]:
+            try:
+                local_meta = json.loads(companions["meta"].read_text(encoding="utf-8"))
+            except Exception:
+                local_meta = {}
+
+        if companions["thumbnail"]:
+            try:
+                up_thumb = resumable_upload_to_drive(
+                    file_path=companions["thumbnail"],
+                    access_token=access_token,
+                    folder_id=folder_id,
+                    drive_name="thumbnail.jpg",
+                    mime_type="image/jpeg",
+                )
+                thumb_file_id = str((up_thumb or {}).get("id") or "").strip()
+                if thumb_file_id:
+                    thumb_url = f"https://drive.google.com/file/d/{thumb_file_id}/view"
+                    bundle_files.append("thumbnail.jpg")
+            except Exception as exc:
+                bundle_warnings.append(f"thumbnail.jpg: {exc}")
+
+        raw_cap = ""
+        if companions["caption"]:
+            try:
+                raw_cap = companions["caption"].read_text(encoding="utf-8", errors="ignore").strip()
+            except Exception:
+                raw_cap = ""
+        if not raw_cap and (local_meta.get("caption") or local_meta.get("hashtags")):
+            parts = [str(local_meta.get("caption") or "").strip(), str(local_meta.get("hashtags") or "").strip()]
+            raw_cap = "\n\n".join(p for p in parts if p)
+        if raw_cap:
+            try:
+                up_cap = upload_bytes_to_drive(
+                    raw_cap.encode("utf-8"),
+                    drive_name="caption.txt",
+                    mime_type="text/plain; charset=utf-8",
+                    access_token=access_token,
+                    folder_id=folder_id,
+                )
+                caption_file_id = str((up_cap or {}).get("id") or "").strip()
+                if caption_file_id:
+                    caption_url = f"https://drive.google.com/file/d/{caption_file_id}/view"
+                    bundle_files.append("caption.txt")
+            except Exception as exc:
+                bundle_warnings.append(f"caption.txt: {exc}")
+
+        parsed_cap = _parse_caption_and_hashtags(raw_cap)
+        if local_meta or parsed_cap["full_caption"] or thumb_file_id or use_subfolders:
+            try:
+                muse_meta = {
+                    **local_meta,
+                    "title": local_meta.get("title") or prev.get("title") or file_path.stem,
+                    "file_name": safe_name,
+                    "video_file": drive_display_name,
+                    "thumbnail_file": "thumbnail.jpg" if thumb_file_id else str(local_meta.get("thumbnail_file") or ""),
+                    "caption_file": "caption.txt" if caption_file_id else str(local_meta.get("caption_file") or ""),
+                    "full_caption": parsed_cap["full_caption"],
+                    "caption_text": parsed_cap["caption_text"],
+                    "hashtags": parsed_cap["hashtags"],
+                    "hashtags_text": parsed_cap["hashtags_text"],
+                    "duration_sec": local_meta.get("duration_sec") or meta["duration"],
+                    "width": meta["width"],
+                    "height": meta["height"],
+                    "file_size": meta["fileSize"],
+                    "drive": {
+                        "folder_id": drive_video_folder_id or folder_id or "",
+                        "folder_url": drive_folder_url,
+                        "video_file_id": file_id,
+                        "video_url": drive_url,
+                        "thumbnail_file_id": thumb_file_id,
+                        "thumbnail_url": thumb_url,
+                        "caption_file_id": caption_file_id,
+                        "caption_url": caption_url,
+                        "uploaded_at": uploaded_at,
+                    },
+                }
+                up_meta = upload_bytes_to_drive(
+                    json.dumps(muse_meta, ensure_ascii=False, indent=2).encode("utf-8"),
+                    drive_name="meta.json",
+                    mime_type="application/json; charset=utf-8",
+                    access_token=access_token,
+                    folder_id=folder_id,
+                )
+                meta_file_id = str((up_meta or {}).get("id") or "").strip()
+                if meta_file_id:
+                    bundle_files.append("meta.json")
+            except Exception as exc:
+                bundle_warnings.append(f"meta.json: {exc}")
+
     registry[safe_name] = {
         **prev,
         "gdriveFileId": file_id,
         "gdriveFolderId": folder_id,
+        "gdriveVideoFolderId": drive_video_folder_id,
+        "gdriveFolderUrl": drive_folder_url,
         "gdriveUrl": drive_url,
+        "gdriveThumbnailFileId": thumb_file_id,
+        "gdriveCaptionFileId": caption_file_id,
+        "gdriveMetaFileId": meta_file_id,
+        "bundleFiles": bundle_files,
         "mediaId": media_obj.get("id"),
         "driveUploadedAt": uploaded_at,
     }
 
-    # Write lightweight drive_meta.json next to video so retention cleaner & Dashboard know it's safe on Drive
+    # Write lightweight drive_meta.json next to video so retention cleaner, trash-sync & Dashboard know bundle IDs
+    meta_payload: Dict[str, Any] = {
+        "fileName": safe_name,
+        "driveFileId": file_id,
+        "driveFolderId": folder_id,
+        "driveVideoFolderId": drive_video_folder_id,
+        "driveFolderUrl": drive_folder_url,
+        "driveUrl": drive_url,
+        "driveThumbnailFileId": thumb_file_id,
+        "driveCaptionFileId": caption_file_id,
+        "driveMetaFileId": meta_file_id,
+        "bundleFiles": bundle_files,
+        "mediaId": media_obj.get("id"),
+        "uploadedAt": uploaded_at,
+        "fileSize": meta["fileSize"],
+    }
     try:
         meta_path = (
             file_path.parent / "drive_meta.json"
             if file_path.parent != final_dir.resolve()
             else file_path.with_name(f"{file_path.stem}_drive_meta.json")
         )
-        meta_payload = {
-            "fileName": safe_name,
-            "driveFileId": file_id,
-            "driveFolderId": folder_id,
-            "driveUrl": drive_url,
-            "mediaId": media_obj.get("id"),
-            "uploadedAt": uploaded_at,
-            "fileSize": meta["fileSize"],
-        }
         meta_path.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
@@ -424,6 +666,13 @@ def upload_studio_video_to_drive(
         **media_obj,
         "driveFileId": file_id,
         "driveUrl": drive_url,
+        "driveVideoFolderId": drive_video_folder_id,
+        "driveFolderUrl": drive_folder_url,
+        "driveThumbnailFileId": thumb_file_id,
+        "driveCaptionFileId": caption_file_id,
+        "driveMetaFileId": meta_file_id,
+        "bundleFiles": bundle_files,
+        "bundleWarnings": bundle_warnings,
         "deletedLocal": deleted_local,
     }
 
@@ -621,6 +870,9 @@ def bulk_upload_studio_videos_to_drive(
                 "reason": "already_on_drive",
                 "drive_file_id": existing.get("driveFileId") or "",
                 "drive_url": existing.get("driveUrl") or "",
+                "drive_video_folder_id": existing.get("driveVideoFolderId") or "",
+                "drive_folder_url": existing.get("driveFolderUrl") or "",
+                "bundle_files": existing.get("bundleFiles") or [],
             })
             results.append(item_res)
             if on_item_done:
@@ -642,6 +894,9 @@ def bulk_upload_studio_videos_to_drive(
                 "status": "uploaded",
                 "drive_file_id": up.get("driveFileId") or "",
                 "drive_url": up.get("driveUrl") or "",
+                "drive_video_folder_id": up.get("driveVideoFolderId") or "",
+                "drive_folder_url": up.get("driveFolderUrl") or "",
+                "bundle_files": up.get("bundleFiles") or [],
                 "deleted_local": bool(up.get("deletedLocal")),
             })
             results.append(item_res)

@@ -125,6 +125,9 @@ def _on_reup_render_complete(job: Dict[str, Any], out_name: str, out_mp4: str, w
                         "drive_status": "uploaded",
                         "drive_file_id": res.get("driveFileId"),
                         "drive_url": res.get("driveUrl", ""),
+                        "drive_folder_id": res.get("driveVideoFolderId", ""),
+                        "drive_folder_url": res.get("driveFolderUrl", ""),
+                        "drive_bundle_files": res.get("bundleFiles") or [],
                         "drive_error": "",
                     },
                     work_root=work_root,
@@ -982,6 +985,9 @@ def retry_job(
         "drive_error": "",
         "drive_url": "",
         "drive_file_id": "",
+        "drive_folder_id": "",
+        "drive_folder_url": "",
+        "drive_bundle_files": [],
         "auto_render": eff_auto_render,
         "settings_snapshot": merged_snap,
         "message": (
@@ -1144,18 +1150,33 @@ def upload_job_to_drive(
         )
         fid = str(res.get("driveFileId") or "").strip()
         durl = str(res.get("driveUrl") or "").strip()
+        dfid = str(res.get("driveVideoFolderId") or "").strip()
+        dfurl = str(res.get("driveFolderUrl") or "").strip()
+        bfiles = list(res.get("bundleFiles") or [])
         updated = job_store.update_job(
             job_id,
             {
                 "drive_status": "uploaded",
                 "drive_file_id": fid,
                 "drive_url": durl,
+                "drive_folder_id": dfid,
+                "drive_folder_url": dfurl,
+                "drive_bundle_files": bfiles,
                 "drive_error": "",
             },
             work_root=work_root,
         )
-        job_store.append_log(job_id, f"☁️ Đẩy lên Google Drive thành công: {fid}", work_root=work_root)
-        return {"ok": True, "job_id": job_id, "drive_file_id": fid, "drive_url": durl, "job": updated}
+        job_store.append_log(job_id, f"☁️ Đẩy lên Google Drive thành công ({len(bfiles) or 1} file): {fid}", work_root=work_root)
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "drive_file_id": fid,
+            "drive_url": durl,
+            "drive_folder_id": dfid,
+            "drive_folder_url": dfurl,
+            "bundle_files": bfiles,
+            "job": updated,
+        }
     except Exception as exc:
         err_msg = str(exc)
         updated = job_store.update_job(
@@ -1253,6 +1274,9 @@ def retry_job(
         "drive_error": "",
         "drive_url": "",
         "drive_file_id": "",
+        "drive_folder_id": "",
+        "drive_folder_url": "",
+        "drive_bundle_files": [],
         "auto_render": eff_auto_render,
         "settings_snapshot": merged_snap,
         "message": (
@@ -1415,18 +1439,33 @@ def upload_job_to_drive(
         )
         fid = str(res.get("driveFileId") or "").strip()
         durl = str(res.get("driveUrl") or "").strip()
+        dfid = str(res.get("driveVideoFolderId") or "").strip()
+        dfurl = str(res.get("driveFolderUrl") or "").strip()
+        bfiles = list(res.get("bundleFiles") or [])
         updated = job_store.update_job(
             job_id,
             {
                 "drive_status": "uploaded",
                 "drive_file_id": fid,
                 "drive_url": durl,
+                "drive_folder_id": dfid,
+                "drive_folder_url": dfurl,
+                "drive_bundle_files": bfiles,
                 "drive_error": "",
             },
             work_root=work_root,
         )
-        job_store.append_log(job_id, f"☁️ Đẩy lên Google Drive thành công: {fid}", work_root=work_root)
-        return {"ok": True, "job_id": job_id, "drive_file_id": fid, "drive_url": durl, "job": updated}
+        job_store.append_log(job_id, f"☁️ Đẩy lên Google Drive thành công ({len(bfiles) or 1} file): {fid}", work_root=work_root)
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "drive_file_id": fid,
+            "drive_url": durl,
+            "drive_folder_id": dfid,
+            "drive_folder_url": dfurl,
+            "bundle_files": bfiles,
+            "job": updated,
+        }
     except Exception as exc:
         err_msg = str(exc)
         updated = job_store.update_job(

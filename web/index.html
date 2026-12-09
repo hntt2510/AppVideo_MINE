@@ -759,6 +759,7 @@
                     </div>
                     <div class="flex flex-wrap items-center gap-2">
                       <a :href="'/api/video/' + encodeURIComponent(selectedReupJob.output_filename)" target="_blank" class="px-3 py-1 rounded datta-btn-teal">Mở / Tải MP4</a>
+                      <a v-if="selectedReupJob.drive_folder_url" :href="selectedReupJob.drive_folder_url" target="_blank" rel="noreferrer" class="px-3 py-1 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 font-semibold hover:underline" title="Mở thư mục chứa MP4 + Thumbnail + Caption/Hashtag + Meta.json trên Drive">📁 Thư mục Drive ↗</a>
                       <a v-if="selectedReupJob.drive_url" :href="selectedReupJob.drive_url" target="_blank" rel="noreferrer" class="px-3 py-1 rounded border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold hover:underline">☁️ Mở Drive ↗</a>
                       <button v-else type="button" @click="uploadReupJobToDrive(selectedReupJob)" :disabled="selectedReupJob.drive_status === 'uploading' || uploadingDriveKey === selectedReupJob.job_id"
                         class="px-3 py-1 rounded border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-semibold cursor-pointer disabled:opacity-50">
@@ -978,6 +979,7 @@
             </div>
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
+              <a v-if="item.drive_folder_url" :href="item.drive_folder_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold hover:underline" title="Mở thư mục chứa MP4 + Thumbnail + Caption + Meta.json">📁 Thư mục Drive ↗</a>
               <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive ↗</a>
               <button v-else-if="!item.local_deleted && item.rel_video" type="button" @click="uploadVaultVideoToDrive(item)" :disabled="uploadingDriveKey === item.rel_video"
                 class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Đẩy video này lên Google Drive">
@@ -4816,6 +4818,7 @@
             </div>
             <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-500/15">
               <a v-if="!item.local_deleted && item.rel_video" :href="'/api/video/' + encodeURI(item.rel_video)" target="_blank" class="px-2 py-1 rounded border text-[11px] font-semibold">Xem MP4</a>
+              <a v-if="item.drive_folder_url" :href="item.drive_folder_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold hover:underline" title="Mở thư mục chứa MP4 + Thumbnail + Caption + Meta.json">📁 Thư mục Drive ↗</a>
               <a v-if="item.drive_url" :href="item.drive_url" target="_blank" rel="noreferrer" class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 text-[11px] font-semibold hover:underline">☁️ Drive ↗</a>
               <button v-else-if="!item.local_deleted && item.rel_video" type="button" @click="uploadVaultVideoToDrive(item)" :disabled="uploadingDriveKey === item.rel_video"
                 class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Đẩy video này lên Google Drive">
@@ -14465,9 +14468,11 @@
                     this.selectedReupJob.progress = updated.progress;
                     if (updated.output_filename) this.selectedReupJob.output_filename = updated.output_filename;
                     if (updated.drive_url) this.selectedReupJob.drive_url = updated.drive_url;
+                    if (updated.drive_folder_url) this.selectedReupJob.drive_folder_url = updated.drive_folder_url;
                     this.selectedReupJob.drive_status = updated.drive_status || '';
                     this.selectedReupJob.drive_error = updated.drive_error || '';
                     if (updated.drive_file_id) this.selectedReupJob.drive_file_id = updated.drive_file_id;
+                    if (updated.drive_folder_id) this.selectedReupJob.drive_folder_id = updated.drive_folder_id;
                   } else {
                     this.selectedReupJob = updated;
                     if (prevSt !== nextSt && nextSt === 'ready_for_edit') {
