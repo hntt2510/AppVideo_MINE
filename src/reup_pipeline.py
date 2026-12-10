@@ -2681,9 +2681,12 @@ def render_reup_video(
     logo_opacity: float = 0.45,
     watermark_text: str = "",
     watermark_position: str = "top_right",
-    watermark_text_size: int = 32,
-    watermark_logo_size: int = 96,
+    watermark_text_size: int = 56,
+    watermark_logo_size: int = 210,
     watermark_text_color: str = "#FFFFFF",
+    watermark_circle_logo: bool = True,
+    watermark_center_enabled: bool = True,
+    watermark_center_opacity: float = 0.22,
 ) -> str:
     """
     Render video Reup (9:16 1080x1920 hoặc 4:5 1080x1350 @ 30fps):
@@ -2938,6 +2941,9 @@ def render_reup_video(
         logo_size=watermark_logo_size,
         text_size=watermark_text_size,
         text_color=watermark_text_color,
+        circle_logo=watermark_circle_logo,
+        center_watermark=watermark_center_enabled,
+        center_opacity=watermark_center_opacity,
     )
     extra_inputs.extend(wm_inputs)
     filters.extend(wm_filters)
@@ -2957,13 +2963,13 @@ def render_reup_video(
 
     # target_dur & duration_sec already resolved before Section 3 above so loop inputs know stream length
     filter_str = ";".join(filters)
-    if len(filters) > 10 or len(filter_str) > 1500:
+    if len(filter_str) > 24000:
         script_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
         os.makedirs(script_dir, exist_ok=True)
         filter_script_path = os.path.join(script_dir, "ffmpeg_filter.txt")
         with open(filter_script_path, "w", encoding="utf-8") as ff_f:
             ff_f.write(filter_str)
-        fc_args = ["-filter_complex_script", filter_script_path]
+        fc_args = ["-/filter_complex", filter_script_path]
     else:
         fc_args = ["-filter_complex", filter_str]
 
@@ -3443,9 +3449,12 @@ def run_reup_pipeline(
         logo_opacity=float(cfg.get("logo_opacity", 0.45)),
         watermark_text=_eff_wm_text,
         watermark_position=str(cfg.get("watermark_position") or "top_right"),
-        watermark_text_size=int(cfg.get("watermark_text_size", 32)),
-        watermark_logo_size=int(cfg.get("watermark_logo_size", 96)),
+        watermark_text_size=int(cfg.get("watermark_text_size", 56)),
+        watermark_logo_size=int(cfg.get("watermark_logo_size", 210)),
         watermark_text_color=str(cfg.get("watermark_text_color") or "#FFFFFF"),
+        watermark_circle_logo=bool(cfg.get("watermark_circle_logo", True)),
+        watermark_center_enabled=bool(cfg.get("watermark_center_enabled", True)),
+        watermark_center_opacity=float(cfg.get("watermark_center_opacity", 0.22)),
     )
     default_tracker.finish_step("composite")
 

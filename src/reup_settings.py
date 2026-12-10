@@ -78,9 +78,12 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "logo_opacity": 0.45,
     "watermark_text": "",
     "watermark_position": "top_right",  # top_right | top_left | top_center | bottom_right | bottom_left | center
-    "watermark_text_size": 32,
-    "watermark_logo_size": 96,
+    "watermark_text_size": 56,
+    "watermark_logo_size": 210,
     "watermark_text_color": "#FFFFFF",
+    "watermark_circle_logo": True,
+    "watermark_center_enabled": True,
+    "watermark_center_opacity": 0.22,
     "enable_voice_cta": False,
     "voice_cta_text": "Nếu thấy hay hãy bấm tim và theo dõi kênh để xem thêm nhiều video thú vị nhé!",
     # 6. Hàng đợi đa luồng & Phân kho theo Profile

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 LOGOS_DIR = BASE_DIR / "assets" / "logos"
@@ -72,8 +72,41 @@ def resolve_font_path() -> str:
     return ""
 
 
+def _accounts_cache_path() -> Path:
+    return BASE_DIR / "data" / "autopub_accounts_cache.json"
+
+
+def save_autopub_accounts_cache(accounts: List[dict]) -> None:
+    """Persist authenticated AutoPub social accounts locally for background render workers."""
+    if not isinstance(accounts, list) or not accounts:
+        return
+    try:
+        import json
+
+        p = _accounts_cache_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(accounts, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_autopub_accounts_cache() -> List[dict]:
+    """Load cached AutoPub social accounts if available."""
+    try:
+        import json
+
+        p = _accounts_cache_path()
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [a for a in data if isinstance(a, dict)]
+    except Exception:
+        pass
+    return []
+
+
 def _fetch_autopub_accounts() -> List[dict]:
-    """Fetch connected social accounts from AutoPub backend DB (best-effort)."""
+    """Fetch connected social accounts from AutoPub backend DB, falling back to local authenticated cache."""
     try:
         import requests
         import autopub_proxy
@@ -83,15 +116,14 @@ def _fetch_autopub_accounts() -> List[dict]:
         res = requests.get(f"{api_base}/social-accounts", headers=headers, timeout=3.0)
         if res.status_code < 400 and res.content:
             data = res.json()
-            if isinstance(data, list):
-                return [a for a in data if isinstance(a, dict)]
-            if isinstance(data, dict):
-                lst = data.get("accounts") or data.get("data") or []
-                if isinstance(lst, list):
-                    return [a for a in lst if isinstance(a, dict)]
+            lst = data if isinstance(data, list) else (data.get("accounts") or data.get("data") or [] if isinstance(data, dict) else [])
+            clean = [a for a in lst if isinstance(a, dict)]
+            if clean:
+                save_autopub_accounts_cache(clean)
+                return clean
     except Exception:
         pass
-    return []
+    return load_autopub_accounts_cache()
 
 
 def _download_and_cache_avatar(account_id: str, avatar_url: str) -> str:
@@ -148,9 +180,14 @@ def _download_and_cache_avatar(account_id: str, avatar_url: str) -> str:
     return existing_cached
 
 
-def resolve_channel_watermark_from_db(vault: str = "reup", profile_slug: str = "default") -> dict:
+def resolve_channel_watermark_from_db(
+    vault: str = "reup",
+    profile_slug: str = "default",
+    account_ids: Optional[List[str]] = None,
+) -> dict:
     """
-    Resolve channel name and logo file path directly from Vault Profile + AutoPub SocialAccount DB.
+    Resolve channel name and logo file path directly from selected account_ids,
+    Vault Profile, and AutoPub SocialAccount DB.
 
     Returns dict:
         {"logo_path": str, "channel_name": str, "account_id": str, "avatar_url": str, "source": str}
@@ -170,7 +207,9 @@ def resolve_channel_watermark_from_db(vault: str = "reup", profile_slug: str = "
         prof = {}
 
     prof_name = str(prof.get("name") or "").strip()
-    bound_ids = [str(a).strip() for a in (prof.get("account_ids") or []) if str(a).strip()]
+    explicit_ids = [str(a).strip() for a in (account_ids or []) if str(a).strip()]
+    prof_ids = [str(a).strip() for a in (prof.get("account_ids") or []) if str(a).strip()]
+    bound_ids = explicit_ids or prof_ids
 
     accounts = _fetch_autopub_accounts()
     matched_account = None
@@ -183,7 +222,13 @@ def resolve_channel_watermark_from_db(vault: str = "reup", profile_slug: str = "
                     matched_account = acc
                     if acc.get("avatarUrl") and acc.get("accountName"):
                         break
-        elif len(accounts) == 1:
+        if not matched_account and prof_name and prof_name not in ("Reup Chung", "Threads Chung", "Profile"):
+            prof_low = prof_name.lower()
+            for acc in accounts:
+                if str(acc.get("accountName") or "").strip().lower() == prof_low:
+                    matched_account = acc
+                    break
+        if not matched_account and len(accounts) == 1:
             matched_account = accounts[0]
 
     if matched_account:
@@ -209,6 +254,7 @@ def resolve_effective_watermark(
     *,
     vault: str,
     profile_slug: str = "default",
+    account_ids: Optional[List[str]] = None,
     use_db: bool = True,
     manual_logo_path: str = "",
     manual_text: str = "",
@@ -217,7 +263,11 @@ def resolve_effective_watermark(
     db_logo = ""
     db_name = ""
     if use_db:
-        db_info = resolve_channel_watermark_from_db(vault=vault, profile_slug=profile_slug)
+        db_info = resolve_channel_watermark_from_db(
+            vault=vault,
+            profile_slug=profile_slug,
+            account_ids=account_ids,
+        )
         db_logo = db_info.get("logo_path") or ""
         db_name = db_info.get("channel_name") or ""
 
@@ -255,6 +305,45 @@ def _get_scaled_logo_dims(logo_path: str, target_w: int) -> Tuple[int, int]:
     return target_w, target_w
 
 
+def _make_circular_logo(logo_path: str, target_size: int) -> str:
+    """Create and cache a smooth anti-aliased circular RGBA PNG version of the logo."""
+    try:
+        import hashlib
+        from PIL import Image, ImageDraw
+
+        st = os.stat(logo_path)
+        key = f"{os.path.abspath(logo_path)}|{st.st_mtime_ns}|{st.st_size}|{target_size}"
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:14]
+        out_path = get_logos_dir() / f"_circle_{digest}.png"
+        if out_path.is_file() and out_path.stat().st_size > 100:
+            return str(out_path.resolve())
+
+        with Image.open(logo_path) as im:
+            rgba = im.convert("RGBA")
+            w, h = rgba.size
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            cropped = rgba.crop((left, top, left + side, top + side))
+
+            ss = target_size * 2
+            resized = cropped.resize((ss, ss), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (ss, ss), 0)
+            draw = ImageDraw.Draw(mask)
+            draw.ellipse((0, 0, ss - 1, ss - 1), fill=255)
+
+            # Combine with any existing alpha channel
+            r, g, b, orig_a = resized.split()
+            from PIL import ImageChops
+            final_a = ImageChops.multiply(orig_a, mask)
+            circ = Image.merge("RGBA", (r, g, b, final_a))
+            final_img = circ.resize((target_size, target_size), Image.Resampling.LANCZOS)
+            final_img.save(str(out_path), format="PNG")
+            return str(out_path.resolve())
+    except Exception:
+        return logo_path
+
+
 def _ffmpeg_color(hex_or_name: str, alpha: float) -> str:
     c = str(hex_or_name or "#FFFFFF").strip()
     if c.startswith("#") and len(c) == 7:
@@ -274,9 +363,13 @@ def build_watermark_filters(
     watermark_text: str = "",
     opacity: float = 0.45,
     position: str = "top_right",
-    logo_size: int = 96,
-    text_size: int = 32,
+    logo_size: int = 210,
+    text_size: int = 56,
     text_color: str = "#FFFFFF",
+    circle_logo: bool = True,
+    center_watermark: bool = True,
+    center_opacity: float = 0.22,
+    center_text_size: int = 82,
 ) -> Tuple[List[str], List[str], str, int]:
     """
     Build FFmpeg extra_inputs and filter_complex stages for channel logo + watermark text.
@@ -295,13 +388,15 @@ def build_watermark_filters(
         pos = "top_right"
 
     op = max(0.10, min(float(opacity if opacity is not None else 0.45), 1.0))
-    l_size = max(40, min(int(logo_size or 96), 360))
-    t_size = max(16, min(int(text_size or 32), 120))
+    l_size = max(40, min(int(logo_size or 210), 360))
+    t_size = max(16, min(int(text_size or 56), 120))
+    if resolved_logo and circle_logo:
+        resolved_logo = _make_circular_logo(resolved_logo, l_size)
 
-    margin_x = 36
-    top_y = 48
-    bottom_y_margin = 140  # Keep clear of bottom progress bar & TikTok/Reels UI
-    gap = 14
+    margin_x = 42
+    top_y = 120
+    bottom_y_margin = 160  # Keep clear of bottom progress bar & TikTok/Reels UI
+    gap = 18
 
     extra_inputs: List[str] = []
     filters: List[str] = []
@@ -391,5 +486,17 @@ def build_watermark_filters(
             f"x='{tx_expr}':y='{ty_expr}'[wm_with_text]"
         )
         stream = "[wm_with_text]"
+
+        if center_watermark and pos != "center":
+            c_op = max(0.08, min(float(center_opacity if center_opacity is not None else 0.22), 0.70))
+            c_sz = max(28, min(int(center_text_size or 68), 140))
+            c_col = _ffmpeg_color(text_color, c_op)
+            c_sh = f"black@{max(0.05, c_op * 0.55):.2f}"
+            filters.append(
+                f"{stream}drawtext={font_opt}text='{escaped_text}':fontsize={c_sz}:"
+                f"fontcolor={c_col}:shadowcolor={c_sh}:shadowx=2:shadowy=2:"
+                f"x='(w-tw)/2':y='(h-th)/2'[wm_with_center]"
+            )
+            stream = "[wm_with_center]"
 
     return extra_inputs, filters, stream, next_input_idx

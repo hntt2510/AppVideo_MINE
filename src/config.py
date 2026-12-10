@@ -222,9 +222,12 @@ DEFAULT_CONFIG = {
         "watermark_text": "",
         "watermark_opacity": 0.45,
         "watermark_position": "top_right",
-        "watermark_text_size": 32,
-        "watermark_logo_size": 96,
-        "watermark_text_color": "#FFFFFF"
+        "watermark_text_size": 56,
+        "watermark_logo_size": 210,
+        "watermark_text_color": "#FFFFFF",
+        "watermark_circle_logo": True,
+        "watermark_center_enabled": True,
+        "watermark_center_opacity": 0.22
     },
     "illustration_settings": {
         "enable_post_attached_image": False,

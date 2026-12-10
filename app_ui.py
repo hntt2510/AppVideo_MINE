@@ -2010,6 +2010,18 @@ HTML_TEMPLATE = """
                   <input v-model="reupSettings.watermark_text_color" type="color" class="w-full h-8 glass-input rounded-lg p-0.5 cursor-pointer">
                 </div>
               </div>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" v-model="reupSettings.watermark_circle_logo" class="accent-indigo-500">
+                <span>Bo tròn Logo kênh</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" v-model="reupSettings.watermark_center_enabled" class="accent-indigo-500">
+                <span>Hiện thêm chữ mờ giữa màn hình ({{ Math.round((reupSettings.watermark_center_opacity ?? 0.22) * 100) }}%)</span>
+              </label>
+              <div v-if="reupSettings.watermark_center_enabled" class="col-span-2">
+                <label class="block opacity-70 mb-1">Độ mờ chữ giữa màn hình: <strong>{{ Math.round((reupSettings.watermark_center_opacity ?? 0.22) * 100) }}%</strong></label>
+                <input v-model.number="reupSettings.watermark_center_opacity" type="range" min="0.08" max="0.60" step="0.02" class="w-full accent-indigo-500">
+              </div>
             </div>
           </div>
         </div>
@@ -6212,6 +6224,14 @@ HTML_TEMPLATE = """
                       <input v-model="directorConfig.visual_layout.watermark_text_color" type="color" class="w-full h-8 glass-input rounded-lg p-0.5 bg-slate-800 cursor-pointer">
                     </div>
                   </div>
+                  <label class="flex items-center gap-2 text-slate-200 cursor-pointer">
+                    <input type="checkbox" v-model="directorConfig.visual_layout.watermark_circle_logo" class="rounded bg-slate-800 border-slate-700 text-indigo-500">
+                    <span>Bo tròn Logo kênh</span>
+                  </label>
+                  <label class="flex items-center gap-2 text-slate-200 cursor-pointer">
+                    <input type="checkbox" v-model="directorConfig.visual_layout.watermark_center_enabled" class="rounded bg-slate-800 border-slate-700 text-indigo-500">
+                    <span>Hiện thêm chữ mờ giữa màn hình ({{ Math.round((directorConfig.visual_layout.watermark_center_opacity ?? 0.22) * 100) }}%)</span>
+                  </label>
                 </div>
               </div>
 
@@ -9169,9 +9189,12 @@ HTML_TEMPLATE = """
             logo_opacity: 0.45,
             watermark_text: '',
             watermark_position: 'top_right',
-            watermark_text_size: 32,
-            watermark_logo_size: 96,
+            watermark_text_size: 56,
+            watermark_logo_size: 210,
             watermark_text_color: '#FFFFFF',
+            watermark_circle_logo: true,
+            watermark_center_enabled: true,
+            watermark_center_opacity: 0.22,
             enable_voice_cta: false,
             max_workers: 2,
             default_profile_slug: 'default',
@@ -9963,6 +9986,21 @@ HTML_TEMPLATE = """
         }
       },
       watch: {
+        'autopub.accounts'(newAccs) {
+          if (!Array.isArray(newAccs) || !newAccs.length) return;
+          fetch('/api/vault/profiles/sync_accounts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accounts: newAccs })
+          })
+            .then(r => r.json())
+            .then(d => {
+              if (d && d.success && d.profiles) {
+                this.vaultProfiles = d.profiles;
+              }
+            })
+            .catch(() => {});
+        },
         currentTab(newTab) {
           const hasStudio = !this.isStudioStandalone || Boolean(this.studioConn && this.studioConn.apiUrl);
           if (newTab === 'market' && hasStudio) {
@@ -11185,9 +11223,12 @@ HTML_TEMPLATE = """
             if (cfg.visual_layout.watermark_text === undefined) cfg.visual_layout.watermark_text = '';
             if (cfg.visual_layout.watermark_opacity === undefined) cfg.visual_layout.watermark_opacity = 0.45;
             if (cfg.visual_layout.watermark_position === undefined) cfg.visual_layout.watermark_position = 'top_right';
-            if (cfg.visual_layout.watermark_text_size === undefined) cfg.visual_layout.watermark_text_size = 32;
-            if (cfg.visual_layout.watermark_logo_size === undefined) cfg.visual_layout.watermark_logo_size = 96;
+            if (cfg.visual_layout.watermark_text_size === undefined) cfg.visual_layout.watermark_text_size = 56;
+            if (cfg.visual_layout.watermark_logo_size === undefined) cfg.visual_layout.watermark_logo_size = 210;
             if (cfg.visual_layout.watermark_text_color === undefined) cfg.visual_layout.watermark_text_color = '#FFFFFF';
+            if (cfg.visual_layout.watermark_circle_logo === undefined) cfg.visual_layout.watermark_circle_logo = true;
+            if (cfg.visual_layout.watermark_center_enabled === undefined) cfg.visual_layout.watermark_center_enabled = true;
+            if (cfg.visual_layout.watermark_center_opacity === undefined) cfg.visual_layout.watermark_center_opacity = 0.22;
             this.directorConfig = cfg;
           } catch(e) {}
         },
@@ -18863,13 +18904,28 @@ def api_reup_job_detect_ocr(job_id: str):
     return jsonify({"success": True, "job": updated})
 
 
+@app.route("/api/vault/profiles/sync_accounts", methods=["POST"])
+def api_vault_profiles_sync_accounts():
+    """Đồng bộ danh sách kênh từ AutoPub Account Pool sang Vault Profiles + cache local."""
+    import vault_manager
+    import watermark_helper
+
+    body = request.get_json(silent=True) or {}
+    accs = [a for a in (body.get("accounts") or []) if isinstance(a, dict)]
+    if accs:
+        watermark_helper.save_autopub_accounts_cache(accs)
+    profiles = vault_manager.sync_profiles_from_autopub_accounts(accs or None, force=True)
+    return jsonify({"success": True, "profiles": profiles})
+
+
 @app.route("/api/vault/profiles", methods=["GET", "POST", "DELETE"])
 def api_vault_profiles():
     import vault_manager
 
     if request.method == "GET":
         vault = str(request.args.get("vault") or "").strip().lower()
-        data = vault_manager.load_profiles()
+        force_sync = str(request.args.get("sync") or "").strip() in ("1", "true")
+        data = vault_manager.sync_profiles_from_autopub_accounts(force=force_sync)
         if vault in ("threads", "reup"):
             return jsonify({"success": True, "vault": vault, "profiles": data.get(vault, [])})
         return jsonify({"success": True, "profiles": data})
@@ -20126,8 +20182,6 @@ def api_creator_reup_run_selected():
                 prof_obj = vault_manager.get_profile("reup", req_pslug) or {"slug": req_pslug, "name": req_pslug}
             elif vid_pslug:
                 prof_obj = vault_manager.get_profile("reup", vid_pslug) or {"slug": vid_pslug, "name": vid_pslug}
-            elif (req_pslug == "auto" or auto_by_creator) and (c_name or c_id):
-                prof_obj = vault_manager.ensure_creator_profile(creator_name=c_name, creator_id=c_id)
             else:
                 def_slug = str(rs_snap.get("default_profile_slug") or "default").strip() or "default"
                 prof_obj = vault_manager.get_profile("reup", def_slug) or vault_manager.get_profile("reup", "default") or {"slug": "default", "name": "Reup Chung"}

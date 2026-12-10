@@ -1302,9 +1302,12 @@ def compose_video(bg_video: str, audio_path: str, timeline: list[dict],
         watermark_text=_eff_wm_text,
         opacity=float(layout.get("watermark_opacity", 0.45)),
         position=str(layout.get("watermark_position") or "top_right"),
-        logo_size=int(layout.get("watermark_logo_size", 96)),
-        text_size=int(layout.get("watermark_text_size", 32)),
+        logo_size=int(layout.get("watermark_logo_size", 210)),
+        text_size=int(layout.get("watermark_text_size", 56)),
         text_color=str(layout.get("watermark_text_color") or "#FFFFFF"),
+        circle_logo=bool(layout.get("watermark_circle_logo", True)),
+        center_watermark=bool(layout.get("watermark_center_enabled", True)),
+        center_opacity=float(layout.get("watermark_center_opacity", 0.22)),
     )
     inputs.extend(wm_inputs)
     filter_chains.extend(wm_filters)
