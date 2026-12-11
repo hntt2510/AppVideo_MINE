@@ -32,7 +32,7 @@ export class InsightsController {
   @ApiOperation({ summary: 'Sync live insights from Facebook, Threads and YouTube APIs' })
   async syncInsights(
     @Headers('x-user-id') userIdHeader?: string,
-    @Body() body?: { accountId?: string; platform?: string; days?: number },
+    @Body() body?: { accountId?: string; platform?: string; days?: number; skipOverview?: boolean },
   ) {
     const userId = userIdHeader || DEFAULT_USER_ID;
     return this.insightsService.syncInsights(userId, body || {});

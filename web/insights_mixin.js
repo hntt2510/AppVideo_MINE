@@ -11,6 +11,7 @@
           loading: false,
           syncing: false,
           syncingAccountId: '',
+          syncProgressText: '',
           exportingDrive: false,
           error: '',
           days: 28,
@@ -101,14 +102,85 @@
         if (this.insights.syncing) return;
         this.insights.syncing = true;
         this.insights.syncingAccountId = accountId || '';
+        this.insights.syncProgressText = '';
         this.insights.error = '';
         try {
+          const days = Number(this.insights.days) || 28;
+          const selectedId = accountId || this.insights.accountId || '';
+          let targets = [];
+          if (!selectedId) {
+            const fromOverview = this.insightsFilteredAccounts || [];
+            if (fromOverview.length) {
+              targets = fromOverview;
+            } else if (this.autopub && Array.isArray(this.autopub.accounts)) {
+              targets = this.autopub.accounts.filter((a) => {
+                if (!this.insights.platform || this.insights.platform === 'ALL') return true;
+                return String(a.platform || '').toUpperCase() === this.insights.platform;
+              });
+            }
+          }
+
+          if (!selectedId && targets.length > 1) {
+            let syncedAccounts = 0;
+            let failedAccounts = 0;
+            let totalPostsSynced = 0;
+            const results = [];
+            let done = 0;
+
+            for (let i = 0; i < targets.length; i += 2) {
+              const chunk = targets.slice(i, i + 2);
+              const label = chunk.map((a) => a.accountName || a.platform).join(', ');
+              this.insights.syncProgressText = `Đang sync ${Math.min(done + chunk.length, targets.length)}/${targets.length} (${label})...`;
+              const chunkRes = await Promise.all(
+                chunk.map(async (acc) => {
+                  try {
+                    const r = await this.apFetch('insights/sync', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        accountId: acc.id,
+                        platform: acc.platform,
+                        days,
+                        skipOverview: true
+                      })
+                    });
+                    return { ok: true, r };
+                  } catch (err) {
+                    return { ok: false, err, acc };
+                  }
+                })
+              );
+              for (const item of chunkRes) {
+                done += 1;
+                if (item.ok && item.r) {
+                  syncedAccounts += Number(item.r.syncedAccounts || 0);
+                  failedAccounts += Number(item.r.failedAccounts || 0);
+                  totalPostsSynced += Number(item.r.totalPostsSynced || 0);
+                  if (Array.isArray(item.r.results)) results.push(...item.r.results);
+                } else {
+                  failedAccounts += 1;
+                }
+              }
+            }
+
+            this.insights.syncProgressText = 'Đang tổng hợp bảng Insights...';
+            await this.loadInsightsOverview();
+            const report = { syncedAccounts, failedAccounts, totalPostsSynced, results };
+            this.insights.lastSyncReport = report;
+            if (typeof this.notify === 'function') {
+              this.notify(
+                `✅ Đã đồng bộ ${syncedAccounts}/${targets.length} kênh • ${totalPostsSynced} bài đăng Insights`,
+                failedAccounts > 0 && syncedAccounts === 0 ? 'error' : 'success'
+              );
+            }
+            return;
+          }
+
           const res = await this.apFetch('insights/sync', {
             method: 'POST',
             body: JSON.stringify({
-              accountId: accountId || this.insights.accountId || undefined,
+              accountId: selectedId || undefined,
               platform: this.insights.platform || 'ALL',
-              days: Number(this.insights.days) || 28
+              days
             })
           });
           this.insights.lastSyncReport = res;
@@ -132,6 +204,7 @@
         } finally {
           this.insights.syncing = false;
           this.insights.syncingAccountId = '';
+          this.insights.syncProgressText = '';
         }
       },
 

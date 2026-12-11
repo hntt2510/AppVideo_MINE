@@ -434,7 +434,7 @@
           <button type="button" @click="syncInsightsNow('')" :disabled="insights.syncing"
             class="px-3.5 py-1.5 rounded-lg datta-btn-teal text-xs font-semibold cursor-pointer disabled:opacity-50">
             <i class="fa-solid fa-rotate mr-1.5" :class="insights.syncing ? 'fa-spin' : ''"></i>
-            {{ insights.syncing ? 'Đang quét Meta / YT...' : 'Đồng bộ Insights' }}
+            {{ insights.syncing ? (insights.syncProgressText || 'Đang quét Meta / YT...') : 'Đồng bộ Insights' }}
           </button>
           <button type="button" @click="exportInsightsToDrive()" :disabled="insights.exportingDrive"
             class="px-3.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-400 hover:bg-sky-500/20 text-xs font-semibold cursor-pointer disabled:opacity-50">

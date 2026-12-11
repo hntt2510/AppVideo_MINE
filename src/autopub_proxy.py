@@ -157,12 +157,13 @@ def api_autopub_proxy(subpath: str):
             headers = _forward_headers(include_content_type=bool(raw_body))
             if raw_body and "Content-Type" not in headers:
                 headers["Content-Type"] = "application/json"
+            req_timeout = 180.0 if subpath.strip("/").startswith("insights/sync") else 30.0
             resp = requests.request(
                 method=request.method,
                 url=target_url,
                 headers=headers,
                 data=raw_body if raw_body else None,
-                timeout=30.0,
+                timeout=req_timeout,
             )
 
         if subpath.strip("/") == "social-accounts" and request.method == "GET" and resp.status_code < 400 and resp.content:

@@ -22,6 +22,7 @@ export interface SyncInsightsOptions {
   accountId?: string;
   platform?: string;
   days?: number;
+  skipOverview?: boolean;
 }
 
 export interface OverviewQueryOptions {
@@ -300,6 +301,7 @@ export class InsightsService {
     let followersCount = 0;
     let fansCount = 0;
     let hasDeepInsights = false;
+    let missingReadInsights = false;
     let scopeWarning: string | null = null;
 
     // 1. Basic Page fields (works with pages_read_engagement even without read_insights)
@@ -364,6 +366,7 @@ export class InsightsService {
       hasDeepInsights = true;
     } catch (err: any) {
       if (isPermissionError(err)) {
+        missingReadInsights = true;
         scopeWarning = 'Thiếu quyền read_insights — kết nối lại Facebook để lấy Reach & Watch Time.';
       } else {
         // Fallback metric set for newer Graph versions where legacy metrics return #100
@@ -383,6 +386,7 @@ export class InsightsService {
           hasDeepInsights = true;
         } catch (fallbackErr: any) {
           if (isPermissionError(fallbackErr)) {
+            missingReadInsights = true;
             scopeWarning = 'Thiếu quyền read_insights — kết nối lại Facebook để lấy Reach & Watch Time.';
           } else {
             this.logger.warn(`FB deep insights fallback failed for ${account.accountName}: ${fallbackErr?.message}`);
@@ -476,83 +480,99 @@ export class InsightsService {
       }
     };
 
-    await fetchFeedList('video_reels', 'REEL');
-    await fetchFeedList('videos', 'VIDEO');
+    await Promise.all([
+      fetchFeedList('video_reels', 'REEL'),
+      fetchFeedList('videos', 'VIDEO'),
+    ]);
 
-    // 4. Per-video deep insights (up to 25 recent videos)
+    // 4. Per-video deep insights in parallel batches of 5 (skip immediately if read_insights missing)
     const entries = Array.from(postMap.values()).slice(0, 25);
     let postsSynced = 0;
     let totalViewsFromPostsToday = 0;
 
-    for (const p of entries) {
-      const parseVideoMetrics = (rows: any[]) => {
-        for (const m of rows || []) {
-          const mName = String(m?.name || '');
-          const rawVal = m?.values?.[0]?.value;
-          const val = typeof rawVal === 'number' ? rawVal : toInt(rawVal);
-          if (mName === 'blue_reels_play_count' || mName === 'total_video_views') {
-            p.viewsCount = Math.max(p.viewsCount, toInt(val));
-          } else if (mName === 'post_impressions_unique' || mName === 'total_video_impressions_unique') {
-            p.reachCount = Math.max(p.reachCount, toInt(val));
-          } else if (mName === 'post_video_avg_time_watched' || mName === 'total_video_avg_time_watched') {
-            p.avgWatchTimeMs = Math.max(p.avgWatchTimeMs, toInt(val));
-          } else if (mName === 'post_video_view_time') {
-            p.totalWatchTimeMs = Math.max(p.totalWatchTimeMs, toInt(val));
-          }
+    const parseVideoMetrics = (p: (typeof entries)[number], rows: any[]) => {
+      for (const m of rows || []) {
+        const mName = String(m?.name || '');
+        const rawVal = m?.values?.[0]?.value;
+        const val = typeof rawVal === 'number' ? rawVal : toInt(rawVal);
+        if (mName === 'blue_reels_play_count' || mName === 'total_video_views') {
+          p.viewsCount = Math.max(p.viewsCount, toInt(val));
+        } else if (mName === 'post_impressions_unique' || mName === 'total_video_impressions_unique') {
+          p.reachCount = Math.max(p.reachCount, toInt(val));
+        } else if (mName === 'post_video_avg_time_watched' || mName === 'total_video_avg_time_watched') {
+          p.avgWatchTimeMs = Math.max(p.avgWatchTimeMs, toInt(val));
+        } else if (mName === 'post_video_view_time') {
+          p.totalWatchTimeMs = Math.max(p.totalWatchTimeMs, toInt(val));
         }
-      };
+      }
+    };
 
-      try {
-        const viRes = await axios.get(`https://graph.facebook.com/${apiVersion}/${p.externalPostId}/video_insights`, {
-          ...proxyCfg,
-          params: {
-            metric: 'blue_reels_play_count,post_impressions_unique,post_video_avg_time_watched,post_video_view_time',
-            access_token: token,
-          },
-          timeout: 12000,
-        });
-        parseVideoMetrics(viRes.data?.data || []);
-        hasDeepInsights = true;
-      } catch (err: any) {
-        if (!isPermissionError(err)) {
-          try {
-            const viFallback = await axios.get(`https://graph.facebook.com/${apiVersion}/${p.externalPostId}/video_insights`, {
-              ...proxyCfg,
-              params: {
-                metric: 'total_video_views,total_video_impressions_unique,total_video_avg_time_watched',
-                access_token: token,
-              },
-              timeout: 12000,
+    for (let i = 0; i < entries.length; i += 5) {
+      const batch = entries.slice(i, i + 5);
+      await Promise.all(
+        batch.map(async (p) => {
+          if (!missingReadInsights) {
+            try {
+              const viRes = await axios.get(`https://graph.facebook.com/${apiVersion}/${p.externalPostId}/video_insights`, {
+                ...proxyCfg,
+                params: {
+                  metric: 'blue_reels_play_count,post_impressions_unique,post_video_avg_time_watched,post_video_view_time',
+                  access_token: token,
+                },
+                timeout: 8000,
+              });
+              parseVideoMetrics(p, viRes.data?.data || []);
+              hasDeepInsights = true;
+            } catch (err: any) {
+              if (isPermissionError(err)) {
+                missingReadInsights = true;
+                if (!scopeWarning) {
+                  scopeWarning = 'Thiếu quyền read_insights — kết nối lại Facebook để lấy Reach & Watch Time.';
+                }
+              } else {
+                try {
+                  const viFallback = await axios.get(`https://graph.facebook.com/${apiVersion}/${p.externalPostId}/video_insights`, {
+                    ...proxyCfg,
+                    params: {
+                      metric: 'total_video_views,total_video_impressions_unique,total_video_avg_time_watched',
+                      access_token: token,
+                    },
+                    timeout: 8000,
+                  });
+                  parseVideoMetrics(p, viFallback.data?.data || []);
+                  hasDeepInsights = true;
+                } catch (fbErr: any) {
+                  if (isPermissionError(fbErr)) {
+                    missingReadInsights = true;
+                  }
+                }
+              }
+            }
+          }
+
+          if (p.viewsCount > 0 || p.likesCount > 0 || p.publishedAt) {
+            await this.upsertPostSnapshot({
+              socialAccountId: account.id,
+              publishingTaskId: p.publishingTaskId,
+              platform: Platform.FACEBOOK,
+              externalPostId: p.externalPostId,
+              externalPostUrl: p.externalPostUrl,
+              mediaType: p.mediaType,
+              title: p.title,
+              publishedAt: p.publishedAt,
+              viewsCount: p.viewsCount,
+              reachCount: p.reachCount,
+              likesCount: p.likesCount,
+              commentsCount: p.commentsCount,
+              sharesCount: p.sharesCount,
+              avgWatchTimeMs: p.avgWatchTimeMs,
+              totalWatchTimeMs: p.totalWatchTimeMs,
             });
-            parseVideoMetrics(viFallback.data?.data || []);
-            hasDeepInsights = true;
-          } catch {
-            // Keep basic views/likes/comments fetched from feed edge
+            postsSynced++;
+            totalViewsFromPostsToday += p.viewsCount;
           }
-        }
-      }
-
-      if (p.viewsCount > 0 || p.likesCount > 0 || p.publishedAt) {
-        await this.upsertPostSnapshot({
-          socialAccountId: account.id,
-          publishingTaskId: p.publishingTaskId,
-          platform: Platform.FACEBOOK,
-          externalPostId: p.externalPostId,
-          externalPostUrl: p.externalPostUrl,
-          mediaType: p.mediaType,
-          title: p.title,
-          publishedAt: p.publishedAt,
-          viewsCount: p.viewsCount,
-          reachCount: p.reachCount,
-          likesCount: p.likesCount,
-          commentsCount: p.commentsCount,
-          sharesCount: p.sharesCount,
-          avgWatchTimeMs: p.avgWatchTimeMs,
-          totalWatchTimeMs: p.totalWatchTimeMs,
-        });
-        postsSynced++;
-        totalViewsFromPostsToday += p.viewsCount;
-      }
+        }),
+      );
     }
 
     const dailyDates = Object.keys(dailyMap).sort();
@@ -613,6 +633,7 @@ export class InsightsService {
     const sinceSec = untilSec - days * 86400;
 
     let hasDeepInsights = false;
+    let missingThreadsInsights = false;
     let scopeWarning: string | null = null;
     let followersCount = 0;
     let totalViews = 0;
@@ -627,7 +648,7 @@ export class InsightsService {
           until: untilSec,
           access_token: token,
         },
-        timeout: 15000,
+        timeout: 10000,
       });
       for (const m of insRes.data?.data || []) {
         const mName = String(m?.name || '');
@@ -644,6 +665,7 @@ export class InsightsService {
       hasDeepInsights = true;
     } catch (err: any) {
       if (isPermissionError(err) || err?.response?.status === 400 || err?.response?.status === 403) {
+        missingThreadsInsights = true;
         scopeWarning = 'Thiếu quyền threads_manage_insights — kết nối lại Threads để xem Insights.';
       } else {
         this.logger.warn(`Threads user insights failed for ${account.accountName}: ${err?.message}`);
@@ -712,55 +734,66 @@ export class InsightsService {
     }
 
     let postsSynced = 0;
-    for (const p of Array.from(postMap.values()).slice(0, 25)) {
-      let viewsCount = 0;
-      let likesCount = 0;
-      let commentsCount = 0;
-      let repostsCount = 0;
-      let quotesCount = 0;
-      try {
-        const piRes = await axios.get(`https://graph.threads.net/v1.0/${p.externalPostId}/insights`, {
-          ...proxyCfg,
-          params: {
-            metric: 'views,likes,replies,reposts,quotes',
-            access_token: token,
-          },
-          timeout: 12000,
-        });
-        for (const m of piRes.data?.data || []) {
-          const val = toInt(m?.values?.[0]?.value ?? m?.total_value?.value);
-          if (m.name === 'views') viewsCount = val;
-          else if (m.name === 'likes') likesCount = val;
-          else if (m.name === 'replies') commentsCount = val;
-          else if (m.name === 'reposts') repostsCount = val;
-          else if (m.name === 'quotes') quotesCount = val;
-        }
-        hasDeepInsights = true;
-      } catch (err: any) {
-        if (!scopeWarning && isPermissionError(err)) {
-          scopeWarning = 'Thiếu quyền threads_manage_insights — kết nối lại Threads để xem Insights.';
-        }
-      }
+    const threadsEntries = Array.from(postMap.values()).slice(0, 25);
+    for (let i = 0; i < threadsEntries.length; i += 5) {
+      const batch = threadsEntries.slice(i, i + 5);
+      await Promise.all(
+        batch.map(async (p) => {
+          let viewsCount = 0;
+          let likesCount = 0;
+          let commentsCount = 0;
+          let repostsCount = 0;
+          let quotesCount = 0;
+          if (!missingThreadsInsights) {
+            try {
+              const piRes = await axios.get(`https://graph.threads.net/v1.0/${p.externalPostId}/insights`, {
+                ...proxyCfg,
+                params: {
+                  metric: 'views,likes,replies,reposts,quotes',
+                  access_token: token,
+                },
+                timeout: 8000,
+              });
+              for (const m of piRes.data?.data || []) {
+                const val = toInt(m?.values?.[0]?.value ?? m?.total_value?.value);
+                if (m.name === 'views') viewsCount = val;
+                else if (m.name === 'likes') likesCount = val;
+                else if (m.name === 'replies') commentsCount = val;
+                else if (m.name === 'reposts') repostsCount = val;
+                else if (m.name === 'quotes') quotesCount = val;
+              }
+              hasDeepInsights = true;
+            } catch (err: any) {
+              if (isPermissionError(err) || err?.response?.status === 403) {
+                missingThreadsInsights = true;
+                if (!scopeWarning) {
+                  scopeWarning = 'Thiếu quyền threads_manage_insights — kết nối lại Threads để xem Insights.';
+                }
+              }
+            }
+          }
 
-      const sharesCount = repostsCount + quotesCount;
-      await this.upsertPostSnapshot({
-        socialAccountId: account.id,
-        publishingTaskId: p.publishingTaskId,
-        platform: Platform.THREADS,
-        externalPostId: p.externalPostId,
-        externalPostUrl: p.externalPostUrl,
-        mediaType: 'THREADS',
-        title: p.title,
-        publishedAt: p.publishedAt,
-        viewsCount,
-        reachCount: viewsCount,
-        likesCount,
-        commentsCount,
-        sharesCount,
-        repostsCount,
-        quotesCount,
-      });
-      postsSynced++;
+          const sharesCount = repostsCount + quotesCount;
+          await this.upsertPostSnapshot({
+            socialAccountId: account.id,
+            publishingTaskId: p.publishingTaskId,
+            platform: Platform.THREADS,
+            externalPostId: p.externalPostId,
+            externalPostUrl: p.externalPostUrl,
+            mediaType: 'THREADS',
+            title: p.title,
+            publishedAt: p.publishedAt,
+            viewsCount,
+            reachCount: viewsCount,
+            likesCount,
+            commentsCount,
+            sharesCount,
+            repostsCount,
+            quotesCount,
+          });
+          postsSynced++;
+        }),
+      );
     }
 
     await this.upsertAccountSnapshot({
@@ -952,9 +985,9 @@ export class InsightsService {
     const accounts = await this.prisma.socialAccount.findMany({ where });
     const results: SyncAccountResult[] = [];
 
-    // Run in batches of 2 concurrent sync workers
-    for (let i = 0; i < accounts.length; i += 2) {
-      const batch = accounts.slice(i, i + 2);
+    // Run in batches of 4 concurrent sync workers
+    for (let i = 0; i < accounts.length; i += 4) {
+      const batch = accounts.slice(i, i + 4);
       const batchRes = await Promise.all(
         batch.map(async (acc): Promise<SyncAccountResult> => {
           try {
@@ -990,18 +1023,20 @@ export class InsightsService {
     const syncedAccounts = results.filter((r) => r.ok).length;
     const failedAccounts = results.filter((r) => !r.ok).length;
     const totalPostsSynced = results.reduce((sum, r) => sum + (r.postsSynced || 0), 0);
-    const overview = await this.getOverview(userId, {
-      days,
-      platform: opts.platform,
-      accountId: opts.accountId,
-    });
+    const overview = opts.skipOverview
+      ? undefined
+      : await this.getOverview(userId, {
+          days,
+          platform: opts.platform,
+          accountId: opts.accountId,
+        });
 
     return {
       syncedAccounts,
       failedAccounts,
       totalPostsSynced,
       results,
-      overview,
+      ...(overview ? { overview } : {}),
     };
   }
 
