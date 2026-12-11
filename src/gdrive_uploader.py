@@ -715,9 +715,9 @@ def _drive_prefs_path(final_dir: Path) -> Path:
 def save_drive_prefs(final_dir: Path, prefs: Dict[str, Any]) -> Dict[str, Any]:
     path = _drive_prefs_path(final_dir)
     current = load_drive_prefs(final_dir)
-    retention = str(prefs.get("retention_mode", current.get("retention_mode", "keep_latest_5")) or "keep_latest_5").strip().lower()
+    retention = str(prefs.get("retention_mode", current.get("retention_mode", "keep_all")) or "keep_all").strip().lower()
     if retention not in ("immediate", "keep_latest_5", "keep_24h", "keep_all"):
-        retention = "keep_latest_5"
+        retention = "keep_all"
     merged = {
         "auto_upload": bool(prefs.get("auto_upload", current.get("auto_upload", False))),
         "delete_local": bool(prefs.get("delete_local", current.get("delete_local", False))) or retention == "immediate",
@@ -737,13 +737,13 @@ def save_drive_prefs(final_dir: Path, prefs: Dict[str, Any]) -> Dict[str, Any]:
 def load_drive_prefs(final_dir: Path) -> Dict[str, Any]:
     path = _drive_prefs_path(final_dir)
     if not path.is_file():
-        return {"auto_upload": False, "delete_local": False, "retention_mode": "keep_latest_5", "token": ""}
+        return {"auto_upload": False, "delete_local": False, "retention_mode": "keep_all", "token": ""}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            retention = str(data.get("retention_mode") or ("immediate" if data.get("delete_local") else "keep_latest_5")).strip().lower()
+            retention = str(data.get("retention_mode") or ("immediate" if data.get("delete_local") else "keep_all")).strip().lower()
             if retention not in ("immediate", "keep_latest_5", "keep_24h", "keep_all"):
-                retention = "keep_latest_5"
+                retention = "keep_all"
             return {
                 "auto_upload": bool(data.get("auto_upload", False)),
                 "delete_local": bool(data.get("delete_local", False)),
@@ -752,7 +752,7 @@ def load_drive_prefs(final_dir: Path) -> Dict[str, Any]:
             }
     except Exception:
         pass
-    return {"auto_upload": False, "delete_local": False, "retention_mode": "keep_latest_5", "token": ""}
+    return {"auto_upload": False, "delete_local": False, "retention_mode": "keep_all", "token": ""}
 
 
 def build_drive_auth_headers(final_dir: Path, auth_token: str = "") -> Dict[str, str]:
@@ -1276,7 +1276,7 @@ def maybe_auto_upload_rendered_video(
     try:
         if log_fn:
             log_fn(f"☁️ Đang tự động đẩy {file_name} lên Google Drive...")
-        retention_mode = prefs.get("retention_mode", "keep_latest_5")
+        retention_mode = prefs.get("retention_mode", "keep_all")
         delete_now = bool(prefs.get("delete_local")) or retention_mode == "immediate"
         res = upload_studio_video_to_drive(
             file_name=file_name,

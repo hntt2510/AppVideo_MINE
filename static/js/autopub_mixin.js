@@ -154,7 +154,7 @@
           },
           autoUploadDrive: false,
           deleteLocalAfterDrive: false,
-          driveRetentionMode: 'keep_latest_5',
+          driveRetentionMode: 'keep_all',
 
           // Media Library
           mediaItems: [],
@@ -588,10 +588,6 @@
           if (st) {
             this.autopub.gdriveStatus = Object.assign({}, this.autopub.gdriveStatus, st);
             this.autopub._gdriveCheckedAt = Date.now();
-            if (st.connected && localStorage.getItem('autopub_auto_upload_set') === null) {
-              this.autopub.autoUploadDrive = true;
-              await this.apSaveLocalDrivePrefs();
-            }
           }
         } catch (e) {
           this.autopub.gdriveStatus.connected = false;
@@ -635,7 +631,7 @@
           const d = await r.json();
           this.autopub.autoUploadDrive = Boolean(d.auto_upload);
           this.autopub.deleteLocalAfterDrive = Boolean(d.delete_local);
-          this.autopub.driveRetentionMode = d.retention_mode || (d.delete_local ? 'immediate' : 'keep_latest_5');
+          this.autopub.driveRetentionMode = d.retention_mode || (d.delete_local ? 'immediate' : 'keep_all');
           this.autopub._localPrefsLoaded = true;
           if (this.autopub.token && !d.has_token) {
             await this.apSaveLocalDrivePrefs();
@@ -653,7 +649,7 @@
             body: JSON.stringify({
               auto_upload: Boolean(this.autopub.autoUploadDrive),
               delete_local: Boolean(this.autopub.deleteLocalAfterDrive || this.autopub.driveRetentionMode === 'immediate'),
-              retention_mode: this.autopub.driveRetentionMode || 'keep_latest_5',
+              retention_mode: this.autopub.driveRetentionMode || 'keep_all',
               token: this.autopub.token || ''
             })
           });
