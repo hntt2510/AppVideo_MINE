@@ -1,3 +1,11 @@
+# 🎬 App_Video Studio (Threads & Reup Video Automation Studio)
+
+> [!TIP]
+> **📘 Tài liệu Master Hướng Dẫn Sử Dụng Toàn Diện (Setup → Keys/Drive → Reup V5 → Threads → AutoPub → SOP):**
+> Xem chi tiết từ A–Z tại 👉 **[docs/HUONG_DAN_SU_DUNG_TOAN_DIEN.md](docs/HUONG_DAN_SU_DUNG_TOAN_DIEN.md)**
+
+---
+
 # 🎬 Threads Video Automation Studio 2.3 (AI Director & Viral TikTok Engine)
 
 Hệ thống tự động hóa sản xuất video ngắn chuẩn **TikTok / YouTube Shorts / Instagram Reels (1080x1920 60 FPS)** từ bài đăng mạng xã hội Threads, tích hợp trí tuệ nhân tạo **Google Gemini AI (gemini-3.5-flash)**, **Bộ Đạo Diễn Cảm Xúc Đa Tầng**, **Cutaway Gag Chớp Nhoáng Chuẩn TikTok**, **Hội Thoại Đối Đáp Đa Chiều (Thread War)** và **Quy trình 1-Click tự động từ A-Z**.
