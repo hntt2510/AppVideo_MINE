@@ -62,6 +62,7 @@ class CreatorReupStore:
         self._lock = threading.RLock()
         self._in_memory = _should_use_supabase_memory(explicit_dir)
         self._mem_conn: Optional[sqlite3.Connection] = None
+        self._hydrated_workspace: Optional[str] = None
 
         if self._in_memory:
             self.db_path = ":memory:"
@@ -115,13 +116,37 @@ class CreatorReupStore:
             self._mem_conn.deserialize(raw)
             self._mem_conn.row_factory = sqlite3.Row
             self._mem_conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            import supabase_store
+            self._hydrated_workspace = str((supabase_store.get_supabase_config() or {}).get("workspace") or "default")
+        except Exception:
+            self._hydrated_workspace = "default"
 
-    def rehydrate_from_supabase(self) -> None:
-        """Switch to / refresh in-memory SQLite snapshot from the currently active Supabase workspace."""
+    def rehydrate_from_supabase(self, force: bool = False) -> None:
+        """Switch to / refresh in-memory SQLite snapshot from the currently active Supabase workspace.
+
+        Never drops an existing in-memory DB while queued/running jobs exist, and skips redundant
+        rehydration when already connected to the same Supabase workspace (unless `force=True`).
+        """
         with self._lock:
             if not _should_use_supabase_memory(None):
                 return
             if self._mem_conn is not None:
+                try:
+                    row = self._mem_conn.execute(
+                        "SELECT COUNT(*) FROM creator_reup_jobs WHERE status IN ('queued', 'running')"
+                    ).fetchone()
+                    if row and int(row[0] or 0) > 0:
+                        return
+                except Exception:
+                    pass
+                try:
+                    import supabase_store
+                    target_ws = str((supabase_store.get_supabase_config() or {}).get("workspace") or "default")
+                except Exception:
+                    target_ws = "default"
+                if not force and self._in_memory and self._hydrated_workspace == target_ws:
+                    return
                 try:
                     self._mem_conn.close()
                 except Exception:

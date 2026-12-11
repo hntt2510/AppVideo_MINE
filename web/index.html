@@ -125,7 +125,7 @@
         <i class="fa-solid fa-cloud-arrow-down datta-nav-icon"></i>
         <span class="datta-nav-label">Tạo Job &amp; Crawl Nguồn</span>
       </button>
-      <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs();" :class="['datta-nav-item', currentTab === 'reup_editor' ? 'active' : '']">
+      <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs(); startReupPolling();" :class="['datta-nav-item', currentTab === 'reup_editor' ? 'active' : '']">
         <i class="fa-solid fa-scissors datta-nav-icon"></i>
         <span class="datta-nav-label">Biên tập &amp; Hàng đợi Reup</span>
         <span v-if="reupJobs.length" class="datta-nav-badge">{{ reupJobs.length }}</span>
@@ -188,7 +188,7 @@
             class="w-9 h-9 rounded-lg border border-slate-300/60 flex items-center justify-center hover:bg-slate-100/60 cursor-pointer">
             <i :class="uiDarkMode ? 'fa-solid fa-sun text-amber-400' : 'fa-solid fa-moon text-slate-600'"></i>
           </button>
-          <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs();" title="Hàng đợi Reup"
+          <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs(); startReupPolling();" title="Hàng đợi Reup"
             class="relative w-9 h-9 rounded-lg border border-slate-300/60 flex items-center justify-center hover:bg-slate-100/60 cursor-pointer">
             <i class="fa-regular fa-bell"></i>
             <span v-if="reupJobs.length" class="absolute -top-1 -right-1 w-4 h-4 rounded-full text-[10px] font-bold flex items-center justify-center datta-btn-teal">{{ reupJobs.length }}</span>
@@ -289,7 +289,7 @@
                 <div class="font-bold truncate">{{ t.title }}</div>
                 <div class="text-[11px] opacity-70">{{ t.kind }} • {{ t.status }} • {{ t.progress || 0 }}%</div>
               </div>
-              <button type="button" @click="currentTab = t.target_tab || 'reup_editor'; (t.target_tab === 'reup_editor') && loadReupJobs();"
+              <button type="button" @click="currentTab = t.target_tab || 'reup_editor'; (t.target_tab === 'reup_editor') && (loadReupJobs(), startReupPolling());"
                 class="px-2.5 py-1 rounded border text-[11px] shrink-0 cursor-pointer">Xem</button>
             </div>
           </div>
@@ -9871,7 +9871,7 @@
             const res = await fetch('/api/storage/cleanup', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ retention_mode: (this.autopub && this.autopub.driveRetentionMode) || 'keep_latest_5' })
+              body: JSON.stringify({ retention_mode: (this.autopub && this.autopub.driveRetentionMode) || 'keep_all' })
             });
             const data = await res.json();
             if (data && data.success) {
@@ -15035,12 +15035,14 @@
                 if (updated) {
                   const prevSt = String(this.selectedReupJob.status || '');
                   const nextSt = String(updated.status || '');
+                  const freshLogs = Array.isArray(updated.logs) ? updated.logs.slice() : [];
                   if (this.isMaskDragging || this.reupMaskDirty || (this.reupSegmentsDirty && prevSt === nextSt)) {
                     this.selectedReupJob.status = updated.status;
                     this.selectedReupJob.step = updated.step;
-                    this.selectedReupJob.logs = updated.logs;
+                    this.selectedReupJob.logs = freshLogs;
                     this.selectedReupJob.message = updated.message;
                     this.selectedReupJob.progress = updated.progress;
+                    this.selectedReupJob.error = updated.error || '';
                     if (updated.output_filename) this.selectedReupJob.output_filename = updated.output_filename;
                     if (updated.drive_url) this.selectedReupJob.drive_url = updated.drive_url;
                     if (updated.drive_folder_url) this.selectedReupJob.drive_folder_url = updated.drive_folder_url;
@@ -15049,7 +15051,7 @@
                     if (updated.drive_file_id) this.selectedReupJob.drive_file_id = updated.drive_file_id;
                     if (updated.drive_folder_id) this.selectedReupJob.drive_folder_id = updated.drive_folder_id;
                   } else {
-                    this.selectedReupJob = updated;
+                    this.selectedReupJob = { ...updated, logs: freshLogs };
                     if (prevSt !== nextSt && nextSt === 'ready_for_edit') {
                       this.reupSegmentsDirty = false;
                       this.reupMaskDirty = false;
@@ -15063,6 +15065,10 @@
                 this.selectedReupJob = data.jobs[0];
                 this.reupSegmentsDirty = false;
               }
+              const hasActiveReup = (data.jobs || []).some(j => ['queued', 'preparing', 'rendering'].includes(String(j.status || '').toLowerCase()));
+              if ((hasActiveReup || this.currentTab === 'reup_editor') && !this.reupPollTimer) {
+                this.startReupPolling();
+              }
             }
           } catch (e) {}
         },
@@ -15074,6 +15080,9 @@
               this.selectedReupJob = data.job;
               this.reupSegmentsDirty = false;
               this.reupPreviewBust = Date.now();
+              if (['queued', 'preparing', 'rendering'].includes(String(data.job.status || '').toLowerCase()) && !this.reupPollTimer) {
+                this.startReupPolling();
+              }
             }
           } catch (e) {}
         },

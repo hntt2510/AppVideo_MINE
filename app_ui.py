@@ -720,7 +720,7 @@ HTML_TEMPLATE = """
         <i class="fa-solid fa-cloud-arrow-down datta-nav-icon"></i>
         <span class="datta-nav-label">Tạo Job &amp; Crawl Nguồn</span>
       </button>
-      <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs();" :class="['datta-nav-item', currentTab === 'reup_editor' ? 'active' : '']">
+      <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs(); startReupPolling();" :class="['datta-nav-item', currentTab === 'reup_editor' ? 'active' : '']">
         <i class="fa-solid fa-scissors datta-nav-icon"></i>
         <span class="datta-nav-label">Biên tập &amp; Hàng đợi Reup</span>
         <span v-if="reupJobs.length" class="datta-nav-badge">{{ reupJobs.length }}</span>
@@ -783,7 +783,7 @@ HTML_TEMPLATE = """
             class="w-9 h-9 rounded-lg border border-slate-300/60 flex items-center justify-center hover:bg-slate-100/60 cursor-pointer">
             <i :class="uiDarkMode ? 'fa-solid fa-sun text-amber-400' : 'fa-solid fa-moon text-slate-600'"></i>
           </button>
-          <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs();" title="Hàng đợi Reup"
+          <button type="button" @click="currentTab = 'reup_editor'; loadReupJobs(); startReupPolling();" title="Hàng đợi Reup"
             class="relative w-9 h-9 rounded-lg border border-slate-300/60 flex items-center justify-center hover:bg-slate-100/60 cursor-pointer">
             <i class="fa-regular fa-bell"></i>
             <span v-if="reupJobs.length" class="absolute -top-1 -right-1 w-4 h-4 rounded-full text-[10px] font-bold flex items-center justify-center datta-btn-teal">{{ reupJobs.length }}</span>
@@ -884,7 +884,7 @@ HTML_TEMPLATE = """
                 <div class="font-bold truncate">{{ t.title }}</div>
                 <div class="text-[11px] opacity-70">{{ t.kind }} • {{ t.status }} • {{ t.progress || 0 }}%</div>
               </div>
-              <button type="button" @click="currentTab = t.target_tab || 'reup_editor'; (t.target_tab === 'reup_editor') && loadReupJobs();"
+              <button type="button" @click="currentTab = t.target_tab || 'reup_editor'; (t.target_tab === 'reup_editor') && (loadReupJobs(), startReupPolling());"
                 class="px-2.5 py-1 rounded border text-[11px] shrink-0 cursor-pointer">Xem</button>
             </div>
           </div>
@@ -10466,7 +10466,7 @@ HTML_TEMPLATE = """
             const res = await fetch('/api/storage/cleanup', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ retention_mode: (this.autopub && this.autopub.driveRetentionMode) || 'keep_latest_5' })
+              body: JSON.stringify({ retention_mode: (this.autopub && this.autopub.driveRetentionMode) || 'keep_all' })
             });
             const data = await res.json();
             if (data && data.success) {
@@ -15630,12 +15630,14 @@ HTML_TEMPLATE = """
                 if (updated) {
                   const prevSt = String(this.selectedReupJob.status || '');
                   const nextSt = String(updated.status || '');
+                  const freshLogs = Array.isArray(updated.logs) ? updated.logs.slice() : [];
                   if (this.isMaskDragging || this.reupMaskDirty || (this.reupSegmentsDirty && prevSt === nextSt)) {
                     this.selectedReupJob.status = updated.status;
                     this.selectedReupJob.step = updated.step;
-                    this.selectedReupJob.logs = updated.logs;
+                    this.selectedReupJob.logs = freshLogs;
                     this.selectedReupJob.message = updated.message;
                     this.selectedReupJob.progress = updated.progress;
+                    this.selectedReupJob.error = updated.error || '';
                     if (updated.output_filename) this.selectedReupJob.output_filename = updated.output_filename;
                     if (updated.drive_url) this.selectedReupJob.drive_url = updated.drive_url;
                     if (updated.drive_folder_url) this.selectedReupJob.drive_folder_url = updated.drive_folder_url;
@@ -15644,7 +15646,7 @@ HTML_TEMPLATE = """
                     if (updated.drive_file_id) this.selectedReupJob.drive_file_id = updated.drive_file_id;
                     if (updated.drive_folder_id) this.selectedReupJob.drive_folder_id = updated.drive_folder_id;
                   } else {
-                    this.selectedReupJob = updated;
+                    this.selectedReupJob = { ...updated, logs: freshLogs };
                     if (prevSt !== nextSt && nextSt === 'ready_for_edit') {
                       this.reupSegmentsDirty = false;
                       this.reupMaskDirty = false;
@@ -15658,6 +15660,10 @@ HTML_TEMPLATE = """
                 this.selectedReupJob = data.jobs[0];
                 this.reupSegmentsDirty = false;
               }
+              const hasActiveReup = (data.jobs || []).some(j => ['queued', 'preparing', 'rendering'].includes(String(j.status || '').toLowerCase()));
+              if ((hasActiveReup || this.currentTab === 'reup_editor') && !this.reupPollTimer) {
+                this.startReupPolling();
+              }
             }
           } catch (e) {}
         },
@@ -15669,6 +15675,9 @@ HTML_TEMPLATE = """
               this.selectedReupJob = data.job;
               this.reupSegmentsDirty = false;
               this.reupPreviewBust = Date.now();
+              if (['queued', 'preparing', 'rendering'].includes(String(data.job.status || '').toLowerCase()) && !this.reupPollTimer) {
+                this.startReupPolling();
+              }
             }
           } catch (e) {}
         },
@@ -18341,7 +18350,7 @@ def api_storage_cleanup():
         body = request.get_json(silent=True) or {}
         final_dir = Path(OUTPUT_DIR) / "final"
         prefs = load_drive_prefs(final_dir)
-        mode = str(body.get("retention_mode") or prefs.get("retention_mode") or "keep_latest_5").strip().lower()
+        mode = str(body.get("retention_mode") or prefs.get("retention_mode") or "keep_all").strip().lower()
         max_temp_hours = float(body.get("temp_max_age_hours", 24.0))
         mp4_res = storage_cleaner.cleanup_uploaded_local_mp4s(final_dir, retention_mode=mode)
         tmp_res = storage_cleaner.cleanup_temp_render_files(Path(OUTPUT_DIR), max_age_hours=max_temp_hours)
@@ -20908,6 +20917,7 @@ def api_creator_reup_run_selected():
         reup_mod = load_mod("reup_pipeline", "reup_pipeline.py")
         import reup_settings as rs_mod
         import reup_studio
+        from creator_reup.storage import verify_local_mp4_output
 
         def _append_sj_log(msg, progress=None, step_msg=None):
             try:
@@ -20920,9 +20930,12 @@ def api_creator_reup_run_selected():
             _mirror_studio_job(job_id, {"status": "preparing", "step": "downloading", "progress": 15, "message": "Đang tải & xử lý video Reup..."})
             ok_start, _started_job, pre_err = store.reverify_and_start_job(job_id)
             if not ok_start:
-                _append_sj_log(f"⛔ Bị chặn trước khi chạy: {pre_err}", progress=0, step_msg=f"Bị chặn: {pre_err}")
-                _mirror_studio_job(job_id, {"status": "failed", "step": "blocked", "error": pre_err, "message": f"Bị chặn: {pre_err}"})
-                return
+                if pre_err == "job_not_found" and job.get("source_url"):
+                    _append_sj_log("⚠️ Bản ghi DB tạm không thấy (do đồng bộ) — vẫn tiếp tục render trực tiếp.", progress=16, step_msg="Đang tải & xử lý video Reup...")
+                else:
+                    _append_sj_log(f"⛔ Bị chặn trước khi chạy: {pre_err}", progress=0, step_msg=f"Bị chặn: {pre_err}")
+                    _mirror_studio_job(job_id, {"status": "failed", "step": "blocked", "error": pre_err, "message": f"Bị chặn: {pre_err}"})
+                    return
 
             merged_rs = dict(pinfo.get("effective_settings") or rs_mod.merge_with_defaults({**rs_mod.load_profile_reup_settings(pslug), **body_rs, **explicit_body_cfg}))
             job_work_dir = os.path.join(getattr(reup_mod, "REUP_WORK_DIR", os.path.join(BASE_DIR, "output", "reup_work")), sj_id)
@@ -20972,6 +20985,7 @@ def api_creator_reup_run_selected():
             except Exception:
                 pass
 
+            mp4_ok, mp4_err = verify_local_mp4_output(out_path)
             updated_job = store.update_reup_job_status(
                 job_id,
                 status="completed",
@@ -20979,7 +20993,7 @@ def api_creator_reup_run_selected():
                 output_path=out_path,
                 caption=res.get("caption", ""),
             )
-            if updated_job and updated_job["status"] == "completed":
+            if (updated_job and updated_job["status"] == "completed") or (updated_job is None and mp4_ok):
                 _auto_push_rendered_to_drive(
                     out_path or vid_fname,
                     video_type="reup_douyin",
@@ -21012,7 +21026,7 @@ def api_creator_reup_run_selected():
                     "error": "",
                 })
             else:
-                err_msg = (updated_job or {}).get("error_message") or "MP4 output verification failed"
+                err_msg = (updated_job or {}).get("error_message") or (f"MP4 output verification failed: {mp4_err}" if not mp4_ok else "MP4 output verification failed")
                 _append_sj_log(f"❌ Lỗi xuất MP4: {err_msg}", step_msg=err_msg)
                 _mirror_studio_job(job_id, {"status": "failed", "step": "render_failed", "error": err_msg, "message": err_msg})
         except Exception as exc:
