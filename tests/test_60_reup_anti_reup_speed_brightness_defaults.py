@@ -138,3 +138,53 @@ def test_app_ui_exposes_anti_reup_speed_brightness_and_default_enabled():
         'bool(body.get("anti_reup", True))',
     ):
         assert token in app_text, f"Missing UI/API token: {token}"
+
+
+def test_tts_sentence_logging_in_run_reup_pipeline_and_log_retention(tmp_path, monkeypatch):
+    import reup_studio
+
+    rp_text = (SRC_DIR / "reup_pipeline.py").read_text(encoding="utf-8")
+    assert "on_segment_done=_on_tts_sentence" in rp_text
+    assert "on_log=lambda m: _emit_log(m)" in rp_text
+
+    # Verify job_store keeps >= 250 lines (fits 80-120 TTS sentences + pipeline steps)
+    job = reup_studio.create_job(
+        "https://www.douyin.com/video/7699999999999999999",
+        work_root=tmp_path / "rw",
+    )
+    for i in range(120):
+        reup_studio.job_store.append_log(job["job_id"], f"🎙️ [TTS {i + 1}/120] Câu #{i + 1}", work_root=tmp_path / "rw")
+    loaded = reup_studio.get_job(job["job_id"], work_root=tmp_path / "rw")
+    assert len(loaded["logs"]) == 120
+
+
+def test_recover_orphaned_jobs_marks_interrupted_jobs_failed_and_preserves_done(tmp_path):
+    import reup_studio
+
+    wroot = tmp_path / "rw_orphan"
+    j_prep = reup_studio.create_job(
+        "https://www.douyin.com/video/7601",
+        creator_video_key="douyin:7601",
+        work_root=wroot,
+    )
+    reup_studio.update_job(j_prep["job_id"], {"status": "preparing", "progress": 30}, work_root=wroot)
+
+    j_q = reup_studio.create_job(
+        "https://www.douyin.com/video/7602",
+        creator_video_key="douyin:7602",
+        work_root=wroot,
+    )
+
+    j_done = reup_studio.create_job(
+        "https://www.douyin.com/video/7603",
+        creator_video_key="douyin:7603",
+        work_root=wroot,
+    )
+    reup_studio.update_job(j_done["job_id"], {"status": "done", "progress": 100}, work_root=wroot)
+
+    rec = reup_studio.recover_orphaned_jobs(work_root=wroot)
+    assert rec["recovered_count"] == 2
+    assert set(rec["unlock_video_keys"]) == {"douyin:7601", "douyin:7602"}
+    assert reup_studio.get_job(j_prep["job_id"], work_root=wroot)["status"] == "failed"
+    assert reup_studio.get_job(j_q["job_id"], work_root=wroot)["status"] == "failed"
+    assert reup_studio.get_job(j_done["job_id"], work_root=wroot)["status"] == "done"

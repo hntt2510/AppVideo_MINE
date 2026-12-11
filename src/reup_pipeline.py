@@ -1987,6 +1987,7 @@ def synthesize_reup_tts(
     auto_fit_speed: bool = True,
     max_fit_speed: float = 1.35,
     on_segment_done: Optional[Callable[[int, int, int, str, float], None]] = None,
+    on_log: Optional[Callable[[str], None]] = None,
 ) -> List[Dict]:
     """Tổng hợp giọng đọc (CapCut/VieNeu/Edge-TTS/OmniVoice) chuẩn Gen Z VN cho từng phân đoạn Reup."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2036,23 +2037,48 @@ def synthesize_reup_tts(
             except Exception:
                 pass
 
+    def _emit_tts_warn(msg: str) -> None:
+        default_tracker.log(msg, level="WARN")
+        if on_log:
+            try:
+                on_log(msg)
+            except Exception:
+                pass
+
     total = len(valid_items)
     done_cnt = 0
     failed_items: List[Tuple[int, Dict, str, str, str]] = []
     if use_parallel and len(valid_items) > 1:
         max_w = min(2, len(valid_items))
-        with ThreadPoolExecutor(max_workers=max_w) as ex:
+        completed_ids = set()
+        ex = ThreadPoolExecutor(max_workers=max_w)
+        try:
             future_map = {ex.submit(_synth_one, it): it for it in valid_items}
-            for fut in as_completed(future_map):
-                it = future_map[fut]
-                try:
-                    seg_idx, _seg, text, _mp3, _wav, elapsed = fut.result()
-                    done_cnt += 1
-                    _emit_tts_log(done_cnt, total, seg_idx, text, elapsed)
-                except Exception as exc:
-                    if "PipelineCancelledError" in type(exc).__name__:
-                        raise
-                    failed_items.append(it)
+            try:
+                for fut in as_completed(future_map, timeout=max(90.0, total * 8.0)):
+                    it = future_map[fut]
+                    try:
+                        seg_idx, _seg, text, _mp3, _wav, elapsed = fut.result(timeout=45.0)
+                        completed_ids.add(it[0])
+                        done_cnt += 1
+                        _emit_tts_log(done_cnt, total, seg_idx, text, elapsed)
+                    except Exception as exc:
+                        if "PipelineCancelledError" in type(exc).__name__:
+                            raise
+                        _emit_tts_warn(f"⚠️ [TTS] Câu #{it[0]} tạm lỗi ({str(exc)[:80]}), chuyển sang lượt phục hồi...")
+                        completed_ids.add(it[0])
+                        failed_items.append(it)
+            except TimeoutError:
+                pending_cnt = 0
+                for fut, it in future_map.items():
+                    if it[0] not in completed_ids:
+                        fut.cancel()
+                        failed_items.append(it)
+                        pending_cnt += 1
+                if pending_cnt:
+                    _emit_tts_warn(f"⚠️ [TTS] Pool đọc bị quá thời gian chờ ở {pending_cnt} câu cuối, chuyển sang lượt phục hồi tuần tự...")
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
     else:
         for it in valid_items:
             try:
@@ -2062,14 +2088,19 @@ def synthesize_reup_tts(
             except Exception as exc:
                 if "PipelineCancelledError" in type(exc).__name__:
                     raise
+                _emit_tts_warn(f"⚠️ [TTS] Câu #{it[0]} tạm lỗi ({str(exc)[:80]}), chuyển sang lượt phục hồi...")
                 failed_items.append(it)
 
     if failed_items:
-        default_tracker.log(f"⚠️ {len(failed_items)} câu TTS bị nghẽn tạm thời, đang chạy lượt phục hồi tuần tự...", level="WARN")
+        _emit_tts_warn(f"⚠️ {len(failed_items)} câu TTS bị nghẽn tạm thời, đang chạy lượt phục hồi tuần tự...")
         time.sleep(1.5)
         for it in failed_items:
             default_tracker.check_cancelled()
-            seg_idx, _seg, text, _mp3, _wav, elapsed = _synth_one(it)
+            try:
+                seg_idx, _seg, text, _mp3, _wav, elapsed = _synth_one(it)
+            except Exception as retry_exc:
+                _emit_tts_warn(f"❌ [TTS] Câu #{it[0]} vẫn lỗi ở lượt phục hồi: {retry_exc}")
+                raise
             done_cnt += 1
             _emit_tts_log(done_cnt, total, seg_idx, text, elapsed)
             time.sleep(0.25)
@@ -3634,6 +3665,16 @@ def run_reup_pipeline(
 
     default_tracker.start_step("tts", f"Đang lồng tiếng ({voice}) cho {len(segments_for_tts)} câu...", percent=48)
     _emit_log(f"🎙️ [TTS] Lồng tiếng giọng `{voice}` cho {len(segments_for_tts)} câu (speed={eff_speed:.2f}x)...", progress=50, step_msg=f"Đang đọc TTS {len(segments_for_tts)} câu...")
+
+    def _on_tts_sentence(done_cnt: int, total_cnt: int, seg_idx: int, text: str, elapsed: float) -> None:
+        preview = (text[:48] + "…") if len(text) > 48 else text
+        pct = 50 + int((done_cnt / max(1, total_cnt)) * 14)
+        _emit_log(
+            f'🎙️ [TTS {done_cnt}/{total_cnt}] Xong câu #{seg_idx} ({elapsed:.1f}s): "{preview}"',
+            progress=pct,
+            step_msg=f"Đang đọc TTS {done_cnt}/{total_cnt} câu...",
+        )
+
     enriched_segs = synthesize_reup_tts(
         segments_for_tts,
         work_dir,
@@ -3641,6 +3682,8 @@ def run_reup_pipeline(
         rate=rate,
         auto_fit_speed=bool(cfg.get("auto_fit_speed", True)),
         max_fit_speed=float(cfg.get("max_fit_speed", 1.6)),
+        on_segment_done=_on_tts_sentence,
+        on_log=lambda m: _emit_log(m),
     )
     if not enriched_segs:
         raise RuntimeError("Không tạo được đoạn giọng đọc nào từ kịch bản Reup.")

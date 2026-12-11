@@ -641,6 +641,7 @@ def run_render_stage(
             auto_fit_speed=bool(cfg.get("auto_fit_speed", True)),
             max_fit_speed=float(cfg.get("max_fit_speed", 1.6)),
             on_segment_done=_on_tts_sentence,
+            on_log=lambda m: job_store.append_log(job_id, m, work_root=work_root),
         )
         if not enriched_segs:
             raise RuntimeError("Không có câu thoại hợp lệ để tạo TTS.")
@@ -1063,6 +1064,47 @@ def retry_job(
     }
 
 
+def recover_orphaned_jobs(*, work_root: Optional[str] = None) -> Dict[str, Any]:
+    """Mark any queued/preparing/rendering jobs left over from a previous server process as failed."""
+    recovered_ids: List[str] = []
+    unlock_vks: List[str] = []
+    cr_job_ids: List[str] = []
+    for job in job_store.list_jobs(limit=500, work_root=work_root):
+        st = str(job.get("status") or "").strip().lower()
+        if st not in ("queued", "preparing", "rendering"):
+            continue
+        jid = str(job.get("job_id") or "").strip()
+        if not jid:
+            continue
+        job_store.update_job(
+            jid,
+            {
+                "status": "failed",
+                "step": "interrupted_restart",
+                "error": "Tiến trình bị ngắt do khởi động lại server (bấm 🔄 để chạy lại).",
+                "message": "⚠️ Bị ngắt khi khởi động lại app — bấm 🔄 để chạy lại.",
+            },
+            work_root=work_root,
+        )
+        job_store.append_log(
+            jid,
+            "⚠️ [Startup Recovery] Job bị ngắt ngang khi server khởi động lại — bấm 🔄 (hoặc Chọn tất cả → Chạy lại) để tiếp tục.",
+            work_root=work_root,
+        )
+        recovered_ids.append(jid)
+        cvk = str(job.get("creator_video_key") or "").strip()
+        if cvk:
+            unlock_vks.append(cvk)
+        if jid.startswith("reup_crjob_"):
+            cr_job_ids.append(jid[len("reup_"):])
+    return {
+        "recovered_count": len(recovered_ids),
+        "recovered_ids": recovered_ids,
+        "unlock_video_keys": list(dict.fromkeys(unlock_vks)),
+        "cr_job_ids": list(dict.fromkeys(cr_job_ids)),
+    }
+
+
 def _dedupe_ids(job_ids: List[str]) -> List[str]:
     seen = set()
     out: List[str] = []
@@ -1355,6 +1397,47 @@ def retry_job(
         "job_id": job_id,
         "mode": mode,
         "job": updated_job,
+    }
+
+
+def recover_orphaned_jobs(*, work_root: Optional[str] = None) -> Dict[str, Any]:
+    """Mark any queued/preparing/rendering jobs left over from a previous server process as failed."""
+    recovered_ids: List[str] = []
+    unlock_vks: List[str] = []
+    cr_job_ids: List[str] = []
+    for job in job_store.list_jobs(limit=500, work_root=work_root):
+        st = str(job.get("status") or "").strip().lower()
+        if st not in ("queued", "preparing", "rendering"):
+            continue
+        jid = str(job.get("job_id") or "").strip()
+        if not jid:
+            continue
+        job_store.update_job(
+            jid,
+            {
+                "status": "failed",
+                "step": "interrupted_restart",
+                "error": "Tiến trình bị ngắt do khởi động lại server (bấm 🔄 để chạy lại).",
+                "message": "⚠️ Bị ngắt khi khởi động lại app — bấm 🔄 để chạy lại.",
+            },
+            work_root=work_root,
+        )
+        job_store.append_log(
+            jid,
+            "⚠️ [Startup Recovery] Job bị ngắt ngang khi server khởi động lại — bấm 🔄 (hoặc Chọn tất cả → Chạy lại) để tiếp tục.",
+            work_root=work_root,
+        )
+        recovered_ids.append(jid)
+        cvk = str(job.get("creator_video_key") or "").strip()
+        if cvk:
+            unlock_vks.append(cvk)
+        if jid.startswith("reup_crjob_"):
+            cr_job_ids.append(jid[len("reup_"):])
+    return {
+        "recovered_count": len(recovered_ids),
+        "recovered_ids": recovered_ids,
+        "unlock_video_keys": list(dict.fromkeys(unlock_vks)),
+        "cr_job_ids": list(dict.fromkeys(cr_job_ids)),
     }
 
 

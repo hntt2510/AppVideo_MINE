@@ -21837,6 +21837,19 @@ def start_studio(port=5000, auto_open=True):
         creator_rt = get_creator_reup_runtime()
         creator_rt["sync_service"].start(sync_on_startup=False)
         try:
+            import reup_studio
+            rec = reup_studio.recover_orphaned_jobs()
+            if rec.get("recovered_count"):
+                print(f"🧹 [Startup Recovery] Đã chuyển {rec['recovered_count']} Job Reup bị ngắt ngang về Lỗi (sẵn sàng chạy lại).")
+                if rec.get("unlock_video_keys") or rec.get("cr_job_ids"):
+                    creator_rt["store"].unlock_and_cancel_jobs_by_video_keys(
+                        rec.get("unlock_video_keys") or [],
+                        job_ids=rec.get("cr_job_ids") or [],
+                        reason="Tiến trình bị ngắt khi khởi động lại server.",
+                    )
+        except Exception:
+            pass
+        try:
             import drive_sync_orchestrator
             if rt["client"].get_public_config_summary().get("token_configured"):
                 cfg = drive_sync_orchestrator.load_drive_sync_config()

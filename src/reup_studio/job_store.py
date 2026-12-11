@@ -224,6 +224,9 @@ def update_job(
     return job
 
 
+_LAST_SB_LOG_MIRROR: Dict[str, Tuple[float, int]] = {}
+
+
 def append_log(
     job_id: str,
     line: str,
@@ -232,11 +235,12 @@ def append_log(
     progress: Optional[int] = None,
     work_root: Optional[str | Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Append a timestamped log line to a Reup Studio job (keeps latest 150 lines)."""
+    """Append a timestamped log line to a Reup Studio job (keeps latest 300 lines)."""
     path = _job_json_path(job_id, work_root)
     txt = str(line or "").strip()
     if txt and not txt.startswith("["):
         txt = f"[{datetime.now().strftime('%H:%M:%S')}] {txt}"
+    should_sb_mirror = False
     with _store_lock:
         if not path.exists():
             return None
@@ -247,14 +251,21 @@ def append_log(
         logs = list(job.get("logs") or [])
         if txt:
             logs.append(txt)
-        job["logs"] = logs[-150:]
+        job["logs"] = logs[-300:]
         if message is not None:
             job["message"] = str(message)
         if progress is not None:
             job["progress"] = int(progress)
         job["updated_at"] = _utc_now()
         _atomic_write_json(path, job)
-    _sb_mirror_job(job, work_root)
+        now_m = time.monotonic()
+        cur_pct = int(job.get("progress") or 0)
+        last_ts, last_pct = _LAST_SB_LOG_MIRROR.get(job_id, (0.0, -99))
+        if (now_m - last_ts) >= 8.0 or abs(cur_pct - last_pct) >= 5:
+            _LAST_SB_LOG_MIRROR[job_id] = (now_m, cur_pct)
+            should_sb_mirror = True
+    if should_sb_mirror:
+        _sb_mirror_job(job, work_root)
     return job
 
 
