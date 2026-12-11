@@ -214,3 +214,69 @@ def test_run_selected_bypass_filter_allows_approved_filtered_out_but_blocks_unap
     assert started_job["status"] == "running"
     assert pre_err == ""
 
+
+def test_schema_v11_missing_or_zero_target_count_fallbacks_and_negative_rejection():
+    import pytest
+    from creator_reup.parser import CreatorParseError, parse_creator_crawl_payload
+
+    base = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "request_id": "creq_20261211_fallback_01",
+        "crawl_id": "ccr_20261211_fallback_01",
+        "creator": {
+            "creator_id": "MS4wLjABAAAA_FALLBACK",
+            "creator_name": "Creator Fallback",
+            "profile_url": "https://www.douyin.com/user/MS4wLjABAAAA_FALLBACK",
+        },
+        "crawl": {
+            "crawled_at": "2026-12-11T07:00:00Z",
+            "method": "douyin_web_ui",
+            "stop_reason": "target_reached",
+            "filters": {"target_count": 35},
+        },
+        "stats": {"stop_reason": "target_reached"},
+        "items": [
+            {
+                "video_id": "7700000000000000101",
+                "video_url": "https://www.douyin.com/video/7700000000000000101",
+                "creator_id": "MS4wLjABAAAA_FALLBACK",
+                "content_type": "video",
+                "title": "Clip 1",
+                "duration_seconds": 45,
+                "published_at": "2026-12-10T10:00:00Z",
+                "likes": 5000,
+                "views": None,
+            }
+        ],
+    }
+
+    # 1. Missing stats.target_count falls back to crawl.filters.target_count
+    p1 = parse_creator_crawl_payload(base)
+    assert p1["stats"]["target_count"] == 35
+
+    # 2. stats.target_count = 0 / None without filters.target_count falls back to item count
+    p2_raw = {
+        **base,
+        "crawl": {"crawled_at": "2026-12-11T07:00:00Z", "method": "douyin_web_ui", "stop_reason": "target_reached"},
+        "stats": {"target_count": 0, "stop_reason": "target_reached"},
+    }
+    p2 = parse_creator_crawl_payload(p2_raw)
+    assert p2["stats"]["target_count"] == 1
+
+    # 3. Empty items + missing target_count falls back cleanly to 1
+    p3_raw = {
+        **p2_raw,
+        "stats": {"target_count": None, "stop_reason": "profile_exhausted"},
+        "crawl": {"crawled_at": "2026-12-11T07:00:00Z", "method": "douyin_web_ui", "stop_reason": "profile_exhausted"},
+        "items": [],
+    }
+    p3 = parse_creator_crawl_payload(p3_raw)
+    assert p3["stats"]["target_count"] == 1
+
+    # 4. Explicit negative target_count is still rejected
+    p4_raw = {**base, "stats": {"target_count": -5, "stop_reason": "target_reached"}}
+    with pytest.raises(CreatorParseError):
+        parse_creator_crawl_payload(p4_raw)
+
+
