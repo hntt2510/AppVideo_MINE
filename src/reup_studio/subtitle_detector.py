@@ -218,56 +218,76 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
         "If there is NO horizontal spoken subtitle line in this frame, return {\"has_text\": false, \"has_subtitle\": false, \"regions\": [], \"confidence\": 0.8}."
     )
 
-    for key in keys[:2]:
+    try:
+        from reup_pipeline import (
+            iter_gemini_candidates,
+            mark_gemini_pair_error,
+            mark_gemini_pair_success,
+        )
+    except Exception:
+        iter_gemini_candidates = None
+        mark_gemini_pair_error = None
+        mark_gemini_pair_success = None
+
+    ocr_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    pairs = (
+        iter_gemini_candidates(keys, ocr_models)
+        if iter_gemini_candidates is not None
+        else [(k, m) for m in ocr_models for k in keys]
+    )
+    clients: Dict[str, Any] = {}
+    for key, model_name in pairs:
         try:
-            client = genai.Client(api_key=key)
-            for model_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
-                try:
-                    res = client.models.generate_content(
-                        model=model_name,
-                        contents=[
-                            types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-                            prompt,
-                        ],
-                        config={"response_mime_type": "application/json"},
-                    )
-                    raw = (getattr(res, "text", None) or "").strip()
-                    data = json.loads(raw)
-                    if isinstance(data, list):
-                        data = data[0] if data and isinstance(data[0], dict) else {}
-                    if not isinstance(data, dict):
-                        continue
+            client = clients.get(key) or genai.Client(api_key=key)
+            clients[key] = client
+            res = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                    prompt,
+                ],
+                config={"response_mime_type": "application/json"},
+            )
+            raw = (getattr(res, "text", None) or "").strip()
+            data = json.loads(raw)
+            if isinstance(data, list):
+                data = data[0] if data and isinstance(data[0], dict) else {}
+            if not isinstance(data, dict):
+                continue
 
-                    boxes: List[Dict[str, Any]] = []
-                    for r in (data.get("regions") or []):
-                        if isinstance(r, dict):
-                            norm = _normalize_region_box(r)
-                            if norm:
-                                boxes.append(norm)
+            boxes: List[Dict[str, Any]] = []
+            for r in (data.get("regions") or []):
+                if isinstance(r, dict):
+                    norm = _normalize_region_box(r)
+                    if norm:
+                        boxes.append(norm)
 
-                    if not boxes and data.get("has_subtitle"):
-                        y_top = float(data.get("y_top_percent") or 0.0)
-                        y_bot = float(data.get("y_bottom_percent") or 0.0)
-                        if 0.05 <= y_top < y_bot <= 0.98:
-                            norm = _normalize_region_box({
-                                "x_percent": 0.04,
-                                "y_top_percent": y_top,
-                                "y_bottom_percent": y_bot,
-                                "width_percent": 0.92,
-                                "confidence": data.get("confidence", 0.85),
-                            })
-                            if norm:
-                                boxes.append(norm)
+            if not boxes and data.get("has_subtitle"):
+                y_top = float(data.get("y_top_percent") or 0.0)
+                y_bot = float(data.get("y_bottom_percent") or 0.0)
+                if 0.05 <= y_top < y_bot <= 0.98:
+                    norm = _normalize_region_box({
+                        "x_percent": 0.04,
+                        "y_top_percent": y_top,
+                        "y_bottom_percent": y_bot,
+                        "width_percent": 0.92,
+                        "confidence": data.get("confidence", 0.85),
+                    })
+                    if norm:
+                        boxes.append(norm)
 
-                    if not boxes:
-                        if data.get("has_text") is False or data.get("has_subtitle") is False:
-                            return {"detected": False, "source": "gemini_vision_ocr", "mask_boxes": [], "confidence": float(data.get("confidence") or 0.7)}
-                        continue
+            if mark_gemini_pair_success is not None:
+                mark_gemini_pair_success(key, model_name)
 
-                    return _summarize_boxes_result(boxes, "gemini_vision_ocr")
-                except Exception:
-                    continue
-        except Exception:
+            if not boxes:
+                if data.get("has_text") is False or data.get("has_subtitle") is False:
+                    return {"detected": False, "source": "gemini_vision_ocr", "mask_boxes": [], "confidence": float(data.get("confidence") or 0.7)}
+                continue
+
+            return _summarize_boxes_result(boxes, "gemini_vision_ocr")
+        except Exception as e:
+            if mark_gemini_pair_error is not None:
+                mark_gemini_pair_error(key, model_name, e)
             continue
     return None
 

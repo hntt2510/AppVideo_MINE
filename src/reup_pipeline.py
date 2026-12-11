@@ -42,6 +42,10 @@ FINAL_DIR = os.path.join(BASE_DIR, "output", "final")
 REUP_MANUAL_COOKIES_PATH = os.path.join(BASE_DIR, "data", "reup_cookies.txt")
 
 _CACHED_ENCODER: Optional[str] = None
+_GEMINI_STATE_LOCK = threading.Lock()
+_GEMINI_COOLDOWN: Dict[Tuple[str, str], float] = {}
+_GEMINI_RETIRED_MODELS: set = set()
+_GEMINI_RR_CURSOR: int = 0
 
 
 def get_ffmpeg_exe() -> str:
@@ -95,7 +99,7 @@ def _get_gemini_keys() -> List[str]:
         pass
     env_k = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_k and env_k not in keys:
-        keys.insert(0, env_k)
+        keys.append(env_k)
     if not keys:
         env_file = os.path.join(BASE_DIR, ".env")
         if os.path.exists(env_file):
@@ -106,6 +110,133 @@ def _get_gemini_keys() -> List[str]:
                         if k and k not in keys:
                             keys.append(k)
     return keys
+
+
+def is_gemini_pair_cooled(api_key: str, model: str) -> bool:
+    """Return True if `(api_key, model)` is currently in cooldown."""
+    now = time.monotonic()
+    with _GEMINI_STATE_LOCK:
+        exp = _GEMINI_COOLDOWN.get((api_key, model))
+        if exp is None:
+            return False
+        if now >= exp:
+            _GEMINI_COOLDOWN.pop((api_key, model), None)
+            return False
+        return True
+
+
+def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bool, bool]:
+    """Record Gemini error for `(api_key, model)` and return `(is_retired_model, is_transient)`."""
+    err_s = str(err or "")
+    low_e = err_s.lower()
+
+    if "404" in err_s or "not_found" in low_e or "no longer available" in low_e:
+        with _GEMINI_STATE_LOCK:
+            _GEMINI_RETIRED_MODELS.add(model)
+        return True, False
+
+    is_invalid = any(
+        tok in low_e
+        for tok in ("401", "403", "api_key_invalid", "api key not valid", "permission_denied")
+    )
+    if is_invalid:
+        with _GEMINI_STATE_LOCK:
+            _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + 1800.0
+        try:
+            import db_store
+            db_store.report_key_error(api_key, err_s)
+        except Exception:
+            pass
+        return False, False
+
+    is_quota = any(tok in low_e for tok in ("429", "resource_exhausted", "quota"))
+    is_transient_err = any(
+        tok in low_e for tok in ("503", "unavailable", "deadline", "timeout", "500")
+    )
+    if is_quota:
+        retry_sec = 0
+        m_retry = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+)", err_s)
+        if m_retry:
+            try:
+                retry_sec = int(m_retry.group(1))
+            except ValueError:
+                retry_sec = 0
+        is_daily = (
+            retry_sec >= 300
+            or "per day" in low_e
+            or "generaterequestsperday" in low_e
+            or "freetier" in low_e
+        )
+        cooldown_sec = 3600.0 if is_daily else 45.0
+        with _GEMINI_STATE_LOCK:
+            _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + cooldown_sec
+        if is_daily:
+            try:
+                import db_store
+                db_store.report_key_error(api_key, err_s)
+            except Exception:
+                pass
+            return False, False
+        return False, True
+
+    if is_transient_err:
+        with _GEMINI_STATE_LOCK:
+            _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + 20.0
+        return False, True
+
+    return False, False
+
+
+def mark_gemini_pair_success(api_key: str, model: str) -> None:
+    """Clear cooldown for `(api_key, model)` and reset error count in DB."""
+    with _GEMINI_STATE_LOCK:
+        _GEMINI_COOLDOWN.pop((api_key, model), None)
+    try:
+        import db_store
+        db_store.report_key_success(api_key)
+    except Exception:
+        pass
+
+
+def iter_gemini_candidates(
+    keys: List[str],
+    models: List[str],
+    *,
+    include_cooled_fallback: bool = True,
+) -> List[Tuple[str, str]]:
+    """Build model-first `(api_key, model)` list rotating across ALL active keys."""
+    global _GEMINI_RR_CURSOR
+    clean_keys = [k for k in (keys or []) if k]
+    if not clean_keys or not models:
+        return []
+
+    now = time.monotonic()
+    with _GEMINI_STATE_LOCK:
+        start = _GEMINI_RR_CURSOR % len(clean_keys)
+        if len(clean_keys) > 1:
+            _GEMINI_RR_CURSOR = (start + 1) % len(clean_keys)
+        retired = set(_GEMINI_RETIRED_MODELS)
+        for pair, exp in list(_GEMINI_COOLDOWN.items()):
+            if now >= exp:
+                _GEMINI_COOLDOWN.pop(pair, None)
+        cooled_pairs = set(_GEMINI_COOLDOWN.keys())
+
+    ordered_keys = clean_keys[start:] + clean_keys[:start]
+    active_models = [m for m in models if m and m not in retired]
+    if not active_models:
+        active_models = list(models)
+
+    candidates: List[Tuple[str, str]] = []
+    for m in active_models:
+        for k in ordered_keys:
+            if (k, m) not in cooled_pairs:
+                candidates.append((k, m))
+
+    if not candidates and include_cooled_fallback:
+        for m in active_models:
+            for k in ordered_keys:
+                candidates.append((k, m))
+    return candidates
 
 
 def _test_encoder_works(ffmpeg_exe: str, encoder: str) -> bool:
@@ -918,16 +1049,20 @@ def _translate_search_keyword_to_zh(keyword: str) -> str:
                 f"Translate this video search keyword to short Simplified Chinese (2-5 chars) for Bilibili/Douyin search.\n"
                 f"Keyword: {kw}\nReturn ONLY the Chinese phrase."
             )
-            for key in keys[:2]:
-                client = genai.Client(api_key=key)
-                for m in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
-                    try:
-                        res = client.models.generate_content(model=m, contents=prompt)
-                        zh = (getattr(res, "text", None) or "").strip().splitlines()[0].strip()
-                        if zh and re.search(r"[\u4e00-\u9fff]", zh):
-                            return zh
-                    except Exception:
-                        continue
+            kw_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+            clients: Dict[str, Any] = {}
+            for key, m in iter_gemini_candidates(keys, kw_models):
+                try:
+                    client = clients.get(key) or genai.Client(api_key=key)
+                    clients[key] = client
+                    res = client.models.generate_content(model=m, contents=prompt)
+                    zh = (getattr(res, "text", None) or "").strip().splitlines()[0].strip()
+                    if zh and re.search(r"[\u4e00-\u9fff]", zh):
+                        mark_gemini_pair_success(key, m)
+                        return zh
+                except Exception as e:
+                    mark_gemini_pair_error(key, m, e)
+                    continue
         except Exception:
             pass
     return kw
@@ -1362,7 +1497,6 @@ def extract_and_translate_segments(
 
     extra_note = f"\nYêu cầu thêm từ người dùng: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
     models = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
-    retired_models = set()
 
     def _coerce_gemini_payload(raw_txt: str) -> Dict:
         txt = (raw_txt or "").strip()
@@ -1381,34 +1515,36 @@ def extract_and_translate_segments(
     def _call_gemini_json(req_parts: List) -> Dict:
         primary_err = None
         last_err = None
-        active_keys = keys[:5] if keys else []
+        clients: Dict[str, Any] = {}
         for round_idx in range(2):
             saw_transient = False
-            for key in active_keys:
-                client = genai.Client(api_key=key)
-                for m in models:
-                    if m in retired_models:
-                        continue
-                    try:
-                        res = client.models.generate_content(
-                            model=m,
-                            contents=req_parts,
-                            config={"response_mime_type": "application/json"},
-                        )
-                        raw_txt = getattr(res, "text", None) or ""
-                        return _coerce_gemini_payload(raw_txt)
-                    except Exception as e:
-                        err_s = str(e)
-                        low_e = err_s.lower()
-                        if "404" in err_s or "not_found" in low_e or "no longer available" in low_e:
-                            retired_models.add(m)
-                        if any(tok in low_e for tok in ("429", "resource_exhausted", "503", "unavailable", "deadline", "timeout", "500")):
-                            saw_transient = True
-                        if primary_err is None and m in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
-                            primary_err = f"{m}: {err_s}"
-                        last_err = f"{m}: {err_s}"
-                        continue
+            pairs = iter_gemini_candidates(keys, models, include_cooled_fallback=(round_idx == 0))
+            for key, m in pairs:
+                try:
+                    client = clients.get(key) or genai.Client(api_key=key)
+                    clients[key] = client
+                    res = client.models.generate_content(
+                        model=m,
+                        contents=req_parts,
+                        config={"response_mime_type": "application/json"},
+                    )
+                    raw_txt = getattr(res, "text", None) or ""
+                    parsed_payload = _coerce_gemini_payload(raw_txt)
+                    mark_gemini_pair_success(key, m)
+                    return parsed_payload
+                except Exception as e:
+                    err_s = str(e)
+                    _retired, transient = mark_gemini_pair_error(key, m, e)
+                    if transient:
+                        saw_transient = True
+                    if primary_err is None and m in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
+                        primary_err = f"{m}: {err_s}"
+                    last_err = f"{m}: {err_s}"
+                    continue
             if not saw_transient or round_idx == 1:
+                break
+            remaining_uncooled = iter_gemini_candidates(keys, models, include_cooled_fallback=False)
+            if not remaining_uncooled:
                 break
             default_tracker.check_cancelled()
             time.sleep(2.5)
@@ -1631,32 +1767,32 @@ def regenerate_reup_metadata(
             f"Lời thoại video:\n{snippet or '(video không lời)'}\n\n"
             'Trả về JSON chuẩn: {"video_title": "...", "video_caption": "...", "hashtags": "..."}'
         )
-        models = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
-        for key in keys[:3]:
+        models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash"]
+        clients: Dict[str, Any] = {}
+        for key, m in iter_gemini_candidates(keys, models):
             try:
-                client = genai.Client(api_key=key)
-                for m in models:
-                    try:
-                        res = client.models.generate_content(
-                            model=m,
-                            contents=[prompt],
-                            config={"response_mime_type": "application/json"},
-                        )
-                        txt = (getattr(res, "text", None) or "").strip()
-                        if txt.startswith("```"):
-                            txt = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", txt).strip()
-                        data = json.loads(txt)
-                        if isinstance(data, list) and data and isinstance(data[0], dict):
-                            data = data[0]
-                        if isinstance(data, dict) and data.get("video_title"):
-                            return {
-                                "video_title": str(data.get("video_title") or "").strip(),
-                                "video_caption": str(data.get("video_caption") or "").strip(),
-                                "hashtags": str(data.get("hashtags") or "").strip(),
-                            }
-                    except Exception:
-                        continue
-            except Exception:
+                client = clients.get(key) or genai.Client(api_key=key)
+                clients[key] = client
+                res = client.models.generate_content(
+                    model=m,
+                    contents=[prompt],
+                    config={"response_mime_type": "application/json"},
+                )
+                txt = (getattr(res, "text", None) or "").strip()
+                if txt.startswith("```"):
+                    txt = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", txt).strip()
+                data = json.loads(txt)
+                if isinstance(data, list) and data and isinstance(data[0], dict):
+                    data = data[0]
+                if isinstance(data, dict) and data.get("video_title"):
+                    mark_gemini_pair_success(key, m)
+                    return {
+                        "video_title": str(data.get("video_title") or "").strip(),
+                        "video_caption": str(data.get("video_caption") or "").strip(),
+                        "hashtags": str(data.get("hashtags") or "").strip(),
+                    }
+            except Exception as e:
+                mark_gemini_pair_error(key, m, e)
                 continue
 
     # Clean deterministic fallback when Gemini keys unavailable or offline
