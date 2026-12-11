@@ -41,6 +41,7 @@ def _setup_env(monkeypatch, tmp_path: Path):
         "DEFAULT_REGISTRY_PATH",
         output_dir / "video_lifecycle_registry.json",
     )
+    monkeypatch.setattr(video_lifecycle_store, "_load_db_registry_payload", lambda: None)
     return output_dir, final_dir, work_root
 
 
