@@ -202,6 +202,28 @@ def _normalize_profile_item(vault: str, raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_orphaned_cjk_creator_profile(profile: Dict[str, Any]) -> bool:
+    """Return True for legacy auto-created Douyin/Bilibili creator profiles with no bound AutoPub accounts."""
+    if profile.get("slug") == "default":
+        return False
+    if profile.get("account_ids"):
+        return False
+    return bool(_CJK_RE.search(str(profile.get("name") or "")))
+
+
+def _merge_unique_str_list(existing: List[str], extra: List[str]) -> List[str]:
+    out = list(existing)
+    seen = set(out)
+    for item in extra:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def _normalize_profiles_payload(raw: Any) -> Dict[str, List[Dict[str, Any]]]:
     base = _default_profiles_data()
     if isinstance(raw, str):
@@ -215,13 +237,25 @@ def _normalize_profiles_payload(raw: Any) -> Dict[str, List[Dict[str, Any]]]:
     out: Dict[str, List[Dict[str, Any]]] = {"threads": [], "reup": []}
     for vault in VALID_VAULTS:
         seen_slugs = set()
+        by_name: Dict[str, Dict[str, Any]] = {}
         for item in raw.get(vault) or []:
             if not isinstance(item, dict):
                 continue
             norm = _normalize_profile_item(vault, item)
-            if norm["slug"] not in seen_slugs:
-                seen_slugs.add(norm["slug"])
-                out[vault].append(norm)
+            if _is_orphaned_cjk_creator_profile(norm):
+                continue
+            if norm["slug"] in seen_slugs:
+                continue
+            name_key = norm["name"].strip().casefold()
+            if norm["slug"] != "default" and name_key and name_key in by_name:
+                target = by_name[name_key]
+                target["account_ids"] = _merge_unique_str_list(target["account_ids"], norm["account_ids"])
+                target["target_platforms"] = _merge_unique_str_list(target["target_platforms"], norm["target_platforms"])
+                continue
+            seen_slugs.add(norm["slug"])
+            if norm["slug"] != "default" and name_key:
+                by_name[name_key] = norm
+            out[vault].append(norm)
         if "default" not in seen_slugs:
             out[vault].insert(0, base[vault][0])
     return out
@@ -273,7 +307,7 @@ def load_profiles(
                         if rp["slug"] not in by_slug or str(rp.get("updated_at") or "") >= str(by_slug[rp["slug"]].get("updated_at") or ""):
                             by_slug[rp["slug"]] = rp
                     merged[vault] = list(by_slug.values())
-                return merged
+                return _normalize_profiles_payload(merged)
         return local_data
 
 
@@ -370,8 +404,13 @@ def sync_profiles_from_autopub_accounts(
         for vault in VALID_VAULTS:
             lst = data[vault]
             by_slug = {p["slug"]: p for p in lst}
+            by_name: Dict[str, Dict[str, Any]] = {}
             by_acc_id: Dict[str, Dict[str, Any]] = {}
             for p in lst:
+                if p["slug"] != "default":
+                    nkey = str(p.get("name") or "").strip().casefold()
+                    if nkey and nkey not in by_name:
+                        by_name[nkey] = p
                 for aid in (p.get("account_ids") or []):
                     by_acc_id[str(aid).strip()] = p
 
@@ -389,6 +428,8 @@ def sync_profiles_from_autopub_accounts(
                     cand_slug = slugify_profile(acc_name, fallback=f"ch_{acc_id[:8]}")
                     if cand_slug in by_slug and by_slug[cand_slug]["slug"] != "default":
                         existing = by_slug[cand_slug]
+                if not existing:
+                    existing = by_name.get(acc_name.casefold())
 
                 if existing:
                     cur_ids = [str(x).strip() for x in (existing.get("account_ids") or []) if str(x).strip()]
@@ -417,6 +458,7 @@ def sync_profiles_from_autopub_accounts(
                     })
                     lst.append(new_prof)
                     by_slug[new_prof["slug"]] = new_prof
+                    by_name[acc_name.casefold()] = new_prof
                     by_acc_id[acc_id] = new_prof
                     changed = True
 
@@ -445,36 +487,6 @@ def delete_profile(
             save_profiles(data, profiles_path, sync_db=sync_db)
             return True
     return False
-
-
-def ensure_creator_profile(
-    creator_name: str = "",
-    creator_id: str = "",
-    *,
-    profiles_path: Optional[Path | str] = None,
-    sync_db: bool = True,
-) -> Dict[str, Any]:
-    """Ensure a dedicated Reup Profile exists for a specific Creator when auto-grouping."""
-    label = str(creator_name or creator_id or "").strip()
-    if not label:
-        return get_profile("reup", "default", profiles_path=profiles_path, sync_db=sync_db)
-    slug = slugify_profile(label, fallback="default")
-    with _LOCK:
-        data = load_profiles(profiles_path, sync_db=sync_db)
-        for p in data["reup"]:
-            if p["slug"] == slug or (creator_id and p.get("creator_id") == str(creator_id)):
-                return p
-        return upsert_profile(
-            "reup",
-            {
-                "name": label[:60],
-                "slug": slug,
-                "creator_id": str(creator_id or ""),
-                "default_hashtags": "#review #xuhuong #viral",
-            },
-            profiles_path=profiles_path,
-            sync_db=sync_db,
-        )
 
 
 def resolve_vault_output_dir(
