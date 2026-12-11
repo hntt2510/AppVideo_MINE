@@ -1063,6 +1063,46 @@ def sync_workspace_metadata_to_drive(
     }
 
 
+def upload_insights_snapshot_to_drive(
+    final_dir: Path,
+    api_base: str,
+    auth_headers: Dict[str, str],
+    snapshot_payload: Dict[str, Any],
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Đẩy `insights_snapshot.json` vào thư mục `08_Analytics` trên AI_WORKSPACE Drive."""
+    http = session or requests
+    tok_resp = http.get(f"{api_base.rstrip('/')}/media/gdrive/upload-token", headers=auth_headers, timeout=20)
+    if tok_resp.status_code >= 400:
+        raise RuntimeError(f"Không lấy được token Google Drive ({tok_resp.status_code}): {tok_resp.text[:200]}")
+    tok_data = tok_resp.json() or {}
+    access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+    root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
+    if not access_token or not root_folder_id:
+        raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Drive.")
+
+    synced_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    analytics_folder_id = ensure_drive_subfolder(
+        access_token, root_folder_id, AI_WORKSPACE_STAGE_FOLDERS["analytics"], session=http
+    )
+    sanitized = _strip_secrets(dict(snapshot_payload or {}))
+    sanitized.setdefault("schema_version", "1.0")
+    sanitized["exported_at"] = synced_at
+    file_res = upsert_json_file_in_drive_folder(
+        folder_id=analytics_folder_id,
+        file_name="insights_snapshot.json",
+        payload=sanitized,
+        access_token=access_token,
+        session=http,
+    )
+    return {
+        "analytics_folder_id": analytics_folder_id,
+        "file_id": file_res.get("id") or "",
+        "file_name": file_res.get("name") or "insights_snapshot.json",
+        "updated_at": synced_at,
+    }
+
+
 def _is_drive_auth_or_scope_error(err_text: str) -> bool:
     low = str(err_text or "").lower()
     return any(

@@ -41,7 +41,11 @@ For development, admins and testers added to your Meta App can authorize any pag
 - `pages_show_list`: To retrieve the list of Facebook Pages managed by the user.
 - `pages_read_engagement`: To inspect page details and engagement.
 - `pages_manage_posts`: To publish text, photo, video, and Reel posts to the Page.
+- `read_insights`: To pull Page reach, impressions, Reels play counts, and watch-time analytics into the **Insights & Hiệu Suất** tab.
 - `pages_manage_metadata`: To subscribe to webhooks and verify page integrity.
+
+For **Meta Threads**, also request:
+- `threads_basic`, `threads_content_publish`, and `threads_manage_insights` (required for Threads views, likes, replies, reposts, quotes, and follower analytics).
 
 ---
 

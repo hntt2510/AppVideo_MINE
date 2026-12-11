@@ -612,6 +612,7 @@ HTML_TEMPLATE = """
     }
   </script>
   <script src="/static/js/autopub_mixin.js"></script>
+  <script src="/static/js/insights_mixin.js"></script>
   <script src="/static/js/gsap.min.js"></script>
   <script src="/static/js/ScrollTrigger.min.js"></script>
   <script src="/static/js/studio_motion.js"></script>
@@ -683,6 +684,11 @@ HTML_TEMPLATE = """
       <button type="button" @click="currentTab = 'dashboard'; loadDashboardOverview();" :class="['datta-nav-item', currentTab === 'dashboard' ? 'active' : '']">
         <i class="fa-solid fa-gauge-high datta-nav-icon"></i>
         <span class="datta-nav-label">Dashboard</span>
+      </button>
+      <button type="button" @click="currentTab = 'insights'; loadInsightsOverview();" :class="['datta-nav-item', currentTab === 'insights' ? 'active' : '']">
+        <i class="fa-solid fa-chart-column datta-nav-icon"></i>
+        <span class="datta-nav-label">Insights &amp; Hiệu Suất</span>
+        <span v-if="(insights.overview?.scopeWarnings || []).length" class="datta-nav-badge bg-amber-500 text-black">!</span>
       </button>
 
       <div class="datta-nav-group">Luồng 1 · Threads Studio</div>
@@ -982,6 +988,316 @@ HTML_TEMPLATE = """
               </div>
             </div>
           </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- VIEW: TỔNG QUAN — INSIGHTS & HIỆU SUẤT ĐA NỀN TẢNG (META + THREADS + YOUTUBE) -->
+    <main v-show="currentTab === 'insights'" class="space-y-5">
+      <!-- Top Filter & Sync Toolbar -->
+      <div class="datta-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="inline-flex rounded-lg border border-slate-500/25 p-0.5 text-xs">
+            <button v-for="d in [7, 14, 28]" :key="d" type="button"
+              @click="insights.days = d; loadInsightsOverview();"
+              :class="['px-3 py-1.5 rounded-md font-semibold cursor-pointer transition', insights.days === d ? 'datta-btn-teal' : 'opacity-75 hover:opacity-100']">
+              {{ d }} ngày
+            </button>
+          </div>
+
+          <div class="inline-flex rounded-lg border border-slate-500/25 p-0.5 text-xs">
+            <button v-for="pf in [{id:'ALL',lbl:'Tất cả'},{id:'FACEBOOK',lbl:'Facebook'},{id:'THREADS',lbl:'Threads'},{id:'YOUTUBE',lbl:'YouTube'}]"
+              :key="pf.id" type="button"
+              @click="insights.platform = pf.id; insights.accountId = ''; loadInsightsOverview();"
+              :class="['px-2.5 py-1.5 rounded-md font-semibold cursor-pointer transition', insights.platform === pf.id ? 'datta-btn-purple' : 'opacity-75 hover:opacity-100']">
+              {{ pf.lbl }}
+            </button>
+          </div>
+
+          <select v-model="insights.accountId" @change="loadInsightsOverview()" class="glass-input rounded-lg px-3 py-1.5 text-xs min-w-[180px]">
+            <option value="">Tất cả Page / Kênh ({{ (insights.overview?.accounts || []).length }})</option>
+            <option v-for="acc in (insights.overview?.accounts || [])" :key="acc.id" :value="acc.id">
+              [{{ acc.platform }}] {{ acc.accountName }}
+            </option>
+          </select>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <span v-if="insights.overview?.summary?.lastSyncedAt" class="text-[11px] opacity-70">
+            Sync cuối: {{ new Date(insights.overview.summary.lastSyncedAt).toLocaleString('vi-VN') }}
+          </span>
+          <button type="button" @click="syncInsightsNow('')" :disabled="insights.syncing"
+            class="px-3.5 py-1.5 rounded-lg datta-btn-teal text-xs font-semibold cursor-pointer disabled:opacity-50">
+            <i class="fa-solid fa-rotate mr-1.5" :class="insights.syncing ? 'fa-spin' : ''"></i>
+            {{ insights.syncing ? 'Đang quét Meta / YT...' : 'Đồng bộ Insights' }}
+          </button>
+          <button type="button" @click="exportInsightsToDrive()" :disabled="insights.exportingDrive"
+            class="px-3.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-400 hover:bg-sky-500/20 text-xs font-semibold cursor-pointer disabled:opacity-50">
+            <i class="fa-brands fa-google-drive mr-1.5"></i>
+            {{ insights.exportingDrive ? 'Đang đẩy...' : 'Xuất 08_Analytics Drive' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- DB Not Migrated / Error / Scope Warning Banners -->
+      <div v-if="insights.overview?.dbNotMigrated"
+        class="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <strong>⚠️ Database AutoPub chưa tạo bảng Insights mới</strong>
+          (`account_insight_snapshots`, `post_insight_snapshots`). Hãy redeploy / chạy `npx prisma db push` trên AutoPub Server.
+        </div>
+      </div>
+
+      <div v-if="insights.error"
+        class="p-3 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-300 text-xs flex items-center justify-between gap-2">
+        <span><i class="fa-solid fa-triangle-exclamation mr-1.5"></i>{{ insights.error }}</span>
+        <button type="button" @click="loadInsightsOverview()" class="px-2.5 py-1 rounded border border-rose-400/40 text-[11px] cursor-pointer">Thử lại</button>
+      </div>
+
+      <div v-if="(insights.overview?.scopeWarnings || []).length"
+        class="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-bold text-amber-300">
+            <i class="fa-solid fa-key mr-1.5"></i>Một số kênh chưa đủ quyền OAuth Insights chuyên sâu (`read_insights` / `threads_manage_insights`)
+          </div>
+          <button type="button" @click="insightsReconnectPlatform('Facebook / Threads')"
+            class="px-3 py-1 rounded-lg bg-amber-500 text-black font-bold text-[11px] cursor-pointer hover:bg-amber-400">
+            🔑 Kết nối lại OAuth ở AutoPub
+          </button>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px] opacity-90">
+          <div v-for="w in insights.overview.scopeWarnings" :key="w.accountId" class="truncate">
+            • <strong>[{{ w.platform }}] {{ w.accountName }}</strong>: {{ w.warning }}
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 1: 4 Summary KPI Cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="datta-card p-4 space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold opacity-70">👁️ Tổng Views / Plays</span>
+            <span :class="['font-bold text-[11px]', (insights.overview?.summary?.viewsDeltaPct || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400']">
+              {{ (insights.overview?.summary?.viewsDeltaPct || 0) >= 0 ? '+' : '' }}{{ insights.overview?.summary?.viewsDeltaPct || 0 }}%
+            </span>
+          </div>
+          <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalViews) }}</div>
+          <div class="text-[11px] opacity-65">Trong {{ insights.days }} ngày gần nhất</div>
+        </div>
+
+        <div class="datta-card p-4 space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold opacity-70">📡 Tổng Reach (Tiếp cận)</span>
+            <span :class="['font-bold text-[11px]', (insights.overview?.summary?.reachDeltaPct || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400']">
+              {{ (insights.overview?.summary?.reachDeltaPct || 0) >= 0 ? '+' : '' }}{{ insights.overview?.summary?.reachDeltaPct || 0 }}%
+            </span>
+          </div>
+          <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalReach) }}</div>
+          <div class="text-[11px] opacity-65">So sánh nửa kỳ trước</div>
+        </div>
+
+        <div class="datta-card p-4 space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold opacity-70">💬 Tổng Tương tác</span>
+            <span class="font-bold text-[11px] text-sky-400">ER {{ insights.overview?.summary?.avgEngagementRate || 0 }}%</span>
+          </div>
+          <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalEngagement) }}</div>
+          <div class="text-[11px] opacity-65">Likes + Comments + Shares/Reposts</div>
+        </div>
+
+        <div class="datta-card p-4 space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold opacity-70">👥 Tổng Followers</span>
+            <span :class="['font-bold text-[11px]', (insights.overview?.summary?.followersDelta || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400']">
+              {{ (insights.overview?.summary?.followersDelta || 0) >= 0 ? '+' : '' }}{{ formatInsightNum(insights.overview?.summary?.followersDelta) }}
+            </span>
+          </div>
+          <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalFollowers) }}</div>
+          <div class="text-[11px] opacity-65">{{ insights.overview?.summary?.publishedPostsTracked || 0 }} video/bài đang theo dõi</div>
+        </div>
+      </div>
+
+      <!-- Row 2: Daily Trend + Golden Hours (UTC+7) -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div class="lg:col-span-7 datta-card p-5 space-y-3">
+          <div class="flex items-center justify-between border-b border-slate-500/20 pb-2.5">
+            <h3 class="text-sm font-bold"><i class="fa-solid fa-chart-simple text-emerald-400 mr-1.5"></i>Xu hướng Views &amp; Reach theo ngày</h3>
+            <span class="text-[11px] opacity-70">{{ insights.days }} ngày (UTC+7)</span>
+          </div>
+          <div v-if="!(insights.overview?.trend || []).length" class="text-xs opacity-65 py-10 text-center">
+            Chưa có dữ liệu chuỗi ngày. Bấm <strong>Đồng bộ Insights</strong> để kéo dữ liệu từ Meta/Threads/YouTube.
+          </div>
+          <div v-else class="flex items-end gap-1.5 h-44 pt-4 overflow-x-auto pb-1">
+            <div v-for="pt in insights.overview.trend" :key="pt.date"
+              class="flex-1 min-w-[14px] flex flex-col items-center justify-end h-full group relative"
+              :title="pt.date + ' • Views: ' + pt.views + ' • Reach: ' + pt.reach + ' • Tương tác: ' + pt.engagement">
+              <div class="w-full flex items-end justify-center gap-0.5 h-36">
+                <div class="w-2/3 rounded-t bg-emerald-500/80 group-hover:bg-emerald-400 transition-all"
+                  :style="{ height: Math.max(4, Math.round((Number(pt.views || 0) / insightsMaxTrendViews) * 100)) + '%' }"></div>
+                <div class="w-1/3 rounded-t bg-sky-500/75 group-hover:bg-sky-400 transition-all"
+                  :style="{ height: Math.max(2, Math.round((Number(pt.reach || 0) / insightsMaxTrendViews) * 100)) + '%' }"></div>
+              </div>
+              <div class="text-[9px] opacity-60 mt-1 whitespace-nowrap">{{ pt.date.slice(5) }}</div>
+            </div>
+          </div>
+          <div class="flex items-center gap-4 text-[11px] opacity-75">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500/80 inline-block"></span>Views / Plays</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-sky-500/75 inline-block"></span>Reach</span>
+          </div>
+        </div>
+
+        <div class="lg:col-span-5 datta-card p-5 space-y-3">
+          <div class="flex items-center justify-between border-b border-slate-500/20 pb-2.5">
+            <h3 class="text-sm font-bold"><i class="fa-solid fa-clock text-amber-400 mr-1.5"></i>Khung Giờ Vàng Đề Xuất (UTC+7)</h3>
+            <span class="text-[11px] opacity-70">Theo Views TB/bài</span>
+          </div>
+          <div v-if="(insights.overview?.recommendedSlots || []).length" class="flex flex-wrap gap-2">
+            <div v-for="(slot, idx) in insights.overview.recommendedSlots" :key="slot.hour"
+              class="px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs">
+              <span class="font-bold text-amber-300">#{{ idx + 1 }} {{ slot.label }}</span>
+              <span class="text-[11px] opacity-80 ml-1">• {{ formatInsightNum(slot.avgViews) }} views/bài ({{ slot.postsCount }} bài)</span>
+            </div>
+          </div>
+          <div v-else class="text-[11px] opacity-70">Cần thêm bài đã đăng có `publishedAt` để xếp hạng khung giờ vàng.</div>
+
+          <div class="grid grid-cols-6 gap-1.5 pt-1">
+            <div v-for="h in (insights.overview?.bestHours || [])" :key="h.hour"
+              class="p-1.5 rounded-lg border border-slate-500/20 text-center transition"
+              :style="{ backgroundColor: h.postsCount > 0 ? 'rgba(16, 185, 129, ' + Math.max(0.12, Math.min(0.65, h.avgViews / insightsMaxHourViews * 0.65)).toFixed(2) + ')' : 'rgba(148, 163, 184, 0.06)' }"
+              :title="h.label + ': ' + h.postsCount + ' bài • TB ' + h.avgViews + ' views • ER ' + h.avgEngagementRate + '%'">
+              <div class="text-[10px] font-bold">{{ h.label.slice(0, 2) }}h</div>
+              <div class="text-[9px] opacity-75">{{ h.postsCount ? formatInsightNum(h.avgViews) : '—' }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 3: Account / Page Health Table -->
+      <div class="datta-card p-5 space-y-3">
+        <div class="flex items-center justify-between border-b border-slate-500/20 pb-2.5">
+          <h3 class="text-sm font-bold"><i class="fa-solid fa-heart-pulse text-rose-400 mr-1.5"></i>Sức Khỏe Từng Page / Kênh ({{ insightsFilteredAccounts.length }})</h3>
+          <span class="text-[11px] opacity-70">Cảnh báo sớm nếu tụt &gt;30% reach so với nửa kỳ trước</span>
+        </div>
+        <div v-if="!insightsFilteredAccounts.length" class="text-xs opacity-70 py-6 text-center">
+          Chưa có tài khoản nào trong bộ lọc này. Hãy kết nối Page Facebook / Threads / YouTube ở tab AutoPub rồi bấm <strong>Đồng bộ Insights</strong>.
+        </div>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr class="border-b border-slate-500/20 text-[11px] uppercase opacity-70">
+                <th class="py-2 pr-3">Page / Kênh</th>
+                <th class="py-2 px-2">Followers</th>
+                <th class="py-2 px-2">Views</th>
+                <th class="py-2 px-2">Reach</th>
+                <th class="py-2 px-2">ER%</th>
+                <th class="py-2 px-2">Bài đo</th>
+                <th class="py-2 px-2">Sức khỏe</th>
+                <th class="py-2 pl-2 text-right">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-500/15">
+              <tr v-for="acc in insightsFilteredAccounts" :key="acc.id" class="hover:bg-white/5">
+                <td class="py-2.5 pr-3">
+                  <div class="flex items-center gap-2.5">
+                    <img v-if="acc.avatarUrl" :src="acc.avatarUrl" class="w-7 h-7 rounded-full object-cover border border-slate-500/30" />
+                    <span v-else :class="['w-7 h-7 rounded-full flex items-center justify-center text-[10px] font-bold', apPlatformMeta(acc.platform).bg]">
+                      {{ apPlatformMeta(acc.platform).short }}
+                    </span>
+                    <div class="min-w-0">
+                      <div class="font-bold truncate max-w-[200px]">{{ acc.accountName }}</div>
+                      <div class="text-[10px] opacity-65">{{ acc.platform }} • {{ acc.platformAccountId }}</div>
+                    </div>
+                  </div>
+                </td>
+                <td class="py-2.5 px-2 font-semibold">
+                  {{ formatInsightNum(acc.followers) }}
+                  <span v-if="acc.followersDelta" :class="['text-[10px] ml-1', acc.followersDelta > 0 ? 'text-emerald-400' : 'text-rose-400']">
+                    ({{ acc.followersDelta > 0 ? '+' : '' }}{{ acc.followersDelta }})
+                  </span>
+                </td>
+                <td class="py-2.5 px-2 font-bold text-emerald-400">{{ formatInsightNum(acc.views) }}</td>
+                <td class="py-2.5 px-2">{{ formatInsightNum(acc.reach) }}</td>
+                <td class="py-2.5 px-2">{{ acc.engagementRate || 0 }}%</td>
+                <td class="py-2.5 px-2">{{ acc.postsTracked || 0 }}</td>
+                <td class="py-2.5 px-2">
+                  <span :class="['px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-block', insightsHealthMeta(acc.healthStatus).badge]" :title="acc.healthNote">
+                    {{ insightsHealthMeta(acc.healthStatus).label }}
+                  </span>
+                  <div class="text-[10px] opacity-65 truncate max-w-[170px] mt-0.5">{{ acc.healthNote }}</div>
+                </td>
+                <td class="py-2.5 pl-2 text-right">
+                  <button type="button" @click="syncInsightsNow(acc.id)" :disabled="insights.syncing"
+                    class="px-2.5 py-1 rounded border border-slate-500/30 text-[11px] hover:bg-white/10 cursor-pointer disabled:opacity-40">
+                    <i class="fa-solid fa-rotate mr-1" :class="insights.syncing && insights.syncingAccountId === acc.id ? 'fa-spin' : ''"></i>Sync
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Row 4: Top Videos / Reels / Threads Table -->
+      <div class="datta-card p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-500/20 pb-2.5">
+          <h3 class="text-sm font-bold"><i class="fa-solid fa-trophy text-amber-400 mr-1.5"></i>Top Video / Reels / Bài Đăng ({{ insightsFilteredPosts.length }})</h3>
+          <div class="flex flex-wrap items-center gap-2">
+            <input v-model="insights.search" @keyup.enter="loadInsightsOverview()" placeholder="Tìm tiêu đề, Page, Post ID..."
+              class="glass-input rounded-lg px-3 py-1.5 text-xs w-52" />
+            <select v-model="insights.postSort" @change="loadInsightsOverview()" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="views">Xếp theo Views cao nhất</option>
+              <option value="engagementRate">Xếp theo Tỷ lệ tương tác (ER%)</option>
+              <option value="likes">Xếp theo Likes</option>
+              <option value="publishedAt">Mới đăng nhất</option>
+            </select>
+          </div>
+        </div>
+
+        <div v-if="!insightsFilteredPosts.length" class="text-xs opacity-70 py-8 text-center">
+          Chưa có dữ liệu từng bài đăng. Sau khi đăng qua AutoPub hoặc có Reels/Videos trên Page, bấm <strong>Đồng bộ Insights</strong>.
+        </div>
+        <div v-else class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr class="border-b border-slate-500/20 text-[11px] uppercase opacity-70">
+                <th class="py-2 pr-3">Nội dung / Tiêu đề</th>
+                <th class="py-2 px-2">Kênh</th>
+                <th class="py-2 px-2">Views</th>
+                <th class="py-2 px-2">Reach</th>
+                <th class="py-2 px-2">Likes / Cmt / Share</th>
+                <th class="py-2 px-2">Xem TB</th>
+                <th class="py-2 px-2">ER%</th>
+                <th class="py-2 pl-2 text-right">Link</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-500/15">
+              <tr v-for="post in insightsFilteredPosts" :key="post.id" class="hover:bg-white/5">
+                <td class="py-2.5 pr-3 max-w-[280px]">
+                  <div class="font-semibold truncate" :title="post.title">{{ post.title }}</div>
+                  <div class="text-[10px] opacity-65 flex items-center gap-1.5 mt-0.5">
+                    <span class="px-1.5 py-0.2 rounded bg-slate-500/20 font-semibold">{{ post.mediaType || 'VIDEO' }}</span>
+                    <span v-if="post.publishedAt">{{ new Date(post.publishedAt).toLocaleString('vi-VN') }}</span>
+                  </div>
+                </td>
+                <td class="py-2.5 px-2">
+                  <span :class="['px-2 py-0.5 rounded text-[10px] font-bold', apPlatformMeta(post.platform).badge]">{{ post.platform }}</span>
+                  <div class="text-[10px] opacity-75 truncate max-w-[130px] mt-0.5">{{ post.accountName }}</div>
+                </td>
+                <td class="py-2.5 px-2 font-bold text-emerald-400">{{ formatInsightNum(post.viewsCount) }}</td>
+                <td class="py-2.5 px-2">{{ formatInsightNum(post.reachCount) }}</td>
+                <td class="py-2.5 px-2 whitespace-nowrap">
+                  ❤️ {{ formatInsightNum(post.likesCount) }} · 💬 {{ formatInsightNum(post.commentsCount) }} · 🔁 {{ formatInsightNum(post.sharesCount) }}
+                </td>
+                <td class="py-2.5 px-2">{{ formatWatchMs(post.avgWatchTimeMs) }}</td>
+                <td class="py-2.5 px-2 font-semibold text-sky-400">{{ post.engagementRate || 0 }}%</td>
+                <td class="py-2.5 pl-2 text-right">
+                  <a v-if="post.externalPostUrl" :href="post.externalPostUrl" target="_blank" rel="noreferrer"
+                    class="px-2 py-1 rounded border border-sky-500/40 text-sky-400 hover:underline text-[11px]">Mở ↗</a>
+                  <span v-else class="opacity-40">—</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </main>
@@ -8982,7 +9298,7 @@ HTML_TEMPLATE = """
     const { createApp } = Vue;
 
     createApp({
-      mixins: [window.AutopubMixin],
+      mixins: [window.AutopubMixin, window.InsightsMixin],
       data() {
         return {
           toast: { show: false, message: '', type: 'success' },
@@ -9720,6 +10036,7 @@ HTML_TEMPLATE = """
         pageMeta() {
           const map = {
             dashboard: { group: 'Tổng Quan', title: 'Dashboard' },
+            insights: { group: 'Tổng Quan', title: 'Insights & Hiệu Suất' },
             market: { group: 'Luồng 1 · Threads Studio', title: 'Market Intelligence' },
             studio: { group: 'Luồng 1 · Threads Studio', title: 'Sản xuất Threads' },
             threads_writer: { group: 'Luồng 1 · Threads Studio', title: 'Viết & Đăng Bài Threads' },
@@ -19448,6 +19765,59 @@ def api_drive_sync_workspace_meta():
             final_dir=final_dir,
             api_base=api_base,
             auth_headers=headers,
+        )
+        return jsonify({"success": True, **res})
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 502
+
+
+@app.route("/api/insights/export_drive", methods=["POST"])
+def api_insights_export_drive():
+    """Đẩy `insights_snapshot.json` vào `AI_WORKSPACE/08_Analytics` và gắn tên Profile Reup tương ứng."""
+    from pathlib import Path
+    import requests as http_requests
+    import gdrive_uploader
+    import vault_manager
+    from autopub_proxy import autopub_api_base as _get_autopub_api_base, DEFAULT_USER_ID as _AP_DEFAULT_UID
+
+    body = request.get_json(silent=True) or {}
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
+    final_dir = Path(FINAL_DIR).resolve()
+    api_base = _get_autopub_api_base() or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+    try:
+        headers = gdrive_uploader.build_drive_auth_headers(final_dir, auth_token=token)
+        snapshot = body.get("snapshot")
+        if not isinstance(snapshot, dict) or not snapshot:
+            ap_headers = {
+                "x-user-id": (request.headers.get("x-user-id") or _AP_DEFAULT_UID).strip(),
+                **({"Authorization": f"Bearer {token}"} if token else {}),
+            }
+            resp = http_requests.get(f"{api_base.rstrip('/')}/insights/overview", params={"days": 28}, headers=ap_headers, timeout=20)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Không lấy được dữ liệu Insights ({resp.status_code}): {resp.text[:200]}")
+            snapshot = resp.json() or {}
+
+        # Enrich account rows with matching local Vault Profile names for Muse
+        profiles = vault_manager.load_profiles() or []
+        account_to_profiles = {}
+        for prof in profiles:
+            pname = str(prof.get("name") or prof.get("slug") or "").strip()
+            for acc_id in (prof.get("account_ids") or []):
+                account_to_profiles.setdefault(str(acc_id), []).append(pname)
+        accounts = snapshot.get("accounts")
+        if isinstance(accounts, list):
+            for acc in accounts:
+                if isinstance(acc, dict):
+                    aid = str(acc.get("id") or "")
+                    if aid in account_to_profiles:
+                        acc["vault_profiles"] = account_to_profiles[aid]
+
+        res = gdrive_uploader.upload_insights_snapshot_to_drive(
+            final_dir=final_dir,
+            api_base=api_base,
+            auth_headers=headers,
+            snapshot_payload=snapshot,
         )
         return jsonify({"success": True, **res})
     except Exception as exc:
