@@ -300,7 +300,8 @@ def _test_encoder_works(ffmpeg_exe: str, encoder: str) -> bool:
     try:
         cmd = [
             ffmpeg_exe, "-y", "-nostdin",
-            "-f", "lavfi", "-i", "color=c=black:s=16x16:d=0.1",
+            "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+            "-pix_fmt", "yuv420p",
             "-c:v", encoder,
             "-f", "null", "-"
         ]
@@ -3207,15 +3208,18 @@ def render_reup_video(
     filters.append(f"{cur}subtitles='{escaped_ass}'[outv]")
 
     encoder = detect_best_encoder(ffmpeg_exe)
-    enc_args = ["-c:v", encoder]
-    if encoder == "libx264":
-        enc_args.extend(["-preset", "fast", "-crf", "18"])
-    elif encoder == "h264_nvenc":
-        enc_args.extend(["-preset", "fast", "-cq", "19"])
-    elif encoder == "h264_qsv":
-        enc_args.extend(["-preset", "fast", "-global_quality", "19"])
-    elif encoder == "h264_amf":
-        enc_args.extend(["-quality", "speed"])
+
+    def _build_enc_args(enc: str) -> List[str]:
+        args = ["-c:v", enc]
+        if enc == "libx264":
+            args.extend(["-preset", "fast", "-crf", "18"])
+        elif enc == "h264_nvenc":
+            args.extend(["-preset", "fast", "-cq", "19"])
+        elif enc == "h264_qsv":
+            args.extend(["-preset", "fast", "-global_quality", "19"])
+        elif enc == "h264_amf":
+            args.extend(["-quality", "speed"])
+        return args
 
     # target_dur & duration_sec already resolved before Section 3 above so loop inputs know stream length
     filter_str = ";".join(filters)
@@ -3229,68 +3233,83 @@ def render_reup_video(
     else:
         fc_args = ["-filter_complex", filter_str]
 
-    cmd = [
-        ffmpeg_exe, "-y", "-nostdin",
-        "-i", source_video,
-        "-i", mixed_audio_wav,
-    ] + extra_inputs + fc_args + [
-        "-map", "[outv]",
-        "-map", "1:a",
-        "-map_metadata", "-1",
-    ] + enc_args + [
-        "-r", "30",
-        "-pix_fmt", "yuv420p",
-        "-colorspace", "bt709",
-        "-color_trc", "bt709",
-        "-color_primaries", "bt709",
-        "-c:a", "aac", "-b:a", "192k",
-    ]
-    if target_dur > 0:
-        cmd.extend(["-t", f"{target_dur:.2f}"])
-    cmd.append(output_mp4)
+    def _run_ffmpeg_encode(use_encoder: str, use_hwaccel: bool) -> None:
+        hw_in_args = ["-hwaccel", "cuda"] if use_hwaccel else []
+        cmd = [
+            ffmpeg_exe, "-y", "-nostdin",
+        ] + hw_in_args + [
+            "-i", source_video,
+            "-i", mixed_audio_wav,
+        ] + extra_inputs + fc_args + [
+            "-map", "[outv]",
+            "-map", "1:a",
+            "-map_metadata", "-1",
+        ] + _build_enc_args(use_encoder) + [
+            "-r", "30",
+            "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709",
+            "-color_trc", "bt709",
+            "-color_primaries", "bt709",
+            "-c:a", "aac", "-b:a", "192k",
+        ]
+        if target_dur > 0:
+            cmd.extend(["-t", f"{target_dur:.2f}"])
+        cmd.append(output_mp4)
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    default_tracker.register_process(proc)
-    tail_lines = []
-    start_ts = time.monotonic()
-    last_ui_pct = 80
+        mode_lbl = f"{use_encoder} (GPU CUDA)" if use_hwaccel else (f"{use_encoder} (GPU)" if use_encoder != "libx264" else "libx264 (CPU)")
+        default_tracker.log(f"🎞️ [Encoder] Đang render bằng {mode_lbl}")
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        default_tracker.register_process(proc)
+        tail_lines = []
+        start_ts = time.monotonic()
+        last_ui_pct = 80
+        try:
+            while True:
+                default_tracker.check_cancelled()
+                line = proc.stderr.readline() if proc.stderr else ""
+                if line:
+                    s_line = line.strip()
+                    if s_line:
+                        tail_lines.append(s_line)
+                        if len(tail_lines) > 20:
+                            tail_lines.pop(0)
+                        if duration_sec > 0:
+                            m_t = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", s_line)
+                            if m_t:
+                                cur_s = int(m_t.group(1)) * 3600 + int(m_t.group(2)) * 60 + float(m_t.group(3))
+                                pct = min(95, 80 + int((cur_s / duration_sec) * 15))
+                                if pct > last_ui_pct:
+                                    last_ui_pct = pct
+                                    default_tracker.update_progress(pct, f"FFmpeg đang dựng video ({cur_s:.0f}s/{duration_sec:.0f}s)...")
+                else:
+                    if proc.poll() is not None:
+                        break
+                    if time.monotonic() - start_ts > max(900, int(duration_sec * 4)):
+                        proc.kill()
+                        raise RuntimeError("FFmpeg render Reup quá thời gian cho phép.")
+                    time.sleep(0.1)
+
+            if proc.returncode != 0:
+                raise RuntimeError(f"FFmpeg render Reup lỗi ({proc.returncode}): {' | '.join(tail_lines[-6:])}")
+        finally:
+            default_tracker.unregister_process(proc)
+
     try:
-        while True:
-            default_tracker.check_cancelled()
-            line = proc.stderr.readline() if proc.stderr else ""
-            if line:
-                s_line = line.strip()
-                if s_line:
-                    tail_lines.append(s_line)
-                    if len(tail_lines) > 20:
-                        tail_lines.pop(0)
-                    if duration_sec > 0:
-                        m_t = re.search(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", s_line)
-                        if m_t:
-                            cur_s = int(m_t.group(1)) * 3600 + int(m_t.group(2)) * 60 + float(m_t.group(3))
-                            pct = min(95, 80 + int((cur_s / duration_sec) * 15))
-                            if pct > last_ui_pct:
-                                last_ui_pct = pct
-                                default_tracker.update_progress(pct, f"FFmpeg đang dựng video ({cur_s:.0f}s/{duration_sec:.0f}s)...")
-            else:
-                if proc.poll() is not None:
-                    break
-                if time.monotonic() - start_ts > max(900, int(duration_sec * 4)):
-                    proc.kill()
-                    raise RuntimeError("FFmpeg render Reup quá thời gian cho phép.")
-                time.sleep(0.1)
-
-        if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg render Reup lỗi ({proc.returncode}): {' | '.join(tail_lines[-6:])}")
-    finally:
-        default_tracker.unregister_process(proc)
+        _run_ffmpeg_encode(encoder, encoder == "h264_nvenc")
+    except Exception as hw_err:
+        if encoder != "libx264":
+            default_tracker.log(f"⚠️ Encoder {encoder} gặp lỗi ({hw_err}), tự fallback về libx264 (CPU)...", level="WARN")
+            _run_ffmpeg_encode("libx264", False)
+        else:
+            raise
 
     return output_mp4
 
@@ -3675,7 +3694,8 @@ def run_reup_pipeline(
     out_mp4 = os.path.join(FINAL_DIR, output_filename)
     out_dir = os.path.dirname(out_mp4)
     os.makedirs(out_dir, exist_ok=True)
-    _emit_log(f"🎞️ [FFmpeg] Dựng MP4 ({len(render_boxes)} hộp che | sub Y={int(sub_layout['subtitle_y_percent']*100)}%): {output_filename}", progress=86)
+    enc_used = detect_best_encoder(get_ffmpeg_exe())
+    _emit_log(f"🎞️ [FFmpeg • {enc_used}] Dựng MP4 ({len(render_boxes)} hộp che | sub Y={int(sub_layout['subtitle_y_percent']*100)}%): {output_filename}", progress=86)
     import watermark_helper
     eff_profile_slug = str(profile_slug or cfg.get("default_profile_slug") or "default").strip() or "default"
     _eff_logo, _eff_wm_text = watermark_helper.resolve_effective_watermark(

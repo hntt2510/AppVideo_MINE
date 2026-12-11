@@ -198,3 +198,29 @@ def test_stream_download_file_aborts_slow_cdn_when_next_candidate_exists(tmp_pat
             min_speed_bps=50 * 1024,
         )
     assert progress_events  # ensured live progress callback fired before abort
+
+
+def test_detect_best_encoder_probes_256x256_and_nvenc_uses_cuda_decode(monkeypatch):
+    _ensure_paths()
+    import subprocess
+    import reup_pipeline as rp
+
+    seen_cmds = []
+
+    def fake_run(cmd, *a, **kw):
+        seen_cmds.append(list(cmd))
+        if "-encoders" in cmd:
+            return MagicMock(stdout=" V..... h264_nvenc\n V..... libx264\n", returncode=0)
+        return MagicMock(stdout="", returncode=0)
+
+    monkeypatch.setattr(rp, "_CACHED_ENCODER", None)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    enc = rp.detect_best_encoder("ffmpeg")
+    assert enc == "h264_nvenc"
+    probe_cmds = [c for c in seen_cmds if "lavfi" in c]
+    assert probe_cmds and any("s=256x256" in tok for tok in probe_cmds[0])
+    assert not any("s=16x16" in tok for tok in probe_cmds[0])
+
+    rp_text = (Path(__file__).resolve().parents[1] / "src" / "reup_pipeline.py").read_text(encoding="utf-8")
+    assert '"-hwaccel", "cuda"' in rp_text
+    assert '_run_ffmpeg_encode("libx264", False)' in rp_text

@@ -1328,29 +1328,45 @@ def compose_video(bg_video: str, audio_path: str, timeline: list[dict],
 
     filter_complex = ";".join(filter_chains)
 
-    cmd = [
-        exe, "-y",
-        *inputs,
-        "-filter_complex", filter_complex,
-        "-map", prev_stream,
-        "-map", "1:a",
-        "-r", str(fps),
-        "-c:v", "libx264",
-        "-preset", video_preset,
-        "-crf", video_crf,
-        "-c:a", "aac",
-        "-b:a", "256k",
-        "-pix_fmt", "yuv420p",
-        "-colorspace", "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc", "bt709",
-        "-t", f"{total_duration:.2f}",
-        "-movflags", "+faststart",
-        output_path
-    ]
+    try:
+        import reup_pipeline as _rp_enc
+        best_enc = _rp_enc.detect_best_encoder(exe)
+    except Exception:
+        best_enc = "libx264"
 
-    tracker.log(f"⏳ FFmpeg đang render video Studio ({fps} FPS, CRF {video_crf}, BT.709, Slide-Up Animation)...")
-    res = tracker.run_cancellable_subprocess(cmd, text=True)
+    def _build_studio_cmd(use_enc: str):
+        if use_enc == "h264_nvenc":
+            v_enc_args = ["-c:v", "h264_nvenc", "-preset", "fast", "-cq", str(video_crf)]
+        elif use_enc == "h264_qsv":
+            v_enc_args = ["-c:v", "h264_qsv", "-preset", "fast", "-global_quality", str(video_crf)]
+        elif use_enc == "h264_amf":
+            v_enc_args = ["-c:v", "h264_amf", "-quality", "speed"]
+        else:
+            v_enc_args = ["-c:v", "libx264", "-preset", video_preset, "-crf", video_crf]
+        return [
+            exe, "-y",
+            *inputs,
+            "-filter_complex", filter_complex,
+            "-map", prev_stream,
+            "-map", "1:a",
+            "-r", str(fps),
+            *v_enc_args,
+            "-c:a", "aac",
+            "-b:a", "256k",
+            "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-t", f"{total_duration:.2f}",
+            "-movflags", "+faststart",
+            output_path
+        ]
+
+    tracker.log(f"⏳ FFmpeg đang render video Studio ({best_enc}, {fps} FPS, CRF {video_crf}, BT.709, Slide-Up Animation)...")
+    res = tracker.run_cancellable_subprocess(_build_studio_cmd(best_enc), text=True)
+    if res.returncode != 0 and best_enc != "libx264":
+        tracker.log(f"⚠️ Encoder {best_enc} lỗi ({res.stderr[-200:]}), chuyển fallback sang libx264 (CPU)...")
+        res = tracker.run_cancellable_subprocess(_build_studio_cmd("libx264"), text=True)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg composite lỗi:\n{res.stderr[-1000:]}")
     tracker.log(f"✅ FFmpeg xuất video chất lượng cao thành công: {output_path}")
