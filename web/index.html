@@ -728,7 +728,7 @@
             </div>
           </div>
           <div class="flex flex-wrap gap-1.5 text-[11px]">
-            <button v-for="flt in [{id:'all',lbl:'Tất cả'},{id:'running',lbl:'Đang chạy'},{id:'ready_for_edit',lbl:'Chờ biên tập'},{id:'done',lbl:'Hoàn thành'},{id:'failed',lbl:'Lỗi'}]"
+            <button v-for="flt in [{id:'all',lbl:'Tất cả'},{id:'running',lbl:'Đang chạy'},{id:'done',lbl:'Hoàn thành'},{id:'failed',lbl:'Lỗi'}]"
               :key="flt.id" type="button" @click="reupJobStatusFilter = flt.id"
               :class="['px-2.5 py-1 rounded-full font-semibold cursor-pointer border transition', reupJobStatusFilter === flt.id ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80 hover:opacity-100']">
               {{ flt.lbl }}
@@ -775,9 +775,9 @@
                   <span v-else-if="j.status === 'done' && j.drive_status === 'failed'" class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 font-semibold" :title="j.drive_error || 'Lỗi đẩy Drive'">⚠️ Drive</span>
                   <span v-else-if="j.status === 'done'" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-500/20 text-slate-300 border border-slate-500/30 font-semibold" title="Chưa đẩy lên Google Drive">💾</span>
                   <span :class="['text-[11px] font-semibold inline-flex items-center gap-1',
-                    j.status === 'done' ? 'text-emerald-400' : (j.status === 'failed' || j.status === 'cancelled' ? 'text-rose-400' : (j.status === 'ready_for_edit' ? 'text-amber-400' : 'text-sky-400'))]">
+                    j.status === 'done' ? 'text-emerald-400' : (j.status === 'failed' || j.status === 'cancelled' ? 'text-rose-400' : 'text-sky-400')]">
                     <i v-if="['queued','preparing','rendering'].includes(j.status)" class="fa-solid fa-spinner fa-spin text-[10px]"></i>
-                    {{ j.status === 'done' ? 'Hoàn thành' : (j.status === 'ready_for_edit' ? 'Chờ biên tập' : (j.status === 'failed' ? 'Lỗi' : (j.status === 'cancelled' ? 'Đã hủy' : (j.status + ' (' + (j.progress || 0) + '%)')))) }}
+                    {{ j.status === 'done' ? 'Hoàn thành' : (j.status === 'failed' ? 'Lỗi' : (j.status === 'cancelled' ? 'Đã hủy' : (j.status + ' (' + (j.progress || 0) + '%)'))) }}
                   </span>
                   <button v-if="['failed','cancelled'].includes(j.status)" type="button" @click.stop="retryReupJob(j)"
                     class="px-1.5 py-0.5 rounded bg-amber-600/85 hover:bg-amber-500 text-white text-[10px] font-bold cursor-pointer"
@@ -807,7 +807,7 @@
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <button v-if="['failed','cancelled'].includes(selectedReupJob.status)" type="button" @click="retryReupJob(selectedReupJob)" class="px-3 py-1.5 rounded-lg text-xs bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer">🔄 Thử Lại</button>
-                <button v-if="['done','ready_for_edit'].includes(selectedReupJob.status)" type="button" @click="recreateReupJobFromScratch(selectedReupJob)"
+                <button v-if="selectedReupJob.status === 'done'" type="button" @click="recreateReupJobFromScratch(selectedReupJob)"
                   class="px-3 py-1.5 rounded-lg text-xs border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 font-semibold cursor-pointer"
                   title="Tải, AI OCR, dịch thoại &amp; render lại toàn bộ từ đầu trên đúng Job này (dùng cài đặt mới nhất)">🔁 Tạo lại từ đầu</button>
                 <button type="button" @click="saveReupJobSegments()" class="px-3 py-1.5 rounded-lg text-xs datta-btn-purple cursor-pointer">💾 Lưu Kịch Bản</button>
@@ -8144,15 +8144,10 @@
               </button>
 
               <template v-else-if="reupHubDetected.mode === 'videos'">
-                <button type="button" @click="createReupEditorJob()"
-                  class="px-4 py-2 rounded-lg text-xs datta-btn-purple cursor-pointer flex items-center gap-1.5">
-                  <i class="fa-solid fa-scissors"></i>
-                  <span>Tạo Job &amp; Biên Tập Từng Câu ({{ reupHubDetected.count }})</span>
-                </button>
                 <button type="button" @click="startReupPipeline()" :disabled="pipelineState.is_running"
                   class="px-4 py-2 rounded-lg text-xs datta-btn-teal cursor-pointer disabled:opacity-50 flex items-center gap-1.5">
                   <i class="fa-solid fa-bolt"></i>
-                  <span>Chạy Reup Tự Động</span>
+                  <span>Chạy Reup Tự Động ({{ reupHubDetected.count }})</span>
                 </button>
                 <button type="button" @click="crawlReupLinks()" :disabled="reup.isCrawling"
                   class="px-3 py-2 rounded-lg border text-xs font-semibold cursor-pointer">
@@ -8251,8 +8246,8 @@
               <div class="font-bold truncate">{{ item.title || item.url }}</div>
               <div class="text-[11px] opacity-70">{{ item.platform }} • {{ item.duration_str || '' }}</div>
             </div>
-            <button type="button" @click="reupHubInput = item.url; syncReupHubInput(); createReupEditorJob();"
-              class="px-2.5 py-1 rounded datta-btn-purple shrink-0 cursor-pointer">Biên tập</button>
+            <button type="button" @click="startReupPipeline(item.url)"
+              class="px-2.5 py-1 rounded datta-btn-teal shrink-0 cursor-pointer">Reup</button>
           </div>
         </div>
       </section>
@@ -8421,7 +8416,6 @@
               <span v-else class="text-[10px] opacity-50">—</span>
               <div class="flex items-center gap-1.5">
                 <button type="button" @click="updateCreatorVideoRights(v.video_key, 'approved_for_reup')" class="px-2.5 py-1 rounded-lg border border-slate-500/30 text-[11px] font-semibold cursor-pointer hover:border-[#789575]">Duyệt</button>
-                <button type="button" @click="openCreatorVideoInReupEditor(v)" class="px-2.5 py-1 rounded-lg datta-btn-purple text-[11px] cursor-pointer">Biên tập</button>
                 <button v-if="v.dedup_status === 'duplicate_processed'" type="button" @click="reprocessSingleCreatorVideo(v)" class="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer hover:bg-amber-500/20">♻️ Reup lại</button>
                 <button v-else-if="v.dedup_status === 'duplicate_in_queue'" type="button" disabled class="px-2.5 py-1 rounded-lg border border-slate-500/30 text-[11px] opacity-50 cursor-not-allowed">⏳ Đang chạy</button>
                 <button v-else type="button" @click="runSingleCreatorVideo(v)" class="px-2.5 py-1 rounded-lg datta-btn-teal text-[11px] cursor-pointer">Reup</button>
@@ -15062,11 +15056,6 @@
                     if (updated.drive_folder_id) this.selectedReupJob.drive_folder_id = updated.drive_folder_id;
                   } else {
                     this.selectedReupJob = { ...updated, logs: freshLogs };
-                    if (prevSt !== nextSt && nextSt === 'ready_for_edit') {
-                      this.reupSegmentsDirty = false;
-                      this.reupMaskDirty = false;
-                      this.reupPreviewBust = Date.now();
-                    }
                   }
                 } else {
                   this.selectedReupJob = data.jobs.length ? data.jobs[0] : null;
@@ -15096,26 +15085,13 @@
             }
           } catch (e) {}
         },
-        async openCreatorVideoInReupEditor(v) {
-          if (!v || !v.video_url) {
-            this.notify('⚠️ Video này thiếu link nguồn để biên tập.', 'error');
-            return;
-          }
-          const prof = (v.target_profile_slug || (this.selectedReupProfileSlug !== 'auto' ? this.selectedReupProfileSlug : '') || 'default');
-          await this._submitReupJobs([v.video_url], {
-            autoRender: false,
-            title: v.title || '',
-            creatorVideoKey: v.video_key || '',
-            profileSlug: prof
-          });
-        },
         async _submitReupJobs(urls, opts = {}) {
           const list = Array.from(new Set((urls || []).map(u => String(u || '').trim()).filter(Boolean)));
           if (!list.length) {
             this.notify('⚠️ Vui lòng nhập ít nhất 1 link video để tạo Job Reup.', 'warning');
             return;
           }
-          const autoRender = Boolean(opts.autoRender);
+          const autoRender = opts.autoRender !== false;
           const profSlug = String(opts.profileSlug || (this.selectedReupProfileSlug !== 'auto' ? this.selectedReupProfileSlug : '') || 'default').trim() || 'default';
           try {
             const res = await fetch('/api/reup/jobs', {
@@ -15135,9 +15111,7 @@
             const data = await res.json();
             if (data.success && Array.isArray(data.jobs) && data.jobs.length) {
               this.notify(
-                autoRender
-                  ? `🚀 Đã tạo ${data.jobs.length} Job Reup Tự Động! Đang chạy trong Hàng đợi Reup.`
-                  : `✅ Đã tạo ${data.jobs.length} Job Reup! Đang tải & bóc thoại để biên tập.`,
+                `🚀 Đã tạo ${data.jobs.length} Job Reup Tự Động! Đang chạy trong Hàng đợi Reup.`,
                 'success'
               );
               await this.loadReupJobs();
@@ -15151,10 +15125,6 @@
           } catch (e) {
             this.notify('❌ Lỗi tạo Job Reup: ' + (e.message || e), 'error');
           }
-        },
-        async createReupEditorJob() {
-          const lines = (this.reup.urlsText || '').split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean);
-          await this._submitReupJobs(lines, { autoRender: false });
         },
         toggleSelectAllFilteredReupJobs() {
           const filteredIds = (this.filteredReupJobs || []).map(j => j.job_id);

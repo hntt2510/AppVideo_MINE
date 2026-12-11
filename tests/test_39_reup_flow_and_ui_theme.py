@@ -47,7 +47,8 @@ def test_reup_buttons_never_jump_to_threads_pipeline_and_use_sage_gsap():
     assert "/static/js/ScrollTrigger.min.js" in html
     assert "/static/js/studio_motion.js" in html
     assert "showToast(msg, type = 'success')" in html
-    assert "openCreatorVideoInReupEditor(v)" in html
+    assert "openCreatorVideoInReupEditor" not in html
+    assert "Chờ biên tập" not in html
     assert "filteredReupJobs()" in html
 
     css_text = (ROOT_DIR / "static" / "css" / "dashboard_theme.css").read_text(encoding="utf-8")
@@ -94,8 +95,9 @@ def test_reup_buttons_never_jump_to_threads_pipeline_and_use_sage_gsap():
             chk = subprocess.run(["node", "--check", "-"], input=js_block, text=True, capture_output=True)
             assert chk.returncode == 0, f"Inline script #{idx_s} syntax error: {chk.stderr}"
 
-    # Creator card 'Bien tap' button must call openCreatorVideoInReupEditor without clobbering reupHubInput
-    assert '@click="openCreatorVideoInReupEditor(v)"' in html
+    # Streamlined flow: no intermediate 'Chờ biên tập' button on creator cards or Smart Reup Hub
+    assert "Tạo Job &amp; Biên Tập Từng Câu" not in html
+    assert "openCreatorVideoInReupEditor" not in html
 
 
 def test_reup_studio_two_stage_e2e_prepare_edit_render_and_lifecycle(tmp_path, monkeypatch):

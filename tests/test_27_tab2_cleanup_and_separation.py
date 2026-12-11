@@ -26,7 +26,8 @@ def test_tab2_clean_separation_and_minimal_cookie_ui():
     assert "reupHubDetected" in html
     assert "sharedReupCookiesText" in html
     assert "startCreatorCookieCrawl" in html
-    assert "createReupEditorJob" in html
+    assert "Chờ biên tập" not in html
+    assert "createReupEditorJob" not in html
     assert "saveReupCookies" in html
     assert "_isCreatorProfileUrl" in html
     assert "Kho Video Creator" in html
@@ -37,7 +38,7 @@ def test_tab2_clean_separation_and_minimal_cookie_ui():
     assert "Xóa cookie đã lưu" not in html
     assert 'v-model="reup.crawlPlatform"' not in html
     assert 'v-model="reup.browserCookies"' not in html
-    assert "clearReupCookies" not in html
+    assert "clearReupCookies" in html
 
     # TASK 06: Platform & Creator isolation helpers + non-fabricated title fallback
     assert "_scopeCreatorQueryToProfile" in html

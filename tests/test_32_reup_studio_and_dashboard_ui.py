@@ -94,4 +94,5 @@ def test_datta_able_sidebar_and_stream_separation_in_html():
     assert "reup_editor" in html
     assert "reup_settings" in html
     assert "toggleUiTheme()" in html
-    assert "createReupEditorJob()" in html
+    assert "Chờ biên tập" not in html
+    assert "createReupEditorJob()" not in html
