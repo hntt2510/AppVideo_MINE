@@ -91,13 +91,14 @@ def test_upload_studio_video_to_drive_creates_video_folder_with_full_bundle(tmp_
         create_video_subfolder=True,
     )
 
-    # Folder hierarchy: root -> Reup -> Hay Ho Mỗi Ngày -> 2026-12-09_15h50_clip
+    # Folder hierarchy: root -> 06_Approved -> Reup -> Hay Ho Mỗi Ngày -> 2026-12-09_15h50_clip
     assert folder_calls == [
-        ("root_fld", "Reup"),
-        ("fld_1_Reup", "Hay Ho Mỗi Ngày"),
-        ("fld_2_Hay Ho Mỗi Ngày", "2026-12-09_15h50_clip"),
+        ("root_fld", "06_Approved"),
+        ("fld_1_06_Approved", "Reup"),
+        ("fld_2_Reup", "Hay Ho Mỗi Ngày"),
+        ("fld_3_Hay Ho Mỗi Ngày", "2026-12-09_15h50_clip"),
     ]
-    expected_vid_fld = "fld_3_2026-12-09_15h50_clip"
+    expected_vid_fld = "fld_4_2026-12-09_15h50_clip"
 
     # All 4 bundle files landed inside the EXACT per-video Drive folder!
     assert [u["drive_name"] for u in uploaded] == [mp4_name, "thumbnail.jpg", "caption.txt", "meta.json"]

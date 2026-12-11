@@ -1425,6 +1425,9 @@ HTML_TEMPLATE = """
             <button type="button" @click="cleanSelectedReupVaultLocal()" class="px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold cursor-pointer" title="Xóa file MP4 nặng trên PC cho các video đã lên Drive — vẫn giữ Drive &amp; lịch sử chống đăng trùng">
               🧹 Dọn nhẹ PC (Giữ Drive)
             </button>
+            <button type="button" @click="syncWorkspaceMetaToDrive()" class="px-3 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 text-indigo-300 font-semibold cursor-pointer" title="Đồng bộ 09_Page_Profiles &amp; 08_Analytics lên AI_WORKSPACE Drive cho Muse đọc">
+              📊 Đồng bộ 08/09 Drive
+            </button>
             <button v-if="reupDripSelectedFiles.length" type="button" @click="deleteSelectedReupVaultVideos()" class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-rose-400 font-semibold cursor-pointer">
               🗑️ Xóa hẳn đã chọn ({{ reupDripSelectedFiles.length }})
             </button>
@@ -1549,7 +1552,7 @@ HTML_TEMPLATE = """
                   <span class="px-1.5 py-0.5 rounded sage-badge font-semibold">👤 {{ item.profile_name || item.profile_slug || 'default' }}</span>
                   <span v-if="item.lifecycle_label" class="px-1.5 py-0.5 rounded border border-slate-500/30 font-semibold">{{ item.lifecycle_label }}</span>
                   <span v-if="item.drive_url && item.local_deleted" class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 font-semibold">☁️ Drive · Nhẹ PC</span>
-                  <span v-else-if="item.drive_url" class="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold">☁️ Đã lên Drive</span>
+                  <span v-else-if="item.drive_url" class="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold">☁️ {{ (item.drive_stage === 'published' || item.lifecycle_status === 'published') ? '07_Published' : '06_Approved' }}</span>
                   <span v-else class="px-1.5 py-0.5 rounded bg-slate-500/15 text-slate-300 border border-slate-500/30 font-semibold">💾 Chỉ trên PC</span>
                   <span v-if="item.duration_sec">{{ item.duration_sec }}s</span>
                 </div>
@@ -1582,6 +1585,9 @@ HTML_TEMPLATE = """
               <button v-if="item.drive_url && !item.local_deleted" type="button" @click="cleanReupVaultLocal(item)"
                 class="px-2 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 text-[11px] font-semibold cursor-pointer"
                 title="Xóa file MP4 nặng trên PC cho nhẹ máy — vẫn giữ file trên Google Drive &amp; lịch sử chống đăng trùng">🧹 Dọn PC</button>
+              <button v-if="item.drive_url && item.drive_folder_id && item.drive_stage !== 'published' && item.lifecycle_status !== 'published'" type="button" @click="markVaultVideoPublishedOnDrive(item)"
+                class="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-[11px] font-semibold cursor-pointer"
+                title="Chuyển thư mục video từ 06_Approved sang 07_Published trên Drive">📦 Đã đăng → 07</button>
               <button v-if="!item.local_deleted && item.folder" type="button" @click="regenerateVideoThumbnail(item.folder)" :disabled="regeneratingThumbFolder === item.folder" class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Tạo lại ảnh bìa (Cắt frame + Nhãn vàng)">
                 {{ regeneratingThumbFolder === item.folder ? '⏳' : '🖼️ Tạo bìa' }}
               </button>
@@ -5421,6 +5427,9 @@ HTML_TEMPLATE = """
               <button v-if="item.drive_url && !item.local_deleted" type="button" @click="cleanReupVaultLocal(item)"
                 class="px-2 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-300 text-[11px] font-semibold cursor-pointer"
                 title="Xóa file MP4 nặng trên PC cho nhẹ máy — vẫn giữ file trên Google Drive &amp; lịch sử chống đăng trùng">🧹 Dọn PC</button>
+              <button v-if="item.drive_url && item.drive_folder_id && item.drive_stage !== 'published' && item.lifecycle_status !== 'published'" type="button" @click="markVaultVideoPublishedOnDrive(item)"
+                class="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-[11px] font-semibold cursor-pointer"
+                title="Chuyển thư mục video từ 06_Approved sang 07_Published trên Drive">📦 Đã đăng → 07</button>
               <button v-if="!item.local_deleted && item.folder" type="button" @click="regenerateVideoThumbnail(item.folder)" :disabled="regeneratingThumbFolder === item.folder" class="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50" title="Tạo lại ảnh bìa (Cắt frame + Nhãn vàng)">
                 {{ regeneratingThumbFolder === item.folder ? '⏳' : '🖼️ Tạo bìa' }}
               </button>
@@ -14450,6 +14459,50 @@ HTML_TEMPLATE = """
             `Đẩy ${jids.length} video thành phẩm của các Job đã chọn lên Google Drive?`
           );
         },
+        async markVaultVideoPublishedOnDrive(item) {
+          if (!item) return;
+          const label = item.title || item.folder || item.rel_video || 'video này';
+          if (!confirm(`Chuyển thư mục "${label}" từ 06_Approved sang 07_Published trên Google Drive?`)) return;
+          try {
+            const res = await fetch('/api/vault/videos/mark_published_drive', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: [{ rel_video: item.rel_video || '', folder: item.folder || '' }],
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.success && (data.moved_count || 0) > 0) {
+              this.notify('📦 Đã chuyển thư mục sang 07_Published trên Google Drive!', 'success');
+              await this.loadVaultVideos();
+            } else {
+              this.notify((data.errors && data.errors[0]) || data.error || 'Chưa chuyển được thư mục Drive.', 'warning');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi chuyển sang 07_Published: ' + (e.message || e), 'error');
+          }
+        },
+        async syncWorkspaceMetaToDrive() {
+          try {
+            this.notify('⏳ Đang đồng bộ 09_Page_Profiles & 08_Analytics lên AI_WORKSPACE Drive...', 'warning');
+            const res = await fetch('/api/drive/sync_workspace_meta', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.notify('📊 Đã đồng bộ xong profiles_registry.json (09) & workspace_inventory_snapshot.json (08)!', 'success');
+            } else {
+              this.notify('⚠️ Đồng bộ Drive thất bại: ' + (data.error || 'Kiểm tra kết nối Drive'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi đồng bộ Workspace Drive: ' + (e.message || e), 'error');
+          }
+        },
         async deleteSelectedReupVaultVideos() {
           const sel = (this.reupDripSelectedFiles || []).filter(Boolean);
           if (!sel.length) return;
@@ -15407,6 +15460,50 @@ HTML_TEMPLATE = """
             { job_ids: jids },
             `Đẩy ${jids.length} video thành phẩm của các Job đã chọn lên Google Drive?`
           );
+        },
+        async markVaultVideoPublishedOnDrive(item) {
+          if (!item) return;
+          const label = item.title || item.folder || item.rel_video || 'video này';
+          if (!confirm(`Chuyển thư mục "${label}" từ 06_Approved sang 07_Published trên Google Drive?`)) return;
+          try {
+            const res = await fetch('/api/vault/videos/mark_published_drive', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: [{ rel_video: item.rel_video || '', folder: item.folder || '' }],
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.success && (data.moved_count || 0) > 0) {
+              this.notify('📦 Đã chuyển thư mục sang 07_Published trên Google Drive!', 'success');
+              await this.loadVaultVideos();
+            } else {
+              this.notify((data.errors && data.errors[0]) || data.error || 'Chưa chuyển được thư mục Drive.', 'warning');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi chuyển sang 07_Published: ' + (e.message || e), 'error');
+          }
+        },
+        async syncWorkspaceMetaToDrive() {
+          try {
+            this.notify('⏳ Đang đồng bộ 09_Page_Profiles & 08_Analytics lên AI_WORKSPACE Drive...', 'warning');
+            const res = await fetch('/api/drive/sync_workspace_meta', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                token: (this.autopub && this.autopub.token) ? this.autopub.token : ''
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              this.notify('📊 Đã đồng bộ xong profiles_registry.json (09) & workspace_inventory_snapshot.json (08)!', 'success');
+            } else {
+              this.notify('⚠️ Đồng bộ Drive thất bại: ' + (data.error || 'Kiểm tra kết nối Drive'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi đồng bộ Workspace Drive: ' + (e.message || e), 'error');
+          }
         },
         async bulkRetryReupJobs() {
           const ids = (this.selectedReupJobIds || []).slice();
@@ -19025,6 +19122,68 @@ def api_vault_videos_clean_local():
         "freed_mb": round(freed_mb, 2),
         "errors": errors,
     })
+
+
+@app.route("/api/vault/videos/mark_published_drive", methods=["POST"])
+def api_vault_videos_mark_published_drive():
+    """Chuyển thư mục video từ `06_Approved` sang `07_Published` trên Google Drive."""
+    import vault_manager
+
+    body = request.get_json(silent=True) or {}
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        rel_v = str(body.get("rel_video") or "").strip()
+        folder_v = str(body.get("folder") or "").strip()
+        if not rel_v and not folder_v:
+            return jsonify({"success": False, "error": "Thiếu thông tin video cần chuyển sang 07_Published."}), 400
+        raw_items = [{"rel_video": rel_v, "folder": folder_v}]
+
+    moved_count = 0
+    errors = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        rel_v = str(item.get("rel_video") or "").strip()
+        folder_v = str(item.get("folder") or "").strip()
+        try:
+            res = vault_manager.mark_vault_video_published_on_drive(
+                FINAL_DIR,
+                rel_video=rel_v,
+                folder=folder_v,
+                auth_token=token,
+                sync_db=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
+            )
+            if res.get("moved"):
+                moved_count += 1
+        except Exception as exc:
+            errors.append(f"{rel_v or folder_v}: {exc}")
+
+    return jsonify({"success": True, "moved_count": moved_count, "errors": errors})
+
+
+@app.route("/api/drive/sync_workspace_meta", methods=["POST"])
+def api_drive_sync_workspace_meta():
+    """Đồng bộ `09_Page_Profiles/profiles_registry.json` & `08_Analytics/workspace_inventory_snapshot.json` lên AI_WORKSPACE."""
+    from pathlib import Path
+    import gdrive_uploader
+
+    body = request.get_json(silent=True) or {}
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
+    final_dir = Path(FINAL_DIR).resolve()
+    api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+    try:
+        headers = gdrive_uploader.build_drive_auth_headers(final_dir, auth_token=token)
+        res = gdrive_uploader.sync_workspace_metadata_to_drive(
+            final_dir=final_dir,
+            api_base=api_base,
+            auth_headers=headers,
+        )
+        return jsonify({"success": True, **res})
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 502
 
 
 @app.route("/api/vault/videos/delete", methods=["POST"])
