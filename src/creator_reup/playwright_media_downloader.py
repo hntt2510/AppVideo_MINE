@@ -376,8 +376,11 @@ def _stream_download_file(
     headers: Dict[str, str],
     jar: requests.cookies.RequestsCookieJar,
     min_bytes: int = 10240,
-    timeout: int = 60,
+    timeout: int = 45,
     http_get: Optional[Callable[..., Any]] = None,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    allow_slow_abort: bool = False,
+    min_speed_bps: float = 40 * 1024,
 ) -> str:
     """Download from the first working candidate URL into dest_path atomically via .part."""
     if not url_candidates:
@@ -392,6 +395,8 @@ def _stream_download_file(
         try:
             if part_path.exists():
                 part_path.unlink()
+            start_ts = time.monotonic()
+            last_report_ts = start_ts
             with getter(candidate, headers=headers, cookies=jar, stream=True, timeout=timeout) as resp:
                 resp.raise_for_status()
                 total_size = int(resp.headers.get("Content-Length") or 0)
@@ -401,6 +406,24 @@ def _stream_download_file(
                         if chunk:
                             f.write(chunk)
                             downloaded += len(chunk)
+                            now_ts = time.monotonic()
+                            elapsed = max(0.001, now_ts - start_ts)
+                            speed_bps = downloaded / elapsed
+                            if progress_cb and (now_ts - last_report_ts >= 5.0):
+                                last_report_ts = now_ts
+                                try:
+                                    progress_cb(downloaded, total_size, speed_bps)
+                                except Exception:
+                                    pass
+                            if (
+                                allow_slow_abort
+                                and elapsed >= 25.0
+                                and speed_bps < min_speed_bps
+                                and (total_size <= 0 or downloaded < int(total_size * 0.5))
+                            ):
+                                raise RuntimeError(
+                                    f"CDN stream quá chậm ({speed_bps / 1024.0:.1f} KB/s < {min_speed_bps / 1024.0:.0f} KB/s)"
+                                )
             if downloaded < min_bytes:
                 raise RuntimeError(f"Downloaded stream too small ({downloaded} bytes)")
             if total_size > 0 and downloaded < int(total_size * 0.95):
@@ -716,6 +739,7 @@ def download_douyin_with_playwright(
     playwright_factory: Optional[Callable[[], Any]] = None,
     http_get: Optional[Callable[..., Any]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Download watermark-free Douyin video via Playwright detail API intercept + strict target_vid CDN verification."""
     def _log(msg: str) -> None:
@@ -932,6 +956,25 @@ def download_douyin_with_playwright(
     silent_fallback_path = work_path / "_silent_fallback.mp4"
     silent_fallback_info: Optional[Dict[str, Any]] = None
     last_dl_err = ""
+    def _dl_progress(downloaded: int, total_size: int, speed_bps: float) -> None:
+        mb_done = downloaded / (1024.0 * 1024.0)
+        kb_s = speed_bps / 1024.0
+        if total_size > 0:
+            mb_tot = total_size / (1024.0 * 1024.0)
+            ratio = min(1.0, downloaded / float(total_size))
+            pct = 12 + int(round(ratio * 12.0))
+            msg = f"⬇️ [Douyin CDN] Đang tải {mb_done:.1f}/{mb_tot:.1f} MB ({int(ratio * 100)}%) • {kb_s:.0f} KB/s"
+        else:
+            pct = 18
+            msg = f"⬇️ [Douyin CDN] Đang tải {mb_done:.1f} MB • {kb_s:.0f} KB/s"
+        if progress_cb:
+            try:
+                progress_cb(pct, msg)
+                return
+            except Exception:
+                pass
+        _log(msg)
+
     try:
         for cand_idx, cand_url in enumerate(cdn_urls):
             try:
@@ -942,6 +985,8 @@ def download_douyin_with_playwright(
                     jar=jar,
                     min_bytes=50 * 1024,
                     http_get=http_get,
+                    progress_cb=_dl_progress,
+                    allow_slow_abort=(cand_idx < len(cdn_urls) - 1),
                 )
                 probe_res = validate_downloaded_media(str(dest_path), ffmpeg_exe=ffmpeg_exe)
                 if probe_res.get("probed") and not probe_res.get("has_audio") and cand_idx < len(cdn_urls) - 1:

@@ -220,11 +220,13 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
 
     try:
         from reup_pipeline import (
+            _make_gemini_client,
             iter_gemini_candidates,
             mark_gemini_pair_error,
             mark_gemini_pair_success,
         )
     except Exception:
+        _make_gemini_client = None
         iter_gemini_candidates = None
         mark_gemini_pair_error = None
         mark_gemini_pair_success = None
@@ -238,7 +240,11 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
     clients: Dict[str, Any] = {}
     for key, model_name in pairs:
         try:
-            client = clients.get(key) or genai.Client(api_key=key)
+            client = clients.get(key) or (
+                _make_gemini_client(key, timeout_ms=45000)
+                if _make_gemini_client is not None
+                else genai.Client(api_key=key)
+            )
             clients[key] = client
             res = client.models.generate_content(
                 model=model_name,

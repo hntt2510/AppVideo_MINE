@@ -44,6 +44,9 @@ REUP_MANUAL_COOKIES_PATH = os.path.join(BASE_DIR, "data", "reup_cookies.txt")
 _CACHED_ENCODER: Optional[str] = None
 _GEMINI_STATE_LOCK = threading.Lock()
 _GEMINI_COOLDOWN: Dict[Tuple[str, str], float] = {}
+_GEMINI_DEAD_KEYS: Dict[str, float] = {}
+_GEMINI_MODEL_FAILS: Dict[str, int] = {}
+_GEMINI_MODEL_COOLDOWN: Dict[str, float] = {}
 _GEMINI_RETIRED_MODELS: set = set()
 _GEMINI_RR_CURSOR: int = 0
 
@@ -112,10 +115,33 @@ def _get_gemini_keys() -> List[str]:
     return keys
 
 
+def _make_gemini_client(api_key: str, timeout_ms: int = 45000):
+    """Create a genai.Client with an HTTP timeout (falling back safely for test mocks)."""
+    from google import genai
+
+    try:
+        return genai.Client(api_key=api_key, http_options={"timeout": int(timeout_ms)})
+    except TypeError:
+        return genai.Client(api_key=api_key)
+
+
 def is_gemini_pair_cooled(api_key: str, model: str) -> bool:
-    """Return True if `(api_key, model)` is currently in cooldown."""
+    """Return True if `api_key` is dead, `model` is congested, or `(api_key, model)` is cooled."""
     now = time.monotonic()
     with _GEMINI_STATE_LOCK:
+        dead_exp = _GEMINI_DEAD_KEYS.get(api_key)
+        if dead_exp is not None:
+            if now >= dead_exp:
+                _GEMINI_DEAD_KEYS.pop(api_key, None)
+            else:
+                return True
+        m_exp = _GEMINI_MODEL_COOLDOWN.get(model)
+        if m_exp is not None:
+            if now >= m_exp:
+                _GEMINI_MODEL_COOLDOWN.pop(model, None)
+                _GEMINI_MODEL_FAILS[model] = 0
+            else:
+                return True
         exp = _GEMINI_COOLDOWN.get((api_key, model))
         if exp is None:
             return False
@@ -133,6 +159,7 @@ def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bo
     if "404" in err_s or "not_found" in low_e or "no longer available" in low_e:
         with _GEMINI_STATE_LOCK:
             _GEMINI_RETIRED_MODELS.add(model)
+            _GEMINI_MODEL_COOLDOWN.pop(model, None)
         return True, False
 
     is_invalid = any(
@@ -141,6 +168,7 @@ def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bo
     )
     if is_invalid:
         with _GEMINI_STATE_LOCK:
+            _GEMINI_DEAD_KEYS[api_key] = time.monotonic() + 1800.0
             _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + 1800.0
         try:
             import db_store
@@ -151,7 +179,7 @@ def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bo
 
     is_quota = any(tok in low_e for tok in ("429", "resource_exhausted", "quota"))
     is_transient_err = any(
-        tok in low_e for tok in ("503", "unavailable", "deadline", "timeout", "500")
+        tok in low_e for tok in ("503", "504", "unavailable", "deadline", "timeout", "500")
     )
     if is_quota:
         retry_sec = 0
@@ -181,7 +209,13 @@ def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bo
 
     if is_transient_err:
         with _GEMINI_STATE_LOCK:
-            _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + 20.0
+            _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + 30.0
+            fails = int(_GEMINI_MODEL_FAILS.get(model, 0)) + 1
+            _GEMINI_MODEL_FAILS[model] = fails
+            # If the same model stalls/congests (503/504/timeout) repeatedly across keys,
+            # temporarily demote the entire model so other keys immediately jump to healthy models.
+            if fails >= 2:
+                _GEMINI_MODEL_COOLDOWN[model] = time.monotonic() + 180.0
         return False, True
 
     return False, False
@@ -190,7 +224,10 @@ def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bo
 def mark_gemini_pair_success(api_key: str, model: str) -> None:
     """Clear cooldown for `(api_key, model)` and reset error count in DB."""
     with _GEMINI_STATE_LOCK:
+        _GEMINI_DEAD_KEYS.pop(api_key, None)
         _GEMINI_COOLDOWN.pop((api_key, model), None)
+        _GEMINI_MODEL_FAILS[model] = 0
+        _GEMINI_MODEL_COOLDOWN.pop(model, None)
     try:
         import db_store
         db_store.report_key_success(api_key)
@@ -204,7 +241,7 @@ def iter_gemini_candidates(
     *,
     include_cooled_fallback: bool = True,
 ) -> List[Tuple[str, str]]:
-    """Build model-first `(api_key, model)` list rotating across ALL active keys."""
+    """Build healthy `(api_key, model)` list, rotating across all active keys and demoting congested models."""
     global _GEMINI_RR_CURSOR
     clean_keys = [k for k in (keys or []) if k]
     if not clean_keys or not models:
@@ -219,23 +256,43 @@ def iter_gemini_candidates(
         for pair, exp in list(_GEMINI_COOLDOWN.items()):
             if now >= exp:
                 _GEMINI_COOLDOWN.pop(pair, None)
+        for dk, exp in list(_GEMINI_DEAD_KEYS.items()):
+            if now >= exp:
+                _GEMINI_DEAD_KEYS.pop(dk, None)
+        for dm, exp in list(_GEMINI_MODEL_COOLDOWN.items()):
+            if now >= exp:
+                _GEMINI_MODEL_COOLDOWN.pop(dm, None)
+                _GEMINI_MODEL_FAILS[dm] = 0
         cooled_pairs = set(_GEMINI_COOLDOWN.keys())
+        dead_keys = set(_GEMINI_DEAD_KEYS.keys())
+        cooled_models = set(_GEMINI_MODEL_COOLDOWN.keys())
 
     ordered_keys = clean_keys[start:] + clean_keys[:start]
     active_models = [m for m in models if m and m not in retired]
     if not active_models:
         active_models = list(models)
 
+    healthy_models = [m for m in active_models if m not in cooled_models]
+    congested_models = [m for m in active_models if m in cooled_models]
+    prioritized_models = healthy_models + congested_models
+
     candidates: List[Tuple[str, str]] = []
-    for m in active_models:
+    for m in prioritized_models:
         for k in ordered_keys:
-            if (k, m) not in cooled_pairs:
-                candidates.append((k, m))
+            if k in dead_keys or m in cooled_models or (k, m) in cooled_pairs:
+                continue
+            candidates.append((k, m))
 
     if not candidates and include_cooled_fallback:
-        for m in active_models:
+        for m in prioritized_models:
             for k in ordered_keys:
+                if k in dead_keys:
+                    continue
                 candidates.append((k, m))
+        if not candidates:
+            for m in prioritized_models:
+                for k in ordered_keys:
+                    candidates.append((k, m))
     return candidates
 
 
@@ -1053,7 +1110,7 @@ def _translate_search_keyword_to_zh(keyword: str) -> str:
             clients: Dict[str, Any] = {}
             for key, m in iter_gemini_candidates(keys, kw_models):
                 try:
-                    client = clients.get(key) or genai.Client(api_key=key)
+                    client = clients.get(key) or _make_gemini_client(key, timeout_ms=25000)
                     clients[key] = client
                     res = client.models.generate_content(model=m, contents=prompt)
                     zh = (getattr(res, "text", None) or "").strip().splitlines()[0].strip()
@@ -1247,6 +1304,7 @@ def download_video_from_url(
     browser_cookies: str = "",
     custom_cookies: str = "",
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> str:
     """
     Tải video từ link (YouTube/TikTok/Douyin/Bilibili/FB) về work_dir/source.mp4.
@@ -1281,6 +1339,7 @@ def download_video_from_url(
                 custom_cookies=custom_cookies,
                 ffmpeg_exe=ffmpeg_exe,
                 log_cb=log_cb,
+                progress_cb=progress_cb,
             )
             default_tracker.update_progress(24, "Đã tải xong video Douyin qua Playwright.")
             _emit(
@@ -1452,6 +1511,8 @@ def extract_and_translate_segments(
     translation_mode: str = "viral",
     custom_prompt: str = "",
     duration_sec: float = 0.0,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict:
     """
     Trích audio (hoặc frame nếu không có audio) để Gemini Multimodal AI:
@@ -1496,7 +1557,20 @@ def extract_and_translate_segments(
         mode_desc = "Bản địa hóa tự nhiên tiếng Việt, ngắn gọn, cuốn hút."
 
     extra_note = f"\nYêu cầu thêm từ người dùng: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
-    models = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+
+    def _emit_script_progress(pct: int, msg: str, log_line: str = "") -> None:
+        default_tracker.update_progress(pct, msg)
+        if progress_cb:
+            try:
+                progress_cb(pct, msg)
+            except Exception:
+                pass
+        elif log_line and log_cb:
+            try:
+                log_cb(log_line)
+            except Exception:
+                pass
 
     def _coerce_gemini_payload(raw_txt: str) -> Dict:
         txt = (raw_txt or "").strip()
@@ -1512,16 +1586,18 @@ def extract_and_translate_segments(
             raise ValueError(f"Expected JSON object from Gemini, got {type(data).__name__}")
         return data
 
-    def _call_gemini_json(req_parts: List) -> Dict:
+    def _call_gemini_json(req_parts: List, context_label: str = "") -> Dict:
         primary_err = None
         last_err = None
         clients: Dict[str, Any] = {}
+        rot_logs = 0
         for round_idx in range(2):
             saw_transient = False
             pairs = iter_gemini_candidates(keys, models, include_cooled_fallback=(round_idx == 0))
             for key, m in pairs:
+                default_tracker.check_cancelled()
                 try:
-                    client = clients.get(key) or genai.Client(api_key=key)
+                    client = clients.get(key) or _make_gemini_client(key, timeout_ms=45000)
                     clients[key] = client
                     res = client.models.generate_content(
                         model=m,
@@ -1540,6 +1616,14 @@ def extract_and_translate_segments(
                     if primary_err is None and m in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
                         primary_err = f"{m}: {err_s}"
                     last_err = f"{m}: {err_s}"
+                    if rot_logs < 3 and log_cb:
+                        rot_logs += 1
+                        short_reason = err_s.splitlines()[0][:100]
+                        ctx_prefix = f"[{context_label}] " if context_label else ""
+                        try:
+                            log_cb(f"🔄 [Gemini Switch] {ctx_prefix}Key ...{key[-4:]} / {m} lỗi ({short_reason}) → xoay sang key/model khác")
+                        except Exception:
+                            pass
                     continue
             if not saw_transient or round_idx == 1:
                 break
@@ -1635,8 +1719,12 @@ def extract_and_translate_segments(
             if is_silent:
                 continue
 
-            pct = 28 + int(((c_idx + 1) / num_chunks) * 18)
-            default_tracker.update_progress(pct, f"Gemini AI đang bóc thoại & dịch phần {c_idx + 1}/{num_chunks}...")
+            pct = 28 + int(((c_idx + 1) / num_chunks) * 17)
+            _emit_script_progress(
+                pct,
+                f"Gemini AI đang bóc thoại & dịch phần {c_idx + 1}/{num_chunks}...",
+                f"🧠 [AI Script] Đang xử lý phần {c_idx + 1}/{num_chunks} ({ch_dur_s:.0f}s audio)...",
+            )
 
             ctx_hint = ""
             if prev_tail:
@@ -1663,7 +1751,10 @@ def extract_and_translate_segments(
             with open(ch_mp3, "rb") as f:
                 ch_bytes = f.read()
 
-            parsed_ch = _call_gemini_json([ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")])
+            parsed_ch = _call_gemini_json(
+                [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")],
+                context_label=f"Phần {c_idx + 1}/{num_chunks}",
+            )
             if need_meta:
                 meta_title = str(parsed_ch.get("video_title") or "").strip()
                 meta_caption = str(parsed_ch.get("video_caption") or "").strip()
@@ -1673,7 +1764,10 @@ def extract_and_translate_segments(
             if not ch_segs:
                 # Thử lại 1 lần nếu Gemini bỏ trống chunk có âm thanh
                 try:
-                    parsed_retry = _call_gemini_json([ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")])
+                    parsed_retry = _call_gemini_json(
+                        [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")],
+                        context_label=f"Retry Phần {c_idx + 1}/{num_chunks}",
+                    )
                     ch_segs = _sanitize_segments(parsed_retry.get("segments") or [], ch_dur_ms, offset_ms=ch_offset_ms)
                 except Exception:
                     ch_segs = []
@@ -1771,7 +1865,7 @@ def regenerate_reup_metadata(
         clients: Dict[str, Any] = {}
         for key, m in iter_gemini_candidates(keys, models):
             try:
-                client = clients.get(key) or genai.Client(api_key=key)
+                client = clients.get(key) or _make_gemini_client(key, timeout_ms=30000)
                 clients[key] = client
                 res = client.models.generate_content(
                     model=m,
@@ -3388,6 +3482,7 @@ def run_reup_pipeline(
             browser_cookies=browser_cookies,
             custom_cookies=custom_cookies,
             log_cb=lambda m: _emit_log(m),
+            progress_cb=lambda pct, smsg: _emit_log(smsg, progress=pct, step_msg=smsg),
         )
         _save_cached_source_for_url(source_url, source_video, verified_video_id=_extract_platform_video_id(source_url))
         if stage_cb:
@@ -3420,6 +3515,8 @@ def run_reup_pipeline(
         translation_mode=translation_mode,
         custom_prompt=custom_prompt,
         duration_sec=dur_sec,
+        progress_cb=lambda pct, smsg: _emit_log(smsg, progress=pct, step_msg=smsg),
+        log_cb=lambda m: _emit_log(m),
     )
     default_tracker.finish_step("script")
     default_tracker.finish_step("cards")

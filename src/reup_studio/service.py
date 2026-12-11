@@ -446,6 +446,7 @@ def run_prepare_stage(
                 browser_cookies=job.get("browser_cookies", ""),
                 custom_cookies=custom_cookies,
                 log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
+                progress_cb=lambda pct, smsg: job_store.update_job(job_id, {"progress": pct, "message": smsg}, work_root=work_root),
             )
 
         vinfo = reup_pipeline.probe_video_info(source_video)
@@ -482,6 +483,8 @@ def run_prepare_stage(
             translation_mode=str(cfg.get("translation_mode") or "review_phim"),
             custom_prompt=str(job.get("custom_prompt") or cfg.get("custom_prompt_default") or ""),
             duration_sec=dur_sec,
+            progress_cb=lambda pct, smsg: job_store.append_log(job_id, smsg, message=smsg, progress=pct, work_root=work_root),
+            log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
         )
 
         segs = []

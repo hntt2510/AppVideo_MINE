@@ -16,6 +16,9 @@ def _ensure_paths():
 def _reset_gemini_state(rp):
     with rp._GEMINI_STATE_LOCK:
         rp._GEMINI_COOLDOWN.clear()
+        rp._GEMINI_DEAD_KEYS.clear()
+        rp._GEMINI_MODEL_FAILS.clear()
+        rp._GEMINI_MODEL_COOLDOWN.clear()
         rp._GEMINI_RETIRED_MODELS.clear()
         rp._GEMINI_RR_CURSOR = 0
 
@@ -112,3 +115,86 @@ def test_no_hard_key_slice_caps_in_pipeline_or_subtitle_detector():
     assert "keys[:2]" not in sd_text
     assert "iter_gemini_candidates" in rp_text
     assert "iter_gemini_candidates" in sd_text
+
+
+def test_gemini_403_blacklists_key_globally_and_504_demotes_congested_model():
+    _ensure_paths()
+    import db_store
+    import reup_pipeline as rp
+
+    _reset_gemini_state(rp)
+    keys = ["key_dead_403", "key_good_1", "key_good_2"]
+    models = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+
+    with patch.object(db_store, "report_key_error"):
+        # 403 invalid / unpaid key should blacklist key_dead_403 across ALL models
+        rp.mark_gemini_pair_error("key_dead_403", "gemini-3.5-flash", RuntimeError("403 PERMISSION_DENIED: free tier not available"))
+        assert rp.is_gemini_pair_cooled("key_dead_403", "gemini-3.5-flash-lite") is True
+
+        # 2 consecutive 504 DEADLINE_EXCEEDED errors on gemini-3.5-flash should demote entire model
+        rp.mark_gemini_pair_error("key_good_1", "gemini-3.5-flash", RuntimeError("504 DEADLINE_EXCEEDED"))
+        rp.mark_gemini_pair_error("key_good_2", "gemini-3.5-flash", RuntimeError("504 DEADLINE_EXCEEDED"))
+        assert rp.is_gemini_pair_cooled("key_good_1", "gemini-3.5-flash") is True
+
+    cands = rp.iter_gemini_candidates(keys, models)
+    assert all(k != "key_dead_403" for k, _ in cands)
+    assert all(m == "gemini-3.5-flash-lite" for _, m in cands)
+
+    # _make_gemini_client forwards http_options timeout cleanly
+    seen_opts = {}
+    class _TimeoutClient:
+        def __init__(self, *, api_key=None, http_options=None):
+            seen_opts["api_key"] = api_key
+            seen_opts["http_options"] = http_options
+    with patch("google.genai.Client", _TimeoutClient):
+        rp._make_gemini_client("k_test", timeout_ms=45000)
+    assert seen_opts == {"api_key": "k_test", "http_options": {"timeout": 45000}}
+
+
+def test_stream_download_file_aborts_slow_cdn_when_next_candidate_exists(tmp_path, monkeypatch):
+    _ensure_paths()
+    from creator_reup import playwright_media_downloader as pmd
+    import requests
+
+    tick = {"t": 0.0}
+
+    def fake_monotonic():
+        tick["t"] += 15.0
+        return tick["t"]
+
+    monkeypatch.setattr(pmd.time, "monotonic", fake_monotonic)
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+            self.headers = {"Content-Length": "10000000"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=65536):
+            for _ in range(3):
+                yield self._body
+
+    progress_events = []
+    dest = tmp_path / "source.mp4"
+    import pytest
+
+    with pytest.raises(RuntimeError, match="CDN stream quá chậm"):
+        pmd._stream_download_file(
+            ["https://slow-cdn.example/video.mp4"],
+            dest,
+            headers={},
+            jar=requests.cookies.RequestsCookieJar(),
+            http_get=lambda *a, **kw: _FakeResp(b"x" * 10000),
+            progress_cb=lambda d, tot, spd: progress_events.append((d, tot, spd)),
+            allow_slow_abort=True,
+            min_speed_bps=50 * 1024,
+        )
+    assert progress_events  # ensured live progress callback fired before abort
