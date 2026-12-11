@@ -189,3 +189,26 @@ def test_app_ui_contains_admin_bulk_drive_and_analytics_tokens():
         "/api/vault/videos/bulk_upload_drive/cancel",
     ):
         assert token in src, f"Missing UI token: {token}"
+
+
+def test_railway_token_and_register_retry_on_read_timeout(monkeypatch):
+    import requests
+    from unittest.mock import MagicMock
+
+    calls = {"n": 0}
+    monkeypatch.setattr(gdrive_uploader.time, "sleep", lambda _s: None)
+
+    def _flaky_get(url, **kwargs):
+        assert kwargs.get("timeout") == 45
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise requests.exceptions.ReadTimeout("Read timed out. (read timeout=45)")
+        return MagicMock(status_code=200, json=lambda: {"accessToken": "tok-retry", "folderId": "fld-1"})
+
+    monkeypatch.setattr(gdrive_uploader.requests, "get", _flaky_get)
+    tok = gdrive_uploader._fetch_gdrive_upload_token(
+        "https://appvideomine-production.up.railway.app/api",
+        {"Authorization": "Bearer jwt"},
+    )
+    assert tok["accessToken"] == "tok-retry"
+    assert calls["n"] == 3

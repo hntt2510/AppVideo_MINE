@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -20,6 +21,97 @@ from typing import Any, Dict, Optional, Tuple
 import requests
 
 CHUNK_SIZE_BYTES = 4 * 1024 * 1024  # 4 MiB (multiple of 256 KiB required by Drive API)
+
+_DRIVE_TOKEN_CACHE_LOCK = threading.Lock()
+_DRIVE_TOKEN_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_DRIVE_TOKEN_CACHE_TTL_SEC = 35 * 60.0
+
+
+def _railway_request_with_retry(
+    method: str,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    json_body: Optional[Dict[str, Any]] = None,
+    timeout: int = 45,
+    retries: int = 3,
+    http: Any = None,
+):
+    """Call Railway/AutoPub endpoint with generous timeout and transient retry (handles cold-starts)."""
+    caller = http or requests
+    fn = getattr(caller, method.lower())
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            kwargs: Dict[str, Any] = {"headers": headers or {}, "timeout": timeout}
+            if json_body is not None:
+                kwargs["json"] = json_body
+            resp = fn(url, **kwargs)
+            if getattr(resp, "status_code", 200) in (429, 502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * attempt)
+                continue
+            return resp
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_exc = exc
+            if attempt >= retries:
+                raise
+            time.sleep(1.5 * attempt)
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"Railway request failed: {url}")
+
+
+def _fetch_gdrive_upload_token(
+    api_base: str,
+    auth_headers: Dict[str, str],
+    *,
+    http: Any = None,
+    force_refresh: bool = False,
+    error_context: str = "Không lấy được token Google Drive từ AutoPub",
+) -> Dict[str, Any]:
+    """Fetch Google Drive accessToken/folderId from AutoPub with retry + 35-min session cache."""
+    base = api_base.rstrip("/")
+    auth_key = str((auth_headers or {}).get("Authorization") or (auth_headers or {}).get("x-user-id") or "")
+    cache_key = (base, auth_key)
+    allow_cache = http is None and not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    now = time.monotonic()
+
+    if allow_cache and not force_refresh:
+        with _DRIVE_TOKEN_CACHE_LOCK:
+            cached = _DRIVE_TOKEN_CACHE.get(cache_key)
+            if cached and now < cached[0]:
+                return dict(cached[1])
+
+    tok_resp = _railway_request_with_retry(
+        "GET",
+        f"{base}/media/gdrive/upload-token",
+        headers=auth_headers,
+        timeout=45,
+        retries=3,
+        http=http,
+    )
+    if tok_resp.status_code >= 400:
+        try:
+            err = tok_resp.json().get("message") or tok_resp.text[:240]
+        except Exception:
+            err = tok_resp.text[:240]
+        raise RuntimeError(f"{error_context} ({tok_resp.status_code}): {err}")
+
+    tok_data = tok_resp.json() or {}
+    if allow_cache and (tok_data.get("accessToken") or tok_data.get("access_token")):
+        with _DRIVE_TOKEN_CACHE_LOCK:
+            _DRIVE_TOKEN_CACHE[cache_key] = (time.monotonic() + _DRIVE_TOKEN_CACHE_TTL_SEC, dict(tok_data))
+    return tok_data
+
+
+def invalidate_gdrive_token_cache(api_base: str = "") -> None:
+    with _DRIVE_TOKEN_CACHE_LOCK:
+        if not api_base:
+            _DRIVE_TOKEN_CACHE.clear()
+        else:
+            base = api_base.rstrip("/")
+            for k in [k for k in _DRIVE_TOKEN_CACHE if k[0] == base]:
+                _DRIVE_TOKEN_CACHE.pop(k, None)
 
 AI_WORKSPACE_STAGE_FOLDERS: Dict[str, str] = {
     "approved": "06_Approved",
@@ -426,19 +518,7 @@ def upload_studio_video_to_drive(
         raise FileNotFoundError(f"Video '{safe_name}' đã bị xóa hoặc file rỗng, bỏ qua upload Drive.")
     meta = probe_video_metadata(file_path)
 
-    tok_resp = requests.get(
-        f"{api_base}/media/gdrive/upload-token",
-        headers=auth_headers,
-        timeout=20,
-    )
-    if tok_resp.status_code >= 400:
-        try:
-            err = tok_resp.json().get("message") or tok_resp.text[:240]
-        except Exception:
-            err = tok_resp.text[:240]
-        raise RuntimeError(f"Không lấy được token Google Drive từ AutoPub ({tok_resp.status_code}): {err}")
-
-    tok_data = tok_resp.json()
+    tok_data = _fetch_gdrive_upload_token(api_base, auth_headers)
     access_token = tok_data.get("accessToken") or tok_data.get("access_token")
     root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
     if not access_token:
@@ -454,37 +534,55 @@ def upload_studio_video_to_drive(
         else bool(create_video_subfolder)
     )
 
-    drive_video_folder_id = ""
-    if use_subfolders and root_folder_id:
-        profile_folder_id = resolve_drive_target_folder(
-            access_token, root_folder_id, safe_name, file_path, stage=eff_stage
-        )
-        target_folder_id, _video_dir_name = resolve_drive_video_bundle_folder(
-            access_token, profile_folder_id, file_path, final_dir
-        )
-        if target_folder_id and target_folder_id != profile_folder_id:
-            drive_video_folder_id = str(target_folder_id)
-        folder_id = target_folder_id or profile_folder_id or root_folder_id
-        drive_display_name = file_path.name
-    else:
-        folder_id = root_folder_id
-        drive_display_name = safe_name.replace("/", "_")
+    def _run_drive_upload_flow(tok_str: str, root_fid: Optional[str]):
+        vid_fld_id = ""
+        if use_subfolders and root_fid:
+            prof_fid = resolve_drive_target_folder(
+                tok_str, root_fid, safe_name, file_path, stage=eff_stage
+            )
+            tgt_fid, _video_dir_name = resolve_drive_video_bundle_folder(
+                tok_str, prof_fid, file_path, final_dir
+            )
+            if tgt_fid and tgt_fid != prof_fid:
+                vid_fld_id = str(tgt_fid)
+            fld_id = tgt_fid or prof_fid or root_fid
+            disp_name = file_path.name
+        else:
+            fld_id = root_fid
+            disp_name = safe_name.replace("/", "_")
 
-    drive_file = resumable_upload_to_drive(
-        file_path=file_path,
-        access_token=access_token,
-        folder_id=folder_id,
-        drive_name=drive_display_name,
-        mime_type="video/mp4",
-    )
+        drv_file = resumable_upload_to_drive(
+            file_path=file_path,
+            access_token=tok_str,
+            folder_id=fld_id,
+            drive_name=disp_name,
+            mime_type="video/mp4",
+        )
+        return drv_file, fld_id, vid_fld_id, disp_name
+
+    try:
+        drive_file, folder_id, drive_video_folder_id, drive_display_name = _run_drive_upload_flow(access_token, root_folder_id)
+    except Exception as drv_exc:
+        if "401" in str(drv_exc) or "Invalid Credentials" in str(drv_exc):
+            invalidate_gdrive_token_cache(api_base)
+            tok_data = _fetch_gdrive_upload_token(api_base, auth_headers, force_refresh=True)
+            access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+            root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
+            if not access_token:
+                raise
+            drive_file, folder_id, drive_video_folder_id, drive_display_name = _run_drive_upload_flow(access_token, root_folder_id)
+        else:
+            raise
+
     file_id = drive_file.get("id")
     if not file_id:
         raise RuntimeError("Google Drive upload succeeded but returned no file ID.")
 
-    reg_resp = requests.post(
+    reg_resp = _railway_request_with_retry(
+        "POST",
         f"{api_base}/media/register-gdrive",
         headers={**auth_headers, "Content-Type": "application/json"},
-        json={
+        json_body={
             "fileId": file_id,
             "fileName": safe_name,
             "mimeType": "video/mp4",
@@ -493,7 +591,8 @@ def upload_studio_video_to_drive(
             "width": meta["width"],
             "height": meta["height"],
         },
-        timeout=20,
+        timeout=45,
+        retries=3,
     )
     if reg_resp.status_code >= 400:
         try:
@@ -781,19 +880,12 @@ def trash_drive_file(
         return {"trashed": False, "skipped": True, "reason": "no_file_id"}
 
     http = session or requests.Session()
-    tok_resp = http.get(
-        f"{api_base.rstrip('/')}/media/gdrive/upload-token",
-        headers=auth_headers,
-        timeout=20,
+    tok_data = _fetch_gdrive_upload_token(
+        api_base,
+        auth_headers,
+        http=http if session is not None else None,
+        error_context="Không lấy được token Google Drive để xóa",
     )
-    if tok_resp.status_code >= 400:
-        try:
-            err = tok_resp.json().get("message") or tok_resp.text[:240]
-        except Exception:
-            err = tok_resp.text[:240]
-        raise RuntimeError(f"Không lấy được token Google Drive để xóa ({tok_resp.status_code}): {err}")
-
-    tok_data = tok_resp.json() or {}
     access_token = tok_data.get("accessToken") or tok_data.get("access_token")
     if not access_token:
         raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
@@ -832,10 +924,12 @@ def move_drive_folder_to_stage(
         return {"moved": False, "reason": "invalid_args"}
 
     http = session or requests
-    tok_resp = http.get(f"{api_base.rstrip('/')}/media/gdrive/upload-token", headers=auth_headers, timeout=20)
-    if tok_resp.status_code >= 400:
-        raise RuntimeError(f"Không lấy được token Google Drive ({tok_resp.status_code}): {tok_resp.text[:200]}")
-    tok_data = tok_resp.json() or {}
+    tok_data = _fetch_gdrive_upload_token(
+        api_base,
+        auth_headers,
+        http=session,
+        error_context="Không lấy được token Google Drive",
+    )
     access_token = tok_data.get("accessToken") or tok_data.get("access_token")
     eff_root = str(root_folder_id or tok_data.get("folderId") or tok_data.get("folder_id") or "").strip()
     if not access_token or not eff_root:
@@ -976,10 +1070,12 @@ def sync_workspace_metadata_to_drive(
     import vault_manager
 
     http = session or requests
-    tok_resp = http.get(f"{api_base.rstrip('/')}/media/gdrive/upload-token", headers=auth_headers, timeout=20)
-    if tok_resp.status_code >= 400:
-        raise RuntimeError(f"Không lấy được token Google Drive ({tok_resp.status_code}): {tok_resp.text[:200]}")
-    tok_data = tok_resp.json() or {}
+    tok_data = _fetch_gdrive_upload_token(
+        api_base,
+        auth_headers,
+        http=session,
+        error_context="Không lấy được token Google Drive",
+    )
     access_token = tok_data.get("accessToken") or tok_data.get("access_token")
     root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
     if not access_token or not root_folder_id:
@@ -1072,10 +1168,12 @@ def upload_insights_snapshot_to_drive(
 ) -> Dict[str, Any]:
     """Đẩy `insights_snapshot.json` vào thư mục `08_Analytics` trên AI_WORKSPACE Drive."""
     http = session or requests
-    tok_resp = http.get(f"{api_base.rstrip('/')}/media/gdrive/upload-token", headers=auth_headers, timeout=20)
-    if tok_resp.status_code >= 400:
-        raise RuntimeError(f"Không lấy được token Google Drive ({tok_resp.status_code}): {tok_resp.text[:200]}")
-    tok_data = tok_resp.json() or {}
+    tok_data = _fetch_gdrive_upload_token(
+        api_base,
+        auth_headers,
+        http=session,
+        error_context="Không lấy được token Google Drive",
+    )
     access_token = tok_data.get("accessToken") or tok_data.get("access_token")
     root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
     if not access_token or not root_folder_id:
