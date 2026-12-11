@@ -335,6 +335,96 @@ def upsert_profile(
         return norm
 
 
+_LAST_AUTOPUB_PROFILE_SYNC = 0.0
+
+
+def sync_profiles_from_autopub_accounts(
+    accounts: Optional[List[Dict[str, Any]]] = None,
+    *,
+    force: bool = False,
+    profiles_path: Optional[Path | str] = None,
+    sync_db: bool = True,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Ensure every connected channel in AutoPub Account Pool has a bound Vault Profile."""
+    global _LAST_AUTOPUB_PROFILE_SYNC
+    now_mono = time.monotonic()
+    if accounts is None and not force and (now_mono - _LAST_AUTOPUB_PROFILE_SYNC) < 60.0:
+        return load_profiles(profiles_path, sync_db=sync_db)
+
+    if accounts is None:
+        try:
+            import watermark_helper
+            accounts = watermark_helper._fetch_autopub_accounts()
+        except Exception:
+            accounts = []
+    _LAST_AUTOPUB_PROFILE_SYNC = now_mono
+
+    if not accounts:
+        return load_profiles(profiles_path, sync_db=sync_db)
+
+    with _LOCK:
+        data = load_profiles(profiles_path, sync_db=sync_db)
+        changed = False
+        now_iso = _now_iso()
+
+        for vault in VALID_VAULTS:
+            lst = data[vault]
+            by_slug = {p["slug"]: p for p in lst}
+            by_acc_id: Dict[str, Dict[str, Any]] = {}
+            for p in lst:
+                for aid in (p.get("account_ids") or []):
+                    by_acc_id[str(aid).strip()] = p
+
+            for acc in accounts:
+                if not isinstance(acc, dict):
+                    continue
+                acc_id = str(acc.get("id") or "").strip()
+                acc_name = str(acc.get("accountName") or acc.get("name") or "").strip()
+                plat = str(acc.get("platform") or "").strip().upper()
+                if not acc_id or not acc_name:
+                    continue
+
+                existing = by_acc_id.get(acc_id)
+                if not existing:
+                    cand_slug = slugify_profile(acc_name, fallback=f"ch_{acc_id[:8]}")
+                    if cand_slug in by_slug and by_slug[cand_slug]["slug"] != "default":
+                        existing = by_slug[cand_slug]
+
+                if existing:
+                    cur_ids = [str(x).strip() for x in (existing.get("account_ids") or []) if str(x).strip()]
+                    if acc_id not in cur_ids:
+                        cur_ids.append(acc_id)
+                        existing["account_ids"] = cur_ids
+                        existing["updated_at"] = now_iso
+                        changed = True
+                    cur_plats = [str(x).strip().upper() for x in (existing.get("target_platforms") or []) if str(x).strip()]
+                    if plat and plat not in cur_plats:
+                        cur_plats.append(plat)
+                        existing["target_platforms"] = cur_plats
+                        existing["updated_at"] = now_iso
+                        changed = True
+                else:
+                    new_slug = slugify_profile(acc_name, fallback=f"ch_{acc_id[:8]}")
+                    if new_slug == "default" or new_slug in by_slug:
+                        new_slug = f"{new_slug}_{acc_id[:6]}"
+                    new_prof = _normalize_profile_item(vault, {
+                        "name": acc_name,
+                        "slug": new_slug,
+                        "account_ids": [acc_id],
+                        "target_platforms": [plat] if plat else [],
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    })
+                    lst.append(new_prof)
+                    by_slug[new_prof["slug"]] = new_prof
+                    by_acc_id[acc_id] = new_prof
+                    changed = True
+
+        if changed:
+            return save_profiles(data, profiles_path, sync_db=sync_db)
+        return data
+
+
 def delete_profile(
     vault: str,
     profile_slug: str,

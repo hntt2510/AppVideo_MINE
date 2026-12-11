@@ -71,6 +71,7 @@ remotion-studio/out/
 
 # Runtime avatar cache
 assets/avatars/cache_*.jpg
+assets/logos/
 
 # Scratch & Temporary test files
 scratch/

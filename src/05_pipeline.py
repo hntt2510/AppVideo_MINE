@@ -1176,7 +1176,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def compose_video(bg_video: str, audio_path: str, timeline: list[dict],
-                  total_duration: float, output_path: str, ass_subtitle_path: str = None):
+                  total_duration: float, output_path: str, ass_subtitle_path: str = None,
+                  profile_slug: str = "default"):
     """
     Dựng phim chuyên nghiệp: 60 FPS, CRF 18, Color Space BT.709,
     Hiệu ứng trượt thẻ Ease-Out mượt mà & Camera Shake tự động.
@@ -1282,7 +1283,36 @@ def compose_video(bg_video: str, audio_path: str, timeline: list[dict],
         filter_chains.append(f"{prev_stream}ass='{clean_ass}'{out_sub_stream}")
         prev_stream = out_sub_stream
 
-    # 3. Thanh tiến trình video (Completion Progress Bar) chạy ngầm ở đáy màn hình
+    # 3. Watermark kênh (Logo + Chữ mờ tên kênh — ưu tiên lấy từ Database kênh)
+    import watermark_helper
+    _eff_logo, _eff_wm_text = watermark_helper.resolve_effective_watermark(
+        vault="threads",
+        profile_slug=profile_slug or "default",
+        use_db=bool(layout.get("watermark_from_db", True)),
+        manual_logo_path=str(layout.get("watermark_logo_path") or ""),
+        manual_text=str(layout.get("watermark_text") or ""),
+    )
+    next_input_idx = len(timeline) + 2 + (1 if has_rounded_mask else 0)
+    wm_inputs, wm_filters, prev_stream, next_input_idx = watermark_helper.build_watermark_filters(
+        prev_stream,
+        next_input_idx,
+        canvas_w=int(layout.get("canvas_width", 1080)),
+        canvas_h=int(layout.get("canvas_height", 1920)),
+        logo_path=_eff_logo,
+        watermark_text=_eff_wm_text,
+        opacity=float(layout.get("watermark_opacity", 0.45)),
+        position=str(layout.get("watermark_position") or "top_right"),
+        logo_size=int(layout.get("watermark_logo_size", 210)),
+        text_size=int(layout.get("watermark_text_size", 56)),
+        text_color=str(layout.get("watermark_text_color") or "#FFFFFF"),
+        circle_logo=bool(layout.get("watermark_circle_logo", True)),
+        center_watermark=bool(layout.get("watermark_center_enabled", True)),
+        center_opacity=float(layout.get("watermark_center_opacity", 0.22)),
+    )
+    inputs.extend(wm_inputs)
+    filter_chains.extend(wm_filters)
+
+    # 4. Thanh tiến trình video (Completion Progress Bar) chạy ngầm ở đáy màn hình
     enable_prog_bar = layout.get("enable_completion_progress_bar", True)
     if enable_prog_bar:
         bar_h = int(layout.get("progress_bar_height", 6))
@@ -1334,7 +1364,8 @@ def run_pipeline(post=None, bg_mode: str = None, card_theme: str = None,
                  meme_volume: float = None,
                  platform: str = None,
                  work_dir: str = None,
-                 progress_cb=None) -> str:
+                 progress_cb=None,
+                 profile_slug: str = None) -> str:
     """
     Quy trình tự động hoàn chỉnh từ dữ liệu -> video thành phẩm chuẩn đồ thị cảm xúc.
     Đồng bộ và cập nhật liên tục sang tracker để giao diện Web UI hiển thị.
@@ -1652,7 +1683,8 @@ def run_pipeline(post=None, bg_mode: str = None, card_theme: str = None,
             generate_kinetic_subtitles_ass(post, timing, timeline, ass_sub_path)
             tracker.log(f"  ✨ Đã tạo phụ đề động Kinetic Subtitles: {ass_sub_path}")
 
-        compose_video(bg_video_out, mixed_audio_out, timeline, total_duration, final_video, ass_subtitle_path=ass_sub_path)
+        _eff_profile = str(profile_slug or getattr(post, "profile_slug", "") or "default").strip() or "default"
+        compose_video(bg_video_out, mixed_audio_out, timeline, total_duration, final_video, ass_subtitle_path=ass_sub_path, profile_slug=_eff_profile)
         tracker.finish_step("composite")
 
         # BƯỚC 6: ĐÓNG GÓI 1 VIDEO = 1 FOLDER (VIDEO + CAPTION + GEMINI AI THUMBNAIL + META)

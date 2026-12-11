@@ -165,6 +165,23 @@ def api_autopub_proxy(subpath: str):
                 timeout=30.0,
             )
 
+        if subpath.strip("/") == "social-accounts" and request.method == "GET" and resp.status_code < 400 and resp.content:
+            try:
+                import json as _json
+                import watermark_helper
+                import vault_manager
+
+                parsed = _json.loads(resp.content.decode("utf-8", errors="replace"))
+                lst = parsed if isinstance(parsed, list) else (
+                    parsed.get("accounts") or parsed.get("data") or [] if isinstance(parsed, dict) else []
+                )
+                accs = [a for a in lst if isinstance(a, dict)]
+                if accs:
+                    watermark_helper.save_autopub_accounts_cache(accs)
+                    vault_manager.sync_profiles_from_autopub_accounts(accs, force=True)
+            except Exception:
+                pass
+
         ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
         return Response(resp.content, status=resp.status_code, content_type=ct)
     except requests.exceptions.RequestException as exc:
@@ -317,6 +334,23 @@ def api_autopub_upload_studio_video_direct():
                 files={"file": (safe_name.replace("/", "_"), f, "video/mp4")},
                 timeout=180.0,
             )
+        if subpath.strip("/") == "social-accounts" and request.method == "GET" and resp.status_code < 400 and resp.content:
+            try:
+                import json as _json
+                import watermark_helper
+                import vault_manager
+
+                parsed = _json.loads(resp.content.decode("utf-8", errors="replace"))
+                lst = parsed if isinstance(parsed, list) else (
+                    parsed.get("accounts") or parsed.get("data") or [] if isinstance(parsed, dict) else []
+                )
+                accs = [a for a in lst if isinstance(a, dict)]
+                if accs:
+                    watermark_helper.save_autopub_accounts_cache(accs)
+                    vault_manager.sync_profiles_from_autopub_accounts(accs, force=True)
+            except Exception:
+                pass
+
         ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
         return Response(resp.content, status=resp.status_code, content_type=ct)
     except requests.RequestException as exc:

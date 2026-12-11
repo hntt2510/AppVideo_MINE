@@ -216,7 +216,18 @@ DEFAULT_CONFIG = {
         "enable_tension_riser": False,
         "enable_meme_reaction_popups": True,
         "min_video_duration_s": 60.5,
-        "enforce_min_duration_60s": True
+        "enforce_min_duration_60s": True,
+        "watermark_from_db": True,
+        "watermark_logo_path": "",
+        "watermark_text": "",
+        "watermark_opacity": 0.45,
+        "watermark_position": "top_right",
+        "watermark_text_size": 56,
+        "watermark_logo_size": 210,
+        "watermark_text_color": "#FFFFFF",
+        "watermark_circle_logo": True,
+        "watermark_center_enabled": True,
+        "watermark_center_opacity": 0.22
     },
     "illustration_settings": {
         "enable_post_attached_image": False,

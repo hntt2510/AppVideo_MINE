@@ -73,8 +73,17 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "anti_reup": True,
     "zoom_percent": 102,
     "mirror_video": False,
+    "use_db_channel_watermark": True,
     "logo_path": "",
-    "logo_opacity": 0.8,
+    "logo_opacity": 0.45,
+    "watermark_text": "",
+    "watermark_position": "top_right",  # top_right | top_left | top_center | bottom_right | bottom_left | center
+    "watermark_text_size": 56,
+    "watermark_logo_size": 210,
+    "watermark_text_color": "#FFFFFF",
+    "watermark_circle_logo": True,
+    "watermark_center_enabled": True,
+    "watermark_center_opacity": 0.22,
     "enable_voice_cta": False,
     "voice_cta_text": "Nếu thấy hay hãy bấm tim và theo dõi kênh để xem thêm nhiều video thú vị nhé!",
     # 6. Hàng đợi đa luồng & Phân kho theo Profile
@@ -139,6 +148,10 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         merged["video_title_mode"] = "off"
     merged["zoom_percent"] = max(100, min(int(merged["zoom_percent"]), 125))
     merged["logo_opacity"] = max(0.1, min(float(merged["logo_opacity"]), 1.0))
+    if merged.get("watermark_position") not in ("top_right", "top_left", "top_center", "bottom_right", "bottom_left", "center"):
+        merged["watermark_position"] = "top_right"
+    merged["watermark_text_size"] = max(16, min(int(merged.get("watermark_text_size") or 32), 96))
+    merged["watermark_logo_size"] = max(40, min(int(merged.get("watermark_logo_size") or 96), 320))
     merged["max_workers"] = max(1, min(int(merged.get("max_workers") or 2), 3))
     if merged.get("mask_mode") not in ("auto_ocr", "manual", "none"):
         merged["mask_mode"] = "auto_ocr" if merged.get("auto_detect_sub_box", True) else "manual"

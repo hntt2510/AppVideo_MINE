@@ -1009,6 +1009,24 @@ def crawl_video_links(
             target = f"ytsearch{max(1, min(limit, 30))}:{raw}"
     else:
         target = raw
+        if _detect_platform_from_url(target) == "Douyin":
+            from creator_reup.playwright_media_downloader import inspect_douyin_video_with_playwright
+            info = inspect_douyin_video_with_playwright(
+                target,
+                custom_cookies=custom_cookies,
+            )
+            dur = float(info.get("duration") or 0)
+            return [{
+                "id": str(info.get("id") or "1"),
+                "title": str(info.get("title") or "Video Douyin").strip(),
+                "url": str(info.get("url") or target),
+                "thumbnail": str(info.get("thumbnail") or ""),
+                "duration": dur,
+                "duration_str": _format_duration(dur),
+                "uploader": str(info.get("uploader") or ""),
+                "view_count": int(info.get("view_count") or 0),
+                "platform": "Douyin",
+            }]
 
     cmd = _get_ytdlp_base_cmd() + [
         "--flat-playlist",
@@ -1103,6 +1121,7 @@ def download_video_from_url(
 
     auth_args = _build_ytdlp_auth_and_net_args(clean_url, browser_cookies=browser_cookies, custom_cookies=custom_cookies)
 
+    douyin_pw_err = ""
     if plat == "Douyin":
         try:
             from creator_reup.playwright_media_downloader import download_douyin_with_playwright
@@ -1121,6 +1140,7 @@ def download_video_from_url(
             )
             return pw_res["video_path"]
         except Exception as pw_err:
+            douyin_pw_err = str(pw_err)
             _emit(f"⚠️ Playwright Douyin chưa tải được ({pw_err}), thử fallback yt-dlp...", level="WARN")
 
     format_candidates = [
@@ -1224,8 +1244,12 @@ def download_video_from_url(
             raise RuntimeError(f"Tải video thất bại (yt-dlp + Playwright): {pw_err}") from pw_err
 
     if fatal_auth_msg:
+        if douyin_pw_err:
+            raise RuntimeError(f"Playwright Douyin lỗi: {douyin_pw_err} | Fallback yt-dlp: {fatal_auth_msg}")
         raise RuntimeError(fatal_auth_msg)
     _, final_msg = _classify_ytdlp_error(last_err, clean_url, auth_args)
+    if douyin_pw_err:
+        raise RuntimeError(f"Tải Douyin thất bại — Playwright: {douyin_pw_err} | yt-dlp: {final_msg}")
     raise RuntimeError(f"Tải video thất bại: {final_msg}")
 
 
@@ -2654,7 +2678,15 @@ def render_reup_video(
     zoom_percent: int = 102,
     meme_inserts: Optional[List[Dict]] = None,
     logo_path: str = "",
-    logo_opacity: float = 0.8,
+    logo_opacity: float = 0.45,
+    watermark_text: str = "",
+    watermark_position: str = "top_right",
+    watermark_text_size: int = 56,
+    watermark_logo_size: int = 210,
+    watermark_text_color: str = "#FFFFFF",
+    watermark_circle_logo: bool = True,
+    watermark_center_enabled: bool = True,
+    watermark_center_opacity: float = 0.22,
 ) -> str:
     """
     Render video Reup (9:16 1080x1920 hoặc 4:5 1080x1350 @ 30fps):
@@ -2895,14 +2927,26 @@ def render_reup_video(
         filters.append(f"{cur}{m_lbl}overlay={xy}:enable='between(t,{st:.2f},{en:.2f})':eof_action=pass{out_lbl}")
         cur = out_lbl
 
-    if logo_path and os.path.exists(logo_path):
-        extra_inputs.extend(["-i", logo_path])
-        l_in = f"[{next_idx}:v]"
-        next_idx += 1
-        op = max(0.1, min(float(logo_opacity or 0.8), 1.0))
-        filters.append(f"{l_in}format=rgba,scale=140:-1,colorchannelmixer=aa={op:.2f}[logo_s]")
-        filters.append(f"{cur}[logo_s]overlay=W-w-36:48[with_logo]")
-        cur = "[with_logo]"
+    import watermark_helper
+
+    wm_inputs, wm_filters, cur, next_idx = watermark_helper.build_watermark_filters(
+        cur,
+        next_idx,
+        canvas_w=out_w,
+        canvas_h=out_h,
+        logo_path=logo_path,
+        watermark_text=watermark_text,
+        opacity=logo_opacity,
+        position=watermark_position,
+        logo_size=watermark_logo_size,
+        text_size=watermark_text_size,
+        text_color=watermark_text_color,
+        circle_logo=watermark_circle_logo,
+        center_watermark=watermark_center_enabled,
+        center_opacity=watermark_center_opacity,
+    )
+    extra_inputs.extend(wm_inputs)
+    filters.extend(wm_filters)
 
     # 5. Burn-in phụ đề ASS mới
     escaped_ass = _escape_ffmpeg_sub_path(ass_path)
@@ -2919,13 +2963,13 @@ def render_reup_video(
 
     # target_dur & duration_sec already resolved before Section 3 above so loop inputs know stream length
     filter_str = ";".join(filters)
-    if len(filters) > 10 or len(filter_str) > 1500:
+    if len(filter_str) > 24000:
         script_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
         os.makedirs(script_dir, exist_ok=True)
         filter_script_path = os.path.join(script_dir, "ffmpeg_filter.txt")
         with open(filter_script_path, "w", encoding="utf-8") as ff_f:
             ff_f.write(filter_str)
-        fc_args = ["-filter_complex_script", filter_script_path]
+        fc_args = ["-/filter_complex", filter_script_path]
     else:
         fc_args = ["-filter_complex", filter_str]
 
@@ -3373,6 +3417,14 @@ def run_reup_pipeline(
     out_dir = os.path.dirname(out_mp4)
     os.makedirs(out_dir, exist_ok=True)
     _emit_log(f"🎞️ [FFmpeg] Dựng MP4 ({len(render_boxes)} hộp che | sub Y={int(sub_layout['subtitle_y_percent']*100)}%): {output_filename}", progress=86)
+    import watermark_helper
+    _eff_logo, _eff_wm_text = watermark_helper.resolve_effective_watermark(
+        vault="reup",
+        profile_slug=str(cfg.get("default_profile_slug") or "default"),
+        use_db=bool(cfg.get("use_db_channel_watermark", True)),
+        manual_logo_path=str(cfg.get("logo_path") or ""),
+        manual_text=str(cfg.get("watermark_text") or ""),
+    )
     render_reup_video(
         source_video=source_video,
         mixed_audio_wav=mixed_wav,
@@ -3393,8 +3445,16 @@ def run_reup_pipeline(
         mask_boxes=render_boxes,
         zoom_percent=int(cfg.get("zoom_percent", 102)),
         meme_inserts=meme_inserts,
-        logo_path=str(cfg.get("logo_path") or ""),
-        logo_opacity=float(cfg.get("logo_opacity", 0.8)),
+        logo_path=_eff_logo,
+        logo_opacity=float(cfg.get("logo_opacity", 0.45)),
+        watermark_text=_eff_wm_text,
+        watermark_position=str(cfg.get("watermark_position") or "top_right"),
+        watermark_text_size=int(cfg.get("watermark_text_size", 56)),
+        watermark_logo_size=int(cfg.get("watermark_logo_size", 210)),
+        watermark_text_color=str(cfg.get("watermark_text_color") or "#FFFFFF"),
+        watermark_circle_logo=bool(cfg.get("watermark_circle_logo", True)),
+        watermark_center_enabled=bool(cfg.get("watermark_center_enabled", True)),
+        watermark_center_opacity=float(cfg.get("watermark_center_opacity", 0.22)),
     )
     default_tracker.finish_step("composite")
 

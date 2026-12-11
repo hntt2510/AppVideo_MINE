@@ -24,6 +24,7 @@ import threading
 import webbrowser
 from urllib.parse import quote, urlsplit
 from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 from flask import Flask, request, jsonify, send_file, send_from_directory
 
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
@@ -1947,6 +1948,86 @@ HTML_TEMPLATE = """
                 <input type="checkbox" v-model="reupSettings.enable_voice_cta" class="accent-emerald-500">
                 <span>Đọc Voice CTA cuối video</span>
               </label>
+            </div>
+          </div>
+
+          <div class="p-4 rounded-lg border border-slate-200/80 space-y-3">
+            <h3 class="font-bold text-indigo-500 uppercase tracking-wider">5. Watermark Kênh (Chữ Mờ Tên Kênh &amp; Logo)</h3>
+            <label class="flex items-center gap-2 cursor-pointer font-semibold text-indigo-500">
+              <input type="checkbox" v-model="reupSettings.use_db_channel_watermark" class="accent-indigo-500">
+              <span>Tự động lấy Tên Kênh &amp; Logo từ Database (theo Profile / AutoPub)</span>
+            </label>
+            <div v-if="reupSettings.use_db_channel_watermark" class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-indigo-500/10 border border-indigo-500/30">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <img v-if="dbWatermarkPreview.reup?.logo_url" :src="dbWatermarkPreview.reup.logo_url" class="w-8 h-8 rounded-full object-cover border border-indigo-400/50" alt="Channel Logo">
+                <div class="min-w-0">
+                  <div class="font-bold truncate">{{ dbWatermarkPreview.reup?.channel_name || 'Chưa có tên kênh trong DB (sẽ dùng tên Profile / nhập tay bên dưới)' }}</div>
+                  <div class="text-[11px] opacity-70">Nguồn: {{ dbWatermarkPreview.reup?.source === 'autopub_db' ? 'Database AutoPub' : (dbWatermarkPreview.reup?.source === 'profile_name' ? 'Tên Profile' : 'Chưa gắn kênh') }}</div>
+                </div>
+              </div>
+              <button type="button" @click="loadDbWatermarkPreview('reup')" class="px-2.5 py-1 rounded border border-indigo-500/40 text-indigo-500 font-semibold cursor-pointer hover:bg-indigo-500/10 whitespace-nowrap">
+                <i class="fa-solid fa-rotate mr-1"></i>Lấy lại từ DB
+              </button>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block opacity-70 mb-1">Tên kênh dự phòng (nếu DB chưa có)</label>
+                <input v-model="reupSettings.watermark_text" type="text" placeholder="VD: @TenKenhCuaBan" class="w-full glass-input rounded-lg px-2.5 py-1.5">
+              </div>
+              <div>
+                <label class="block opacity-70 mb-1">Vị trí hiển thị</label>
+                <select v-model="reupSettings.watermark_position" class="w-full glass-input rounded-lg px-2 py-1.5">
+                  <option value="top_right">Góc trên phải</option>
+                  <option value="top_left">Góc trên trái</option>
+                  <option value="top_center">Trên giữa</option>
+                  <option value="bottom_right">Góc dưới phải</option>
+                  <option value="bottom_left">Góc dưới trái</option>
+                  <option value="center">Giữa màn hình (Chống reup)</option>
+                </select>
+              </div>
+              <div class="col-span-2" v-if="!reupSettings.use_db_channel_watermark">
+                <label class="block opacity-70 mb-1">Logo kênh thủ công (tùy chọn)</label>
+                <div class="flex items-center gap-2">
+                  <select v-model="reupSettings.logo_path" class="flex-1 glass-input rounded-lg px-2 py-1.5">
+                    <option value="">-- Không dùng logo --</option>
+                    <option v-for="lg in watermarkLogos" :key="lg.filename" :value="lg.filename">{{ lg.filename }}</option>
+                  </select>
+                  <label class="px-3 py-1.5 rounded-lg border border-indigo-500/40 text-indigo-500 font-semibold cursor-pointer hover:bg-indigo-500/10 whitespace-nowrap">
+                    <i class="fa-solid fa-upload mr-1"></i>Tải Logo
+                    <input type="file" accept="image/png,image/jpeg,image/webp" class="hidden" @change="uploadWatermarkLogo($event, 'reup')">
+                  </label>
+                </div>
+              </div>
+              <div>
+                <label class="block opacity-70 mb-1">Độ mờ (Opacity): <strong>{{ Math.round((reupSettings.logo_opacity ?? 0.45) * 100) }}%</strong></label>
+                <input v-model.number="reupSettings.logo_opacity" type="range" min="0.1" max="1" step="0.05" class="w-full accent-indigo-500">
+              </div>
+              <div class="grid grid-cols-3 gap-2">
+                <div>
+                  <label class="block opacity-70 mb-1">Cỡ chữ</label>
+                  <input v-model.number="reupSettings.watermark_text_size" type="number" min="16" max="96" class="w-full glass-input rounded-lg px-2 py-1">
+                </div>
+                <div>
+                  <label class="block opacity-70 mb-1">Cỡ logo</label>
+                  <input v-model.number="reupSettings.watermark_logo_size" type="number" min="40" max="320" class="w-full glass-input rounded-lg px-2 py-1">
+                </div>
+                <div>
+                  <label class="block opacity-70 mb-1">Màu chữ</label>
+                  <input v-model="reupSettings.watermark_text_color" type="color" class="w-full h-8 glass-input rounded-lg p-0.5 cursor-pointer">
+                </div>
+              </div>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" v-model="reupSettings.watermark_circle_logo" class="accent-indigo-500">
+                <span>Bo tròn Logo kênh</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" v-model="reupSettings.watermark_center_enabled" class="accent-indigo-500">
+                <span>Hiện thêm chữ mờ giữa màn hình ({{ Math.round((reupSettings.watermark_center_opacity ?? 0.22) * 100) }}%)</span>
+              </label>
+              <div v-if="reupSettings.watermark_center_enabled" class="col-span-2">
+                <label class="block opacity-70 mb-1">Độ mờ chữ giữa màn hình: <strong>{{ Math.round((reupSettings.watermark_center_opacity ?? 0.22) * 100) }}%</strong></label>
+                <input v-model.number="reupSettings.watermark_center_opacity" type="range" min="0.08" max="0.60" step="0.02" class="w-full accent-indigo-500">
+              </div>
             </div>
           </div>
         </div>
@@ -6084,6 +6165,85 @@ HTML_TEMPLATE = """
                 <span class="text-[10px] text-slate-500">Mô phỏng chuyển động vật lý nảy nhún và đối đáp chat chân thực</span>
               </div>
 
+              <!-- Watermark Kênh (Logo + Chữ Mờ Tên Kênh) -->
+              <div class="p-3.5 rounded-xl bg-slate-900/60 border border-indigo-500/30 space-y-2.5 md:col-span-2">
+                <label class="text-xs text-indigo-300 font-bold flex items-center gap-1.5">
+                  <i class="fa-solid fa-copyright"></i> Watermark Kênh (Chữ Mờ Tên Kênh &amp; Logo):
+                </label>
+                <label class="flex items-center gap-2 text-xs text-indigo-200 cursor-pointer font-semibold">
+                  <input type="checkbox" v-model="directorConfig.visual_layout.watermark_from_db" class="rounded bg-slate-800 border-slate-700 text-indigo-500">
+                  <span>Tự động lấy Tên Kênh &amp; Logo từ Database (theo Profile / AutoPub)</span>
+                </label>
+                <div v-if="directorConfig.visual_layout.watermark_from_db" class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-xs">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <img v-if="dbWatermarkPreview.threads?.logo_url" :src="dbWatermarkPreview.threads.logo_url" class="w-8 h-8 rounded-full object-cover border border-indigo-400/50" alt="Channel Logo">
+                    <div class="min-w-0">
+                      <div class="font-bold text-slate-100 truncate">{{ dbWatermarkPreview.threads?.channel_name || 'Chưa có tên kênh trong DB (sẽ dùng tên Profile / nhập tay bên dưới)' }}</div>
+                      <div class="text-[10px] text-slate-400">Nguồn: {{ dbWatermarkPreview.threads?.source === 'autopub_db' ? 'Database AutoPub' : (dbWatermarkPreview.threads?.source === 'profile_name' ? 'Tên Profile' : 'Chưa gắn kênh') }}</div>
+                    </div>
+                  </div>
+                  <button type="button" @click="loadDbWatermarkPreview('threads')" class="px-2.5 py-1 rounded border border-indigo-400/50 text-indigo-300 font-semibold cursor-pointer hover:bg-indigo-500/20 whitespace-nowrap">
+                    <i class="fa-solid fa-rotate mr-1"></i>Lấy lại từ DB
+                  </button>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                  <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">Tên kênh dự phòng (nếu DB chưa có):</label>
+                    <input v-model="directorConfig.visual_layout.watermark_text" type="text" placeholder="VD: @TenKenhCuaBan" class="w-full glass-input rounded-lg px-2.5 py-1.5 bg-slate-800 text-slate-200">
+                  </div>
+                  <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">Vị trí hiển thị:</label>
+                    <select v-model="directorConfig.visual_layout.watermark_position" class="w-full glass-input rounded-lg px-2 py-1.5 bg-slate-800 text-slate-200">
+                      <option value="top_right">Góc trên phải</option>
+                      <option value="top_left">Góc trên trái</option>
+                      <option value="top_center">Trên giữa</option>
+                      <option value="bottom_right">Góc dưới phải</option>
+                      <option value="bottom_left">Góc dưới trái</option>
+                      <option value="center">Giữa màn hình (Chống reup)</option>
+                    </select>
+                  </div>
+                  <div class="md:col-span-2" v-if="!directorConfig.visual_layout.watermark_from_db">
+                    <label class="block text-[11px] text-slate-400 mb-1">Logo kênh thủ công (tùy chọn):</label>
+                    <div class="flex items-center gap-2">
+                      <select v-model="directorConfig.visual_layout.watermark_logo_path" class="flex-1 glass-input rounded-lg px-2 py-1.5 bg-slate-800 text-slate-200">
+                        <option value="">-- Không dùng logo --</option>
+                        <option v-for="lg in watermarkLogos" :key="lg.filename" :value="lg.filename">{{ lg.filename }}</option>
+                      </select>
+                      <label class="px-3 py-1.5 rounded-lg border border-indigo-400/50 text-indigo-300 font-semibold cursor-pointer hover:bg-indigo-500/20 whitespace-nowrap">
+                        <i class="fa-solid fa-upload mr-1"></i>Tải Logo
+                        <input type="file" accept="image/png,image/jpeg,image/webp" class="hidden" @change="uploadWatermarkLogo($event, 'director')">
+                      </label>
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">Độ mờ (Opacity): <strong class="text-slate-200">{{ Math.round((directorConfig.visual_layout.watermark_opacity ?? 0.45) * 100) }}%</strong></label>
+                    <input v-model.number="directorConfig.visual_layout.watermark_opacity" type="range" min="0.1" max="1" step="0.05" class="w-full accent-indigo-500">
+                  </div>
+                  <div class="grid grid-cols-3 gap-2">
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-1">Cỡ chữ</label>
+                      <input v-model.number="directorConfig.visual_layout.watermark_text_size" type="number" min="16" max="96" class="w-full glass-input rounded-lg px-2 py-1 bg-slate-800 text-slate-200">
+                    </div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-1">Cỡ logo</label>
+                      <input v-model.number="directorConfig.visual_layout.watermark_logo_size" type="number" min="40" max="320" class="w-full glass-input rounded-lg px-2 py-1 bg-slate-800 text-slate-200">
+                    </div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-1">Màu chữ</label>
+                      <input v-model="directorConfig.visual_layout.watermark_text_color" type="color" class="w-full h-8 glass-input rounded-lg p-0.5 bg-slate-800 cursor-pointer">
+                    </div>
+                  </div>
+                  <label class="flex items-center gap-2 text-slate-200 cursor-pointer">
+                    <input type="checkbox" v-model="directorConfig.visual_layout.watermark_circle_logo" class="rounded bg-slate-800 border-slate-700 text-indigo-500">
+                    <span>Bo tròn Logo kênh</span>
+                  </label>
+                  <label class="flex items-center gap-2 text-slate-200 cursor-pointer">
+                    <input type="checkbox" v-model="directorConfig.visual_layout.watermark_center_enabled" class="rounded bg-slate-800 border-slate-700 text-indigo-500">
+                    <span>Hiện thêm chữ mờ giữa màn hình ({{ Math.round((directorConfig.visual_layout.watermark_center_opacity ?? 0.22) * 100) }}%)</span>
+                  </label>
+                </div>
+              </div>
+
               <div class="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-1.5">
                 <label class="text-xs text-slate-400 font-semibold">Meme Chạy Xuyên Suốt (Anchor):</label>
                 <div class="pt-2">
@@ -9033,6 +9193,17 @@ HTML_TEMPLATE = """
             meme_position: 'bottom_center',
             manual_memes: [],
             zoom_percent: 102,
+            use_db_channel_watermark: true,
+            logo_path: '',
+            logo_opacity: 0.45,
+            watermark_text: '',
+            watermark_position: 'top_right',
+            watermark_text_size: 56,
+            watermark_logo_size: 210,
+            watermark_text_color: '#FFFFFF',
+            watermark_circle_logo: true,
+            watermark_center_enabled: true,
+            watermark_center_opacity: 0.22,
             enable_voice_cta: false,
             max_workers: 2,
             default_profile_slug: 'default',
@@ -9041,6 +9212,8 @@ HTML_TEMPLATE = """
           activeReupSettingsProfile: '__global__',
           reupCustomizedProfiles: [],
           copyFromReupProfile: '',
+          watermarkLogos: [],
+          dbWatermarkPreview: { reup: null, threads: null },
           previewingBgm: false,
           bgmPreviewLoading: false,
           previewingBgmTrack: '',
@@ -9822,6 +9995,21 @@ HTML_TEMPLATE = """
         }
       },
       watch: {
+        'autopub.accounts'(newAccs) {
+          if (!Array.isArray(newAccs) || !newAccs.length) return;
+          fetch('/api/vault/profiles/sync_accounts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accounts: newAccs })
+          })
+            .then(r => r.json())
+            .then(d => {
+              if (d && d.success && d.profiles) {
+                this.vaultProfiles = d.profiles;
+              }
+            })
+            .catch(() => {});
+        },
         currentTab(newTab) {
           const hasStudio = !this.isStudioStandalone || Boolean(this.studioConn && this.studioConn.apiUrl);
           if (newTab === 'market' && hasStudio) {
@@ -9908,6 +10096,9 @@ HTML_TEMPLATE = """
             this.loadMarketDashboard();
             this.loadReupCookieStatus();
             this.loadReupSettings();
+            this.loadWatermarkLogos();
+            this.loadDbWatermarkPreview('reup');
+            this.loadDbWatermarkPreview('threads');
             this.loadReupQueueConfig();
             this.loadReupJobs();
             this.loadVaultProfiles();
@@ -11035,6 +11226,18 @@ HTML_TEMPLATE = """
                 }
               });
             }
+            if (!cfg.visual_layout) cfg.visual_layout = {};
+            if (cfg.visual_layout.watermark_from_db === undefined) cfg.visual_layout.watermark_from_db = true;
+            if (cfg.visual_layout.watermark_logo_path === undefined) cfg.visual_layout.watermark_logo_path = '';
+            if (cfg.visual_layout.watermark_text === undefined) cfg.visual_layout.watermark_text = '';
+            if (cfg.visual_layout.watermark_opacity === undefined) cfg.visual_layout.watermark_opacity = 0.45;
+            if (cfg.visual_layout.watermark_position === undefined) cfg.visual_layout.watermark_position = 'top_right';
+            if (cfg.visual_layout.watermark_text_size === undefined) cfg.visual_layout.watermark_text_size = 56;
+            if (cfg.visual_layout.watermark_logo_size === undefined) cfg.visual_layout.watermark_logo_size = 210;
+            if (cfg.visual_layout.watermark_text_color === undefined) cfg.visual_layout.watermark_text_color = '#FFFFFF';
+            if (cfg.visual_layout.watermark_circle_logo === undefined) cfg.visual_layout.watermark_circle_logo = true;
+            if (cfg.visual_layout.watermark_center_enabled === undefined) cfg.visual_layout.watermark_center_enabled = true;
+            if (cfg.visual_layout.watermark_center_opacity === undefined) cfg.visual_layout.watermark_center_opacity = 0.22;
             this.directorConfig = cfg;
           } catch(e) {}
         },
@@ -13268,6 +13471,9 @@ HTML_TEMPLATE = """
         },
         _isCreatorProfileUrl(url) {
           const u = String(url || '').trim().toLowerCase();
+          if (u.includes('douyin.com/user/') && /[?&]modal_id=[0-9]+/.test(u)) {
+            return false;
+          }
           return u.includes('douyin.com/user/') || u.includes('space.bilibili.com/');
         },
         async saveReupCookies() {
@@ -15649,6 +15855,53 @@ HTML_TEMPLATE = """
             this.notify('📋 Đã copy toàn bộ Log Job!', 'success');
           } catch (e) {
             this.notify('Không thể copy tự động: ' + e, 'warning');
+          }
+        },
+        async loadDbWatermarkPreview(vault) {
+          try {
+            const pslug = vault === 'reup'
+              ? (this.activeReupSettingsProfile && this.activeReupSettingsProfile !== '__global__' ? this.activeReupSettingsProfile : (this.reupSettings?.default_profile_slug || 'default'))
+              : (this.threadsActiveProfileSlug || 'default');
+            const res = await fetch('/api/watermark/channel-preview?vault=' + encodeURIComponent(vault) + '&profile_slug=' + encodeURIComponent(pslug));
+            const data = await res.json();
+            if (data.success) {
+              this.dbWatermarkPreview[vault] = data;
+            }
+          } catch (e) {}
+        },
+        async loadWatermarkLogos() {
+          try {
+            const res = await fetch('/api/watermark/logos');
+            const data = await res.json();
+            if (data.success && Array.isArray(data.logos)) {
+              this.watermarkLogos = data.logos;
+            }
+          } catch (e) {}
+        },
+        async uploadWatermarkLogo(event, targetMode) {
+          const file = event?.target?.files?.[0];
+          if (!file) return;
+          try {
+            const fd = new FormData();
+            fd.append('file', file);
+            const res = await fetch('/api/watermark/logos/upload', { method: 'POST', body: fd });
+            const data = await res.json();
+            if (data.success && data.filename) {
+              await this.loadWatermarkLogos();
+              if (targetMode === 'director') {
+                if (!this.directorConfig.visual_layout) this.directorConfig.visual_layout = {};
+                this.directorConfig.visual_layout.watermark_logo_path = data.filename;
+              } else {
+                this.reupSettings.logo_path = data.filename;
+              }
+              this.notify('✅ Đã tải lên logo: ' + data.filename, 'success');
+            } else {
+              this.notify('❌ Lỗi tải logo: ' + (data.error || 'Không hợp lệ'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi tải logo: ' + e.message, 'error');
+          } finally {
+            if (event?.target) event.target.value = '';
           }
         },
         async loadReupSettings(profileSlug = null) {
@@ -18748,13 +19001,28 @@ def api_reup_job_detect_ocr(job_id: str):
     return jsonify({"success": True, "job": updated})
 
 
+@app.route("/api/vault/profiles/sync_accounts", methods=["POST"])
+def api_vault_profiles_sync_accounts():
+    """Đồng bộ danh sách kênh từ AutoPub Account Pool sang Vault Profiles + cache local."""
+    import vault_manager
+    import watermark_helper
+
+    body = request.get_json(silent=True) or {}
+    accs = [a for a in (body.get("accounts") or []) if isinstance(a, dict)]
+    if accs:
+        watermark_helper.save_autopub_accounts_cache(accs)
+    profiles = vault_manager.sync_profiles_from_autopub_accounts(accs or None, force=True)
+    return jsonify({"success": True, "profiles": profiles})
+
+
 @app.route("/api/vault/profiles", methods=["GET", "POST", "DELETE"])
 def api_vault_profiles():
     import vault_manager
 
     if request.method == "GET":
         vault = str(request.args.get("vault") or "").strip().lower()
-        data = vault_manager.load_profiles()
+        force_sync = str(request.args.get("sync") or "").strip() in ("1", "true")
+        data = vault_manager.sync_profiles_from_autopub_accounts(force=force_sync)
         if vault in ("threads", "reup"):
             return jsonify({"success": True, "vault": vault, "profiles": data.get(vault, [])})
         return jsonify({"success": True, "profiles": data})
@@ -19394,6 +19662,65 @@ def api_reup_job_preview_frame(job_id: str):
     return send_from_directory(os.path.dirname(pf), os.path.basename(pf), mimetype="image/jpeg")
 
 
+@app.route("/api/watermark/channel-preview", methods=["GET"])
+def api_watermark_channel_preview():
+    """Xem trước tên kênh và logo tự động lấy từ Database (Vault Profile + AutoPub SocialAccount)."""
+    wm_mod = load_mod("watermark_helper", "watermark_helper.py")
+    vault = str(request.args.get("vault") or "reup").strip().lower()
+    pslug = str(request.args.get("profile_slug") or "default").strip() or "default"
+    info = wm_mod.resolve_channel_watermark_from_db(vault=vault, profile_slug=pslug)
+    logo_path = info.get("logo_path") or ""
+    logo_name = os.path.basename(logo_path) if logo_path else ""
+    return jsonify({
+        "success": True,
+        "channel_name": info.get("channel_name") or "",
+        "logo_filename": logo_name,
+        "logo_url": f"/api/watermark/logos/{logo_name}" if logo_name else (info.get("avatar_url") or ""),
+        "source": info.get("source") or "none",
+    })
+
+
+@app.route("/api/watermark/logos", methods=["GET"])
+def api_watermark_logos_list():
+    """Liệt kê danh sách logo kênh đã tải lên trong assets/logos/."""
+    wm_mod = load_mod("watermark_helper", "watermark_helper.py")
+    logos = [{"filename": name, "url": f"/api/watermark/logos/{name}"} for name in wm_mod.list_logos()]
+    return jsonify({"success": True, "logos": logos})
+
+
+@app.route("/api/watermark/logos/<path:filename>", methods=["GET"])
+def api_watermark_logo_serve(filename: str):
+    """Phục vụ file ảnh logo để xem trước trên UI."""
+    wm_mod = load_mod("watermark_helper", "watermark_helper.py")
+    logos_dir = wm_mod.get_logos_dir()
+    safe_name = os.path.basename(filename)
+    if not safe_name or not (logos_dir / safe_name).is_file():
+        return jsonify({"error": "Logo not found"}), 404
+    return send_from_directory(str(logos_dir), safe_name)
+
+
+@app.route("/api/watermark/logos/upload", methods=["POST"])
+def api_watermark_logo_upload():
+    """Tải lên file logo kênh (PNG/JPG/WebP) vào assets/logos/."""
+    wm_mod = load_mod("watermark_helper", "watermark_helper.py")
+    if "file" not in request.files:
+        return jsonify({"success": False, "error": "Thiếu file tải lên"}), 400
+    file = request.files["file"]
+    raw_name = str(file.filename or "").strip()
+    if not raw_name:
+        return jsonify({"success": False, "error": "Tên file không hợp lệ"}), 400
+    ext = os.path.splitext(raw_name)[1].lower()
+    if ext not in wm_mod.ALLOWED_LOGO_EXTS:
+        return jsonify({"success": False, "error": "Chỉ hỗ trợ PNG, JPG, JPEG, WebP"}), 400
+    from werkzeug.utils import secure_filename
+    safe_name = secure_filename(raw_name) or f"logo_{int(time.time())}{ext}"
+    if not os.path.splitext(safe_name)[1]:
+        safe_name += ext
+    target_path = wm_mod.get_logos_dir() / safe_name
+    file.save(str(target_path))
+    return jsonify({"success": True, "filename": safe_name, "url": f"/api/watermark/logos/{safe_name}"})
+
+
 @app.route("/api/reup/settings", methods=["GET", "POST"])
 def api_reup_settings():
     """Đọc hoặc lưu bộ cài đặt Reup độc lập (Global hoặc theo từng Profile)."""
@@ -20014,8 +20341,6 @@ def api_creator_reup_run_selected():
                 prof_obj = vault_manager.get_profile("reup", req_pslug) or {"slug": req_pslug, "name": req_pslug}
             elif vid_pslug:
                 prof_obj = vault_manager.get_profile("reup", vid_pslug) or {"slug": vid_pslug, "name": vid_pslug}
-            elif (req_pslug == "auto" or auto_by_creator) and (c_name or c_id):
-                prof_obj = vault_manager.ensure_creator_profile(creator_name=c_name, creator_id=c_id)
             else:
                 def_slug = str(rs_snap.get("default_profile_slug") or "default").strip() or "default"
                 prof_obj = vault_manager.get_profile("reup", def_slug) or vault_manager.get_profile("reup", "default") or {"slug": "default", "name": "Reup Chung"}
