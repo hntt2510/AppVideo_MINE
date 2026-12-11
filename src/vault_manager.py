@@ -580,6 +580,7 @@ def _read_video_dir_record(
         "drive_file_id": drive_meta.get("driveFileId") or "",
         "drive_folder_id": drive_meta.get("driveVideoFolderId") or "",
         "drive_folder_url": drive_meta.get("driveFolderUrl") or "",
+        "drive_stage": drive_meta.get("driveStage") or ("approved" if drive_meta.get("driveFileId") else ""),
         "drive_bundle_files": drive_meta.get("bundleFiles") or [],
         "mtime": mtime_val,
         "file_size": file_size_val,
@@ -1568,4 +1569,110 @@ def delete_vault_video(
         "folder": clean_folder,
         "source_post_ids": list(dict.fromkeys(source_post_ids)),
         "post_urls": list(dict.fromkeys(post_urls)),
+    }
+
+
+def mark_vault_video_published_on_drive(
+    final_dir: Path | str,
+    *,
+    rel_video: str = "",
+    folder: str = "",
+    api_base: Optional[str] = None,
+    auth_token: str = "",
+    sync_db: bool = True,
+    registry_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Move an uploaded Drive bundle folder from `06_Approved` to `07_Published` and update local/lifecycle metadata."""
+    import gdrive_uploader
+
+    final_resolved = Path(final_dir).resolve()
+    clean_rel = str(rel_video or "").strip().replace("\\", "/").lstrip("/")
+    clean_folder = str(folder or "").strip().replace("\\", "/").strip("/")
+    candidate_dir, clean_folder = _resolve_vault_entry(final_resolved, clean_rel, clean_folder)
+    drive_file_id, drive_url = _find_confirmed_drive_info(
+        final_resolved, candidate_dir, clean_rel, clean_folder, registry_path=registry_path
+    )
+    drive_video_folder_id = _find_drive_video_folder_id(final_resolved, candidate_dir, clean_rel, clean_folder)
+
+    meta: Dict[str, Any] = {}
+    if candidate_dir is not None and (candidate_dir / "meta.json").is_file():
+        try:
+            meta = json.loads((candidate_dir / "meta.json").read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    vault, pslug = infer_vault_and_profile(clean_rel or clean_folder, meta)
+    prof_name = str(meta.get("profile_name") or "").strip()
+    if not prof_name:
+        prof = get_profile(vault, pslug)
+        prof_name = str(prof.get("name") or pslug)
+
+    moved_info: Dict[str, Any] = {"moved": False}
+    if drive_video_folder_id:
+        eff_api_base = str(
+            api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
+        ).strip()
+        headers = gdrive_uploader.build_drive_auth_headers(final_resolved, auth_token=auth_token)
+        moved_info = gdrive_uploader.move_drive_folder_to_stage(
+            video_folder_id=drive_video_folder_id,
+            target_stage="published",
+            vault=vault,
+            profile_name=prof_name,
+            api_base=eff_api_base,
+            auth_headers=headers,
+        )
+
+    if candidate_dir is not None and (candidate_dir / "drive_meta.json").is_file():
+        try:
+            dm_p = candidate_dir / "drive_meta.json"
+            dm = json.loads(dm_p.read_text(encoding="utf-8"))
+            dm["driveStage"] = "published"
+            dm_p.write_text(json.dumps(dm, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    pub_reg_path = final_resolved.parent / "published_registry.json"
+    if pub_reg_path.is_file():
+        try:
+            pub_data = json.loads(pub_reg_path.read_text(encoding="utf-8"))
+            if isinstance(pub_data, dict):
+                changed = False
+                for reg_key, reg_val in pub_data.items():
+                    if not isinstance(reg_val, dict):
+                        continue
+                    rk_norm = str(reg_key).replace("\\", "/").lstrip("/")
+                    if (clean_rel and (rk_norm == clean_rel or rk_norm == Path(clean_rel).name)) or (
+                        clean_folder and (rk_norm == clean_folder or rk_norm.startswith(clean_folder + "/"))
+                    ):
+                        reg_val["gdriveStage"] = "published"
+                        changed = True
+                if changed:
+                    pub_reg_path.write_text(json.dumps(pub_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    if clean_rel:
+        try:
+            import video_lifecycle_store
+
+            video_lifecycle_store.upsert_lifecycle_record(
+                {
+                    "file_name": clean_rel,
+                    "status": "published",
+                    "drive_file_id": drive_file_id,
+                    "drive_url": drive_url,
+                },
+                registry_path=registry_path,
+                sync_db=sync_db,
+            )
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "moved": bool(moved_info.get("moved")),
+        "drive_stage": "published",
+        "drive_folder_id": drive_video_folder_id,
+        "drive_folder_url": moved_info.get("folder_url") or (f"https://drive.google.com/drive/folders/{drive_video_folder_id}" if drive_video_folder_id else ""),
+        "rel_video": clean_rel,
+        "folder": clean_folder,
     }
