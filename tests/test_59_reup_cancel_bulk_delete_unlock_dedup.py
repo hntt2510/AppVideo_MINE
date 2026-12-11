@@ -227,3 +227,10 @@ def test_flask_cancel_bulk_delete_and_single_delete_unlock_creator_dedup(tmp_pat
     del_block = app_ui_text[del_start:del_start + 1500]
     assert "this.loadCreatorCrawlerAll()" in bulk_block
     assert "this.loadCreatorCrawlerAll()" in del_block
+
+    # Verify "Chọn trang này" selects all 'new' items visible on page regardless of passed_filter
+    sel_start = app_ui_text.index("toggleSelectAllPassedCreatorVideos() {")
+    sel_block = app_ui_text[sel_start:sel_start + 500]
+    assert "v.passed_filter" not in sel_block
+    assert "!v.dedup_status || v.dedup_status === 'new'" in sel_block
+    assert "v-model.number=\"creatorCrawler.query.pageSize\"" in app_ui_text

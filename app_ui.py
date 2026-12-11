@@ -9026,13 +9026,18 @@ HTML_TEMPLATE = """
         </div>
 
         <!-- Phân trang Kho Video Creator -->
-        <div v-if="(creatorCrawler.pagination?.total_pages || 1) > 1" class="flex items-center justify-between pt-2 border-t border-slate-200/70 text-xs">
+        <div v-if="(creatorCrawler.pagination?.total || 0) > 0" class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-500/25 text-xs">
           <span class="opacity-70">Trang {{ creatorCrawler.pagination.page }} / {{ creatorCrawler.pagination.total_pages }} • Tổng {{ creatorCrawler.pagination.total }} video</span>
           <div class="flex items-center gap-2">
-            <button type="button" :disabled="creatorCrawler.pagination.page <= 1"
+            <select v-model.number="creatorCrawler.query.pageSize" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded px-2 py-1 text-xs" title="Số video mỗi trang">
+              <option :value="24">24 / trang</option>
+              <option :value="50">50 / trang</option>
+              <option :value="100">100 / trang</option>
+            </select>
+            <button v-if="(creatorCrawler.pagination?.total_pages || 1) > 1" type="button" :disabled="creatorCrawler.pagination.page <= 1"
               @click="creatorCrawler.query.page = creatorCrawler.pagination.page - 1; loadCreatorCrawlerVideos();"
               class="px-3 py-1 rounded border disabled:opacity-40 cursor-pointer">Trước</button>
-            <button type="button" :disabled="creatorCrawler.pagination.page >= creatorCrawler.pagination.total_pages"
+            <button v-if="(creatorCrawler.pagination?.total_pages || 1) > 1" type="button" :disabled="creatorCrawler.pagination.page >= creatorCrawler.pagination.total_pages"
               @click="creatorCrawler.query.page = creatorCrawler.pagination.page + 1; loadCreatorCrawlerVideos();"
               class="px-3 py-1 rounded border disabled:opacity-40 cursor-pointer">Sau</button>
           </div>
@@ -13658,8 +13663,8 @@ HTML_TEMPLATE = """
           }
         },
         toggleSelectAllPassedCreatorVideos() {
-          const eligible = this.creatorCrawler.videos
-            .filter(v => v.passed_filter && v.dedup_status === 'new')
+          const eligible = (this.creatorCrawler.videos || [])
+            .filter(v => !v.dedup_status || v.dedup_status === 'new')
             .map(v => v.video_key);
           if (eligible.length > 0 && eligible.every(k => this.creatorCrawler.selectedKeys.includes(k))) {
             this.creatorCrawler.selectedKeys = [];
