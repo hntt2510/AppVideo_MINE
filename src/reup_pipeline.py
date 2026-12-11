@@ -3444,9 +3444,10 @@ def run_reup_pipeline(
     os.makedirs(out_dir, exist_ok=True)
     _emit_log(f"🎞️ [FFmpeg] Dựng MP4 ({len(render_boxes)} hộp che | sub Y={int(sub_layout['subtitle_y_percent']*100)}%): {output_filename}", progress=86)
     import watermark_helper
+    eff_profile_slug = str(profile_slug or cfg.get("default_profile_slug") or "default").strip() or "default"
     _eff_logo, _eff_wm_text = watermark_helper.resolve_effective_watermark(
         vault="reup",
-        profile_slug=str(cfg.get("default_profile_slug") or "default"),
+        profile_slug=eff_profile_slug,
         use_db=bool(cfg.get("use_db_channel_watermark", True)),
         manual_logo_path=str(cfg.get("logo_path") or ""),
         manual_text=str(cfg.get("watermark_text") or ""),

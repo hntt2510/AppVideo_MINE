@@ -2282,7 +2282,9 @@ HTML_TEMPLATE = """
                   <div class="text-[11px] opacity-70">Nguồn: {{ dbWatermarkPreview.reup?.source === 'autopub_db' ? 'Database AutoPub' : (dbWatermarkPreview.reup?.source === 'profile_name' ? 'Tên Profile' : 'Chưa gắn kênh') }}</div>
                 </div>
               </div>
-              <button type="button" @click="loadDbWatermarkPreview('reup')" class="px-2.5 py-1 rounded border border-indigo-500/40 text-indigo-500 font-semibold cursor-pointer hover:bg-indigo-500/10 whitespace-nowrap">
+              <button type="button" @click="loadDbWatermarkPreview('reup', true)"
+                title="Chỉ cần bấm khi bạn vừa đổi Avatar/Tên Page Facebook mới (bình thường hệ thống tự lưu sẵn trên máy)"
+                class="px-2.5 py-1 rounded border border-indigo-500/40 text-indigo-500 font-semibold cursor-pointer hover:bg-indigo-500/10 whitespace-nowrap">
                 <i class="fa-solid fa-rotate mr-1"></i>Lấy lại từ DB
               </button>
             </div>
@@ -6499,7 +6501,9 @@ HTML_TEMPLATE = """
                       <div class="text-[10px] text-slate-400">Nguồn: {{ dbWatermarkPreview.threads?.source === 'autopub_db' ? 'Database AutoPub' : (dbWatermarkPreview.threads?.source === 'profile_name' ? 'Tên Profile' : 'Chưa gắn kênh') }}</div>
                     </div>
                   </div>
-                  <button type="button" @click="loadDbWatermarkPreview('threads')" class="px-2.5 py-1 rounded border border-indigo-400/50 text-indigo-300 font-semibold cursor-pointer hover:bg-indigo-500/20 whitespace-nowrap">
+                  <button type="button" @click="loadDbWatermarkPreview('threads', true)"
+                    title="Chỉ cần bấm khi bạn vừa đổi Avatar/Tên Page mới (bình thường hệ thống tự lưu sẵn trên máy)"
+                    class="px-2.5 py-1 rounded border border-indigo-400/50 text-indigo-300 font-semibold cursor-pointer hover:bg-indigo-500/20 whitespace-nowrap">
                     <i class="fa-solid fa-rotate mr-1"></i>Lấy lại từ DB
                   </button>
                 </div>
@@ -16184,15 +16188,24 @@ HTML_TEMPLATE = """
             this.notify('Không thể copy tự động: ' + e, 'warning');
           }
         },
-        async loadDbWatermarkPreview(vault) {
+        async loadDbWatermarkPreview(vault, forceRefresh = false) {
           try {
             const pslug = vault === 'reup'
               ? (this.activeReupSettingsProfile && this.activeReupSettingsProfile !== '__global__' ? this.activeReupSettingsProfile : (this.reupSettings?.default_profile_slug || 'default'))
               : (this.threadsActiveProfileSlug || 'default');
-            const res = await fetch('/api/watermark/channel-preview?vault=' + encodeURIComponent(vault) + '&profile_slug=' + encodeURIComponent(pslug));
+            const headers = {};
+            if (this.autopub && this.autopub.token) {
+              headers['Authorization'] = `Bearer ${this.autopub.token}`;
+            }
+            const qs = 'vault=' + encodeURIComponent(vault) + '&profile_slug=' + encodeURIComponent(pslug) + (forceRefresh ? '&refresh=1' : '');
+            const res = await fetch('/api/watermark/channel-preview?' + qs, { headers });
             const data = await res.json();
             if (data.success) {
               this.dbWatermarkPreview[vault] = data;
+              if (forceRefresh && typeof this.notify === 'function') {
+                const cname = data.channel_name || pslug;
+                this.notify(`✅ Đã cập nhật logo mới nhất từ DB cho kênh "${cname}"`, 'success');
+              }
             }
           } catch (e) {}
         },
@@ -16257,6 +16270,7 @@ HTML_TEMPLATE = """
               this.reupMemesCatalog = mData.memes;
             }
           } catch (e) {}
+          this.loadDbWatermarkPreview('reup', false);
         },
         addManualReupMeme() {
           if (!this.manualMemeDraft.meme_file) return;
@@ -20044,19 +20058,35 @@ def api_reup_job_preview_frame(job_id: str):
 
 @app.route("/api/watermark/channel-preview", methods=["GET"])
 def api_watermark_channel_preview():
-    """Xem trước tên kênh và logo tự động lấy từ Database (Vault Profile + AutoPub SocialAccount)."""
+    """Xem trước tên kênh và logo tự động lấy từ Cache / Database (Vault Profile + AutoPub SocialAccount)."""
     wm_mod = load_mod("watermark_helper", "watermark_helper.py")
     vault = str(request.args.get("vault") or "reup").strip().lower()
     pslug = str(request.args.get("profile_slug") or "default").strip() or "default"
-    info = wm_mod.resolve_channel_watermark_from_db(vault=vault, profile_slug=pslug)
+    refresh = str(request.args.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr
+    info = wm_mod.resolve_channel_watermark_from_db(
+        vault=vault,
+        profile_slug=pslug,
+        force_refresh=refresh,
+        auth_token=token,
+    )
     logo_path = info.get("logo_path") or ""
     logo_name = os.path.basename(logo_path) if logo_path else ""
+    mtime = int(info.get("logo_mtime") or 0)
+    logo_url = ""
+    if logo_name:
+        logo_url = f"/api/watermark/logos/{logo_name}" + (f"?v={mtime}" if mtime else "")
+    elif info.get("avatar_url"):
+        logo_url = info.get("avatar_url") or ""
     return jsonify({
         "success": True,
+        "profile_slug": pslug,
         "channel_name": info.get("channel_name") or "",
         "logo_filename": logo_name,
-        "logo_url": f"/api/watermark/logos/{logo_name}" if logo_name else (info.get("avatar_url") or ""),
+        "logo_url": logo_url,
         "source": info.get("source") or "none",
+        "cached": bool(info.get("cached", True)),
     })
 
 

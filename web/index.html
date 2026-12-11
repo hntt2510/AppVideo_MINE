@@ -1652,6 +1652,7 @@
               <div>
                 <label class="block opacity-70 mb-1">Khung hình xuất</label>
                 <select v-model="reup.frameMode" class="w-full glass-input rounded-lg px-2 py-1.5">
+                  <option value="white_bg">9:16 Nền trắng (Sạch)</option>
                   <option value="blur_bg">9:16 Nền mờ</option>
                   <option value="fill_crop">9:16 Crop đầy</option>
                   <option value="ratio_4x5">4:5 (1080x1350)</option>
@@ -1686,7 +1687,9 @@
                   <div class="text-[11px] opacity-70">Nguồn: {{ dbWatermarkPreview.reup?.source === 'autopub_db' ? 'Database AutoPub' : (dbWatermarkPreview.reup?.source === 'profile_name' ? 'Tên Profile' : 'Chưa gắn kênh') }}</div>
                 </div>
               </div>
-              <button type="button" @click="loadDbWatermarkPreview('reup')" class="px-2.5 py-1 rounded border border-indigo-500/40 text-indigo-500 font-semibold cursor-pointer hover:bg-indigo-500/10 whitespace-nowrap">
+              <button type="button" @click="loadDbWatermarkPreview('reup', true)"
+                title="Chỉ cần bấm khi bạn vừa đổi Avatar/Tên Page Facebook mới (bình thường hệ thống tự lưu sẵn trên máy)"
+                class="px-2.5 py-1 rounded border border-indigo-500/40 text-indigo-500 font-semibold cursor-pointer hover:bg-indigo-500/10 whitespace-nowrap">
                 <i class="fa-solid fa-rotate mr-1"></i>Lấy lại từ DB
               </button>
             </div>
@@ -1720,7 +1723,7 @@
                 </div>
               </div>
               <div>
-                <label class="block opacity-70 mb-1">Độ mờ (Opacity): <strong>{{ Math.round((reupSettings.logo_opacity ?? 0.45) * 100) }}%</strong></label>
+                <label class="block opacity-70 mb-1">Độ mờ (Opacity): <strong>{{ Math.round((reupSettings.logo_opacity ?? 0.90) * 100) }}%</strong></label>
                 <input v-model.number="reupSettings.logo_opacity" type="range" min="0.1" max="1" step="0.05" class="w-full accent-indigo-500">
               </div>
               <div class="grid grid-cols-3 gap-2">
@@ -5903,7 +5906,9 @@
                       <div class="text-[10px] text-slate-400">Nguồn: {{ dbWatermarkPreview.threads?.source === 'autopub_db' ? 'Database AutoPub' : (dbWatermarkPreview.threads?.source === 'profile_name' ? 'Tên Profile' : 'Chưa gắn kênh') }}</div>
                     </div>
                   </div>
-                  <button type="button" @click="loadDbWatermarkPreview('threads')" class="px-2.5 py-1 rounded border border-indigo-400/50 text-indigo-300 font-semibold cursor-pointer hover:bg-indigo-500/20 whitespace-nowrap">
+                  <button type="button" @click="loadDbWatermarkPreview('threads', true)"
+                    title="Chỉ cần bấm khi bạn vừa đổi Avatar/Tên Page mới (bình thường hệ thống tự lưu sẵn trên máy)"
+                    class="px-2.5 py-1 rounded border border-indigo-400/50 text-indigo-300 font-semibold cursor-pointer hover:bg-indigo-500/20 whitespace-nowrap">
                     <i class="fa-solid fa-rotate mr-1"></i>Lấy lại từ DB
                   </button>
                 </div>
@@ -8821,9 +8826,9 @@
             urlsText: '',
             voice: 'capcut:BV075_streaming',
             translationMode: 'genz_viet',
-            frameMode: 'blur_bg',
+            frameMode: 'white_bg',
             originalVolume: 0.0,
-            bgmChoice: 'random',
+            bgmChoice: 'none',
             maskOldSub: true,
             antiReup: false,
             mirrorVideo: false,
@@ -8916,11 +8921,11 @@
             zoom_percent: 102,
             use_db_channel_watermark: true,
             logo_path: '',
-            logo_opacity: 0.45,
+            logo_opacity: 0.90,
             watermark_text: '',
             watermark_position: 'top_right',
             watermark_text_size: 56,
-            watermark_logo_size: 210,
+            watermark_logo_size: 120,
             watermark_text_color: '#FFFFFF',
             watermark_circle_logo: true,
             watermark_center_enabled: true,
@@ -9655,7 +9660,7 @@
           const sw = Number(job.source_width || 0);
           const sh = Number(job.source_height || 0);
           if (!sw || !sh) return { x: 0, y: 0, w: 100, h: 100 };
-          const fm = String(this.reup?.frameMode || job.settings_snapshot?.frame_mode || 'blur_bg');
+          const fm = String(this.reup?.frameMode || job.settings_snapshot?.frame_mode || 'white_bg');
           if (['fill_crop', 'crop_fill', 'ratio_4x5'].includes(fm)) return { x: 0, y: 0, w: 100, h: 100 };
           const outW = 1080;
           const outH = fm === 'ratio_4x5' ? 1350 : 1920;
@@ -15588,15 +15593,24 @@
             this.notify('Không thể copy tự động: ' + e, 'warning');
           }
         },
-        async loadDbWatermarkPreview(vault) {
+        async loadDbWatermarkPreview(vault, forceRefresh = false) {
           try {
             const pslug = vault === 'reup'
               ? (this.activeReupSettingsProfile && this.activeReupSettingsProfile !== '__global__' ? this.activeReupSettingsProfile : (this.reupSettings?.default_profile_slug || 'default'))
               : (this.threadsActiveProfileSlug || 'default');
-            const res = await fetch('/api/watermark/channel-preview?vault=' + encodeURIComponent(vault) + '&profile_slug=' + encodeURIComponent(pslug));
+            const headers = {};
+            if (this.autopub && this.autopub.token) {
+              headers['Authorization'] = `Bearer ${this.autopub.token}`;
+            }
+            const qs = 'vault=' + encodeURIComponent(vault) + '&profile_slug=' + encodeURIComponent(pslug) + (forceRefresh ? '&refresh=1' : '');
+            const res = await fetch('/api/watermark/channel-preview?' + qs, { headers });
             const data = await res.json();
             if (data.success) {
               this.dbWatermarkPreview[vault] = data;
+              if (forceRefresh && typeof this.notify === 'function') {
+                const cname = data.channel_name || pslug;
+                this.notify(`✅ Đã cập nhật logo mới nhất từ DB cho kênh "${cname}"`, 'success');
+              }
             }
           } catch (e) {}
         },
@@ -15661,6 +15675,7 @@
               this.reupMemesCatalog = mData.memes;
             }
           } catch (e) {}
+          this.loadDbWatermarkPreview('reup', false);
         },
         addManualReupMeme() {
           if (!this.manualMemeDraft.meme_file) return;

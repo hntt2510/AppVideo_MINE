@@ -105,15 +105,31 @@ def load_autopub_accounts_cache() -> List[dict]:
     return []
 
 
-def _fetch_autopub_accounts() -> List[dict]:
-    """Fetch connected social accounts from AutoPub backend DB, falling back to local authenticated cache."""
+def _fetch_autopub_accounts(*, force_refresh: bool = False, auth_token: str = "") -> List[dict]:
+    """Return AutoPub social accounts: cache-first to avoid repeated DB calls unless force_refresh=True."""
+    if not force_refresh:
+        cached = load_autopub_accounts_cache()
+        if cached:
+            return cached
     try:
         import requests
         import autopub_proxy
 
         api_base = autopub_proxy.autopub_api_base()
         headers = {"x-user-id": autopub_proxy.DEFAULT_USER_ID}
-        res = requests.get(f"{api_base}/social-accounts", headers=headers, timeout=3.0)
+        tok = str(auth_token or "").strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        if not tok:
+            try:
+                import gdrive_uploader
+                tok = str(gdrive_uploader.load_drive_prefs(BASE_DIR / "output" / "final").get("token") or "").strip()
+            except Exception:
+                tok = ""
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+
+        res = requests.get(f"{api_base}/social-accounts", headers=headers, timeout=5.0)
         if res.status_code < 400 and res.content:
             data = res.json()
             lst = data if isinstance(data, list) else (data.get("accounts") or data.get("data") or [] if isinstance(data, dict) else [])
@@ -132,6 +148,7 @@ def _download_and_cache_avatar(
     *,
     platform: str = "",
     platform_account_id: str = "",
+    force_refresh: bool = False,
 ) -> str:
     """Download channel avatarUrl from DB and cache in assets/logos/db_<account_id>.*."""
     clean_url = str(avatar_url or "").strip()
@@ -147,7 +164,7 @@ def _download_and_cache_avatar(
     logos_dir = get_logos_dir()
     meta_file = logos_dir / f"db_{safe_id}.url"
 
-    # Reuse cached file if URL matches (re-upgrade 50x50 cached FB thumbnails when possible)
+    # Reuse cached file unless force_refresh=True or cached FB avatar is an old low-res thumbnail
     existing_cached = ""
     for ext in (".png", ".jpg", ".jpeg", ".webp"):
         cand = logos_dir / f"db_{safe_id}{ext}"
@@ -155,18 +172,21 @@ def _download_and_cache_avatar(
             existing_cached = str(cand.resolve())
             break
 
-    if existing_cached and meta_file.is_file():
-        try:
-            if meta_file.read_text(encoding="utf-8").strip() == clean_url:
-                try:
-                    from PIL import Image
-                    with Image.open(existing_cached) as _im:
-                        if min(_im.size) >= 120 or platform.upper() != "FACEBOOK" or not platform_account_id:
-                            return existing_cached
-                except Exception:
-                    return existing_cached
-        except OSError:
-            pass
+    if not force_refresh and existing_cached:
+        url_matches = False
+        if meta_file.is_file():
+            try:
+                url_matches = meta_file.read_text(encoding="utf-8").strip() == clean_url
+            except OSError:
+                url_matches = False
+        if url_matches or platform.upper() != "FACEBOOK" or not platform_account_id:
+            try:
+                from PIL import Image
+                with Image.open(existing_cached) as _im:
+                    if min(_im.size) >= 120 or platform.upper() != "FACEBOOK" or not platform_account_id:
+                        return existing_cached
+            except Exception:
+                return existing_cached
 
     candidate_urls = []
     if platform.upper() == "FACEBOOK" and str(platform_account_id or "").strip():
@@ -191,6 +211,13 @@ def _download_and_cache_avatar(
                     elif "webp" in ct:
                         ext = ".webp"
                     target = logos_dir / f"db_{safe_id}{ext}"
+                    for old_ext in (".png", ".jpg", ".jpeg", ".webp"):
+                        old_p = logos_dir / f"db_{safe_id}{old_ext}"
+                        if old_p != target and old_p.is_file():
+                            try:
+                                old_p.unlink()
+                            except OSError:
+                                pass
                     target.write_bytes(resp.content)
                     try:
                         meta_file.write_text(clean_url, encoding="utf-8")
@@ -209,10 +236,13 @@ def resolve_channel_watermark_from_db(
     vault: str = "reup",
     profile_slug: str = "default",
     account_ids: Optional[List[str]] = None,
+    *,
+    force_refresh: bool = False,
+    auth_token: str = "",
 ) -> dict:
     """
     Resolve channel name and logo file path directly from selected account_ids,
-    Vault Profile, and AutoPub SocialAccount DB.
+    Vault Profile, and cached/live AutoPub SocialAccount DB.
 
     Returns dict:
         {"logo_path": str, "channel_name": str, "account_id": str, "avatar_url": str, "source": str}
@@ -223,7 +253,17 @@ def resolve_channel_watermark_from_db(
         "account_id": "",
         "avatar_url": "",
         "source": "none",
+        "cached": not force_refresh,
+        "logo_mtime": 0,
     }
+    accounts = _fetch_autopub_accounts(force_refresh=force_refresh, auth_token=auth_token)
+    if force_refresh and accounts:
+        try:
+            import vault_manager
+            vault_manager.sync_profiles_from_autopub_accounts(accounts, force=True)
+        except Exception:
+            pass
+
     try:
         import vault_manager
 
@@ -236,7 +276,6 @@ def resolve_channel_watermark_from_db(
     prof_ids = [str(a).strip() for a in (prof.get("account_ids") or []) if str(a).strip()]
     bound_ids = explicit_ids or prof_ids
 
-    accounts = _fetch_autopub_accounts()
     matched_account = None
     if accounts:
         if bound_ids:
@@ -266,6 +305,7 @@ def resolve_channel_watermark_from_db(
                 avatar_url,
                 platform=str(matched_account.get("platform") or ""),
                 platform_account_id=str(matched_account.get("platformAccountId") or ""),
+                force_refresh=force_refresh,
             )
             if avatar_url
             else ""
@@ -275,6 +315,11 @@ def resolve_channel_watermark_from_db(
         result["logo_path"] = cached_logo
         result["channel_name"] = acc_name or prof_name
         result["source"] = "autopub_db"
+        if cached_logo and os.path.isfile(cached_logo):
+            try:
+                result["logo_mtime"] = int(os.path.getmtime(cached_logo))
+            except OSError:
+                pass
         return result
 
     if prof_name and prof_name not in ("Reup Chung", "Threads Chung", "Profile"):
