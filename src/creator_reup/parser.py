@@ -308,9 +308,27 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
                 invalid_excluded += 1
 
     raw_stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
+    crawl_filters = crawl_meta.get("filters") if isinstance(crawl_meta.get("filters"), dict) else {}
     crawl_stop = crawl_meta.get("stop_reason")
     stats_stop = raw_stats.get("stop_reason")
     stop_reason = str(crawl_stop or stats_stop or payload.get("stop_reason") or "").strip() or None
+
+    raw_target = raw_stats.get("target_count")
+    if (
+        schema_ver == CREATOR_SCHEMA_VERSION
+        and isinstance(raw_target, (int, float))
+        and not isinstance(raw_target, bool)
+        and raw_target < 0
+    ):
+        raise CreatorParseError("Schema 1.1 cần stats.target_count là số dương.")
+
+    def _first_positive_int(*candidates: Any, fallback: Optional[int] = None) -> Optional[int]:
+        for cand in candidates:
+            val = coerce_exact_int(cand)
+            if val is not None and val > 0:
+                return val
+        return fallback
+
     if schema_ver == CREATOR_SCHEMA_VERSION:
         if stop_reason not in CREATOR_STOP_REASONS:
             raise CreatorParseError(f"stop_reason không hợp lệ: {stop_reason!r}.")
@@ -318,8 +336,6 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             raise CreatorParseError("stop_reason trong crawl và stats không khớp.")
         if not parse_published_at(crawled_at_default, platform)[0]:
             raise CreatorParseError("Schema 1.1 cần crawl.crawled_at hợp lệ.")
-        if not coerce_exact_int(raw_stats.get("target_count")):
-            raise CreatorParseError("Schema 1.1 cần stats.target_count là số dương.")
 
     def count(*keys: str, default: Optional[int] = None) -> Optional[int]:
         for key in keys:
@@ -329,6 +345,18 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         return default
 
     listed_count = count("listed_count", "scanned_count", "grid_items_seen", default=len(raw_items))
+    resolved_target_count = _first_positive_int(
+        raw_stats.get("target_count"),
+        crawl_meta.get("target_count"),
+        crawl_filters.get("target_count"),
+        payload.get("target_count"),
+        raw_stats.get("qualified_count"),
+        raw_stats.get("videos_kept"),
+        raw_stats.get("listed_count"),
+        len(valid_items),
+        len(raw_items),
+        fallback=(1 if schema_ver == CREATOR_SCHEMA_VERSION else count("target_count")),
+    )
     return {
         "schema_version": schema_ver,
         "source_format": "muse_v1",
@@ -350,7 +378,7 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             "enriched_count": count("enriched_count"),
             "qualified_count": count("qualified_count", "videos_kept", default=len(valid_items)),
             "qualified_beyond_target": count("qualified_beyond_target"),
-            "target_count": count("target_count"),
+            "target_count": resolved_target_count,
             "filter_excluded": count("filter_excluded", "below_filter_excluded"),
             "filter_exclusion_reasons": {
                 key: coerce_exact_int(value) for key, value in

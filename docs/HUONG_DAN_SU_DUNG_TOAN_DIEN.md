@@ -41,11 +41,12 @@ flowchart TB
 2. **Google Drive (`AI_WORKSPACE`) chỉ chứa đồ "sạch & sẵn sàng"**: Chỉ video **DONE** mới đẩy lên **`06_Approved`** (trọn gói 4 file/thư mục gồm `*.mp4`, `thumbnail.jpg`, `caption.txt`, `meta.json`). Đăng xong chuyển tức thì folder sang **`07_Published`**.
 3. **1 Profile = 1 Bộ Cấu hình & Kho Độc lập**: Mỗi Page/Kênh (vd: *Hay Ho Mỗi Ngày*, *Sắm Đồ Mới*...) có giọng đọc, tốc độ, tone AI, nhạc nền BGM, watermark/logo tròn và kho thành phẩm tách riêng hoàn toàn.
 
-### 1.3 Bản đồ 12 Tab Giao diện Chính (`app_ui.py`)
+### 1.3 Bản đồ 13 Tab Giao diện Chính (`app_ui.py`)
 
 | Nhóm | Tên Tab trên UI | ID Tab | Công dụng chính |
 |---|---|---|---|
 | **Tổng Quan** | **Dashboard** | `dashboard` | Theo dõi tổng số video Threads/Reup, task đang chạy ngầm, trạng thái AutoPub & Drive. |
+| **Tổng Quan** | **Insights & Hiệu Suất** | `insights` | Đo Views/Reach/ER%/Watch Time đa kênh (Facebook Pages & Reels, Threads, YouTube), cảnh báo tụt reach, gợi ý khung giờ vàng UTC+7 & xuất `08_Analytics/insights_snapshot.json`. |
 | **Luồng 1 · Threads** | **Market Intelligence** | `market` | Nhận báo cáo xu hướng từ Muse/Cloudflare Worker, lọc bài Threads hot, tạo yêu cầu crawl. |
 | **Luồng 1 · Threads** | **Sản xuất Threads** | `studio` | Tạo video Threads 60 FPS từ chủ đề hoặc bài Market (Sandwich ASMR/Gameplay + Cutaway Meme). |
 | **Luồng 1 · Threads** | **Viết & Đăng Bài Threads** | `threads_writer` | Content Factory Human-in-the-loop: Bắt trend -> AI viết nháp chữ + ảnh -> Người duyệt/học giọng -> Đăng Threads. |
@@ -154,9 +155,9 @@ Sau khi chạy xong, mở trình duyệt tại: **`http://127.0.0.1:5000`**.
 
 | Nền tảng | Biến bắt buộc | Redirect URI chuẩn | Quyền (Scopes) tối thiểu |
 |---|---|---|---|
-| **Facebook Pages** | `META_APP_ID`, `META_APP_SECRET`, `META_API_VERSION=v21.0` | `<BACKEND>/api/social-accounts/facebook/callback` | `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, `pages_manage_metadata` |
+| **Facebook Pages** | `META_APP_ID`, `META_APP_SECRET`, `META_API_VERSION=v21.0` | `<BACKEND>/api/social-accounts/facebook/callback` | `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, `read_insights` |
 | **Google / YouTube & Drive** | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | `<BACKEND>/api/social-accounts/youtube/callback` & Google Drive callback trên AutoPub | `youtube.upload`, `youtube.readonly`, `userinfo.profile`, **`drive.file` / `drive`** (bắt buộc để không bị 403 khi đẩy video lên `AI_WORKSPACE`) |
-| **Meta Threads** | `THREADS_APP_ID`, `THREADS_APP_SECRET` | `<BACKEND>/api/social-accounts/threads/callback` | `threads_basic`, `threads_content_publish` |
+| **Meta Threads** | `THREADS_APP_ID`, `THREADS_APP_SECRET` | `<BACKEND>/api/social-accounts/threads/callback` | `threads_basic`, `threads_content_publish`, `threads_manage_insights` |
 | **TikTok** | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET` | `<BACKEND>/api/social-accounts/tiktok/callback` | `user.info.basic`, `video.upload`, `video.publish` |
 
 > [!WARNING]
@@ -201,7 +202,7 @@ AI_WORKSPACE (1F5m2t3uPxSlicE8PQW70xjf7FSC6345g)
 │       └── <Tên Profile>/
 │           └── <tên_video_folder>/       # Đủ 4 file tương tự
 ├── 07_Published/                         # [LƯU TRỮ ĐÃ ĐĂNG] Chuyển folder từ 06 -> 07 (< 1s, 0 up lại)
-├── 08_Analytics/                         # workspace_inventory_snapshot.json (Runway, Tồn kho, Dung lượng)
+├── 08_Analytics/                         # workspace_inventory_snapshot.json & insights_snapshot.json (Runway, Tồn kho, Views/Reach/Khung giờ vàng)
 ├── 09_Page_Profiles/                     # profiles_registry.json (Profile + Settings sạch cho Muse, đã lọc mật khẩu/cookie)
 └── Creator_Crawler/                      # [TÀI NGUYÊN & NGUỒN CRAWL]
     ├── Background_Library/               # Kho video nền (1EQRLENRmDnEZvpBH-wUnvXG-WKgJ2Bk4)

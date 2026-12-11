@@ -33,6 +33,7 @@ def build_vercel_web_bundle() -> Path:
     asset_copies = [
         (ROOT_DIR / "static" / "css" / "dashboard_theme.css", WEB_DIR / "dashboard_theme.css"),
         (ROOT_DIR / "static" / "js" / "autopub_mixin.js", WEB_DIR / "autopub_mixin.js"),
+        (ROOT_DIR / "static" / "js" / "insights_mixin.js", WEB_DIR / "insights_mixin.js"),
         (ROOT_DIR / "static" / "js" / "studio_motion.js", WEB_DIR / "studio_motion.js"),
     ]
     for opt_name in ("gsap.min.js", "ScrollTrigger.min.js"):
@@ -68,6 +69,7 @@ def build_vercel_web_bundle() -> Path:
     )
     html = html.replace('src="/static/js/vue.global.js"', 'src="https://cdnjs.cloudflare.com/ajax/libs/vue/3.4.21/vue.global.prod.js"')
     html = html.replace('src="/static/js/autopub_mixin.js"', 'src="/autopub_mixin.js"')
+    html = html.replace('src="/static/js/insights_mixin.js"', 'src="/insights_mixin.js"')
 
     # Inject Vercel config.js, studio_bridge.js, and initial Threads crawl config before </head>
     crawl_cfg_json = json.dumps(get_crawl_config_payload(), ensure_ascii=False)

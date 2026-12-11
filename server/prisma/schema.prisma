@@ -63,9 +63,11 @@ model SocialAccount {
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
-  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  proxy           ProxyProfile?    @relation(fields: [proxyId], references: [id], onDelete: SetNull)
+  user            User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  proxy           ProxyProfile?           @relation(fields: [proxyId], references: [id], onDelete: SetNull)
   publishingTasks PublishingTask[]
+  insightSnapshots AccountInsightSnapshot[]
+  postInsights     PostInsightSnapshot[]
 
   @@unique([userId, platform, platformAccountId])
   @@index([userId])
@@ -208,4 +210,63 @@ model ProxyProfile {
   @@index([userId])
   @@index([userId, isActive])
   @@map("proxy_profiles")
+}
+
+model AccountInsightSnapshot {
+  id               String   @id @default(uuid())
+  socialAccountId  String
+  platform         String
+  snapshotDate     String   // YYYY-MM-DD (UTC+7 date key)
+  followersCount   Int      @default(0)
+  fansCount        Int      @default(0)
+  viewsCount       Int      @default(0)
+  reachCount       Int      @default(0)
+  impressionsCount Int      @default(0)
+  engagementCount  Int      @default(0)
+  postsCount       Int      @default(0)
+  hasDeepInsights  Boolean  @default(false)
+  scopeWarning     String?
+  rawMetrics       String?
+  syncedAt         DateTime @default(now())
+
+  socialAccount SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([socialAccountId, snapshotDate])
+  @@index([socialAccountId])
+  @@index([platform])
+  @@index([snapshotDate])
+  @@map("account_insight_snapshots")
+}
+
+model PostInsightSnapshot {
+  id               String    @id @default(uuid())
+  socialAccountId  String
+  publishingTaskId String?
+  platform         String
+  externalPostId   String
+  externalPostUrl  String?
+  mediaType        String?
+  title            String?
+  publishedAt      DateTime?
+  viewsCount       Int       @default(0)
+  reachCount       Int       @default(0)
+  likesCount       Int       @default(0)
+  commentsCount    Int       @default(0)
+  sharesCount      Int       @default(0)
+  repostsCount     Int       @default(0)
+  quotesCount      Int       @default(0)
+  avgWatchTimeMs   Int       @default(0)
+  totalWatchTimeMs Int       @default(0)
+  engagementRate   Float     @default(0)
+  rawMetrics       String?
+  syncedAt         DateTime  @default(now())
+
+  socialAccount SocialAccount @relation(fields: [socialAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([socialAccountId, externalPostId])
+  @@index([socialAccountId])
+  @@index([platform])
+  @@index([publishedAt])
+  @@index([viewsCount])
+  @@map("post_insight_snapshots")
 }

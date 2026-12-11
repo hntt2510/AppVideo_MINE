@@ -249,6 +249,7 @@ export class SocialAccountService {
       'pages_show_list',
       'pages_read_engagement',
       'pages_manage_posts',
+      'read_insights',
       'public_profile',
     ].join(',');
 
@@ -353,7 +354,7 @@ export class SocialAccountService {
             avatarUrl,
             accessTokenEncrypted,
             status: AccountStatus.CONNECTED,
-            scopes: 'pages_manage_posts,pages_read_engagement',
+            scopes: 'pages_manage_posts,pages_read_engagement,read_insights',
             metadata: stringifyJson({
               category: page.category,
               tasks: page.tasks,
@@ -364,6 +365,7 @@ export class SocialAccountService {
             avatarUrl,
             accessTokenEncrypted,
             status: AccountStatus.CONNECTED,
+            scopes: 'pages_manage_posts,pages_read_engagement,read_insights',
             metadata: stringifyJson({
               category: page.category,
               tasks: page.tasks,
@@ -574,7 +576,7 @@ export class SocialAccountService {
       },
     });
 
-    const scopes = ['threads_basic', 'threads_content_publish'].join(',');
+    const scopes = ['threads_basic', 'threads_content_publish', 'threads_manage_insights'].join(',');
     const url = `https://threads.net/oauth/authorize?client_id=${appId}&redirect_uri=${encodeURIComponent(
       redirectUri,
     )}&scope=${encodeURIComponent(scopes)}&response_type=code&state=${state}`;
@@ -669,7 +671,7 @@ export class SocialAccountService {
           accessTokenEncrypted,
           tokenExpiresAt,
           status: AccountStatus.CONNECTED,
-          scopes: 'threads_basic,threads_content_publish',
+          scopes: 'threads_basic,threads_content_publish,threads_manage_insights',
           metadata: stringifyJson({
             threadsUserId: String(threadsUserId),
             username,
@@ -681,6 +683,7 @@ export class SocialAccountService {
           accessTokenEncrypted,
           tokenExpiresAt,
           status: AccountStatus.CONNECTED,
+          scopes: 'threads_basic,threads_content_publish,threads_manage_insights',
           updatedAt: new Date(),
         },
       });
@@ -987,7 +990,7 @@ export class SocialAccountService {
           accessTokenEncrypted,
           tokenExpiresAt,
           status: AccountStatus.CONNECTED,
-          scopes: 'threads_basic,threads_content_publish',
+          scopes: 'threads_basic,threads_content_publish,threads_manage_insights',
           metadata: stringifyJson({
             threadsUserId: String(threadsUserId),
             username,
@@ -999,6 +1002,7 @@ export class SocialAccountService {
           accessTokenEncrypted,
           tokenExpiresAt,
           status: AccountStatus.CONNECTED,
+          scopes: 'threads_basic,threads_content_publish,threads_manage_insights',
           updatedAt: new Date(),
         },
       });
@@ -1113,7 +1117,7 @@ export class SocialAccountService {
             avatarUrl,
             accessTokenEncrypted,
             status: AccountStatus.CONNECTED,
-            scopes: 'pages_manage_posts,pages_read_engagement',
+            scopes: 'pages_manage_posts,pages_read_engagement,read_insights',
             metadata: stringifyJson({
               category: page.category,
               tasks: page.tasks,
@@ -1124,6 +1128,7 @@ export class SocialAccountService {
             avatarUrl,
             accessTokenEncrypted,
             status: AccountStatus.CONNECTED,
+            scopes: 'pages_manage_posts,pages_read_engagement,read_insights',
             updatedAt: new Date(),
           },
         });
