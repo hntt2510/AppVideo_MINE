@@ -80,6 +80,26 @@ def load_platform_cookies_for_playwright(
     return []
 
 
+def _default_storage_state_path(platform: str) -> Path:
+    plat = (platform or "").strip().lower()
+    return _REPO_ROOT / "data" / f"reup_storage_state_{plat}.json"
+
+
+def load_platform_storage_state(platform: str) -> Optional[Dict[str, Any]]:
+    """Load persisted localStorage origins (e.g. Douyin bd_ticket_guard keys) for isolated Playwright contexts."""
+    path = _default_storage_state_path(platform)
+    try:
+        if not path.exists() or path.stat().st_size <= 2:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        origins = data.get("origins") if isinstance(data, dict) else None
+        if isinstance(origins, list) and origins:
+            return {"cookies": [], "origins": origins}
+    except Exception:
+        return None
+    return None
+
+
 def resolve_short_url(url: str, timeout: float = 8.0) -> str:
     """Resolve v.douyin.com / b23.tv short links and normalize Douyin modal_id URLs."""
     raw = (url or "").strip()
@@ -617,11 +637,13 @@ def inspect_douyin_video_with_playwright(
     dom_title = ""
     current_page_url = ""
 
+    storage_state = None if (custom_cookies and custom_cookies.strip()) else load_platform_storage_state("douyin")
     with PlaywrightSessionManager(
         cookies=cookies,
         platform="douyin",
         headless=headless,
         playwright_factory=playwright_factory,
+        storage_state=storage_state,
     ) as session:
         page = session.page
 
@@ -735,114 +757,156 @@ def download_douyin_with_playwright(
             pass
     _log(f"🌐 [Douyin] Mở Playwright kiểm tra video ID={target_vid or '?'} (cookies={len(cookies)})")
 
-    aweme_detail: Optional[Dict[str, Any]] = None
-    dom_cdn_urls: List[str] = []
-    matched_network_urls: List[str] = []
-    generic_network_urls: List[str] = []
-    dom_title: str = ""
-    current_page_url: str = ""
-    ctx_cookies: List[Dict[str, Any]] = []
+    def _run_douyin_playwright_attempt(
+        target_nav_url: str,
+        attempt_cookies: List[Dict[str, Any]],
+        attempt_storage_state: Optional[Dict[str, Any]],
+    ) -> Tuple[Optional[Dict[str, Any]], List[str], str, str, List[Dict[str, Any]]]:
+        aweme_detail: Optional[Dict[str, Any]] = None
+        dom_cdn_urls: List[str] = []
+        matched_network_urls: List[str] = []
+        generic_network_urls: List[str] = []
+        dom_title: str = ""
+        current_page_url: str = ""
+        ctx_cookies: List[Dict[str, Any]] = []
 
-    with PlaywrightSessionManager(
-        cookies=cookies,
-        platform="douyin",
-        headless=headless,
-        playwright_factory=playwright_factory,
-    ) as session:
-        page = session.page
+        with PlaywrightSessionManager(
+            cookies=attempt_cookies,
+            platform="douyin",
+            headless=headless,
+            playwright_factory=playwright_factory,
+            storage_state=attempt_storage_state,
+        ) as session:
+            page = session.page
 
-        def _on_response(response: Any) -> None:
-            nonlocal aweme_detail
-            r_url = str(getattr(response, "url", "") or "")
-            status = int(getattr(response, "status", 0) or 0)
-            if aweme_detail is None and (
-                "aweme/v1/web/aweme/detail" in r_url or "aweme/detail/" in r_url or "aweme/iteminfo/" in r_url
-            ) and status == 200:
+            def _on_response(response: Any) -> None:
+                nonlocal aweme_detail
+                r_url = str(getattr(response, "url", "") or "")
+                status = int(getattr(response, "status", 0) or 0)
+                if aweme_detail is None and (
+                    "aweme/v1/web/aweme/detail" in r_url or "aweme/detail/" in r_url or "aweme/iteminfo/" in r_url
+                ) and status == 200:
+                    try:
+                        data = response.json()
+                        cand = _find_aweme_dict(data, target_vid=target_vid)
+                        if isinstance(cand, dict):
+                            aweme_detail = cand
+                            return
+                    except Exception:
+                        pass
+                if status in (200, 206) and _is_real_douyin_stream_url(r_url):
+                    if target_vid and target_vid in r_url:
+                        matched_network_urls.append(r_url)
+                    else:
+                        generic_network_urls.append(r_url)
+
+            page.on("response", _on_response)
+            page.goto(target_nav_url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+
+            def _page_url_str() -> str:
                 try:
-                    data = response.json()
-                    cand = _find_aweme_dict(data, target_vid=target_vid)
-                    if isinstance(cand, dict):
-                        aweme_detail = cand
-                        return
+                    u = getattr(page, "url", "")
+                    return u if isinstance(u, str) else ""
+                except Exception:
+                    return ""
+
+            first_phase = time.monotonic() + min(12.0, float(timeout_sec) * 0.45)
+            while time.monotonic() < first_phase and aweme_detail is None:
+                current_page_url = _page_url_str() or current_page_url
+                aweme_detail = _extract_douyin_ssr_aweme(page, target_vid=target_vid)
+                if aweme_detail is not None:
+                    break
+                dom_cdn_urls, dom_title = _extract_douyin_dom_streams(page, target_vid=target_vid)
+                matched_dom = [u for u in dom_cdn_urls if not target_vid or target_vid in u]
+                if matched_dom or matched_network_urls or (not target_vid and generic_network_urls):
+                    break
+                page.wait_for_timeout(1200)
+
+            if aweme_detail is None and not dom_cdn_urls and not matched_network_urls:
+                aweme_detail = _extract_douyin_ssr_aweme(page, target_vid=target_vid)
+                if aweme_detail is None:
+                    dom_cdn_urls, dom_title = _extract_douyin_dom_streams(page, target_vid=target_vid)
+
+            if aweme_detail is None and not dom_cdn_urls and not matched_network_urls and hasattr(page, "reload"):
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                    second_phase = time.monotonic() + min(15.0, float(timeout_sec) * 0.5)
+                    while time.monotonic() < second_phase and aweme_detail is None:
+                        current_page_url = _page_url_str() or current_page_url
+                        aweme_detail = _extract_douyin_ssr_aweme(page, target_vid=target_vid)
+                        if aweme_detail is not None:
+                            break
+                        dom_cdn_urls, dom_title = _extract_douyin_dom_streams(page, target_vid=target_vid)
+                        matched_dom = [u for u in dom_cdn_urls if not target_vid or target_vid in u]
+                        if matched_dom or matched_network_urls:
+                            break
+                        page.wait_for_timeout(1200)
                 except Exception:
                     pass
-            if status in (200, 206) and _is_real_douyin_stream_url(r_url):
-                if target_vid and target_vid in r_url:
-                    matched_network_urls.append(r_url)
-                else:
-                    generic_network_urls.append(r_url)
 
-        page.on("response", _on_response)
-        page.goto(clean_url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-
-        def _page_url_str() -> str:
-            try:
-                u = getattr(page, "url", "")
-                return u if isinstance(u, str) else ""
-            except Exception:
-                return ""
-
-        first_phase = time.monotonic() + min(12.0, float(timeout_sec) * 0.45)
-        while time.monotonic() < first_phase and aweme_detail is None:
             current_page_url = _page_url_str() or current_page_url
-            aweme_detail = _extract_douyin_ssr_aweme(page, target_vid=target_vid)
-            if aweme_detail is not None:
-                break
-            dom_cdn_urls, dom_title = _extract_douyin_dom_streams(page, target_vid=target_vid)
-            matched_dom = [u for u in dom_cdn_urls if not target_vid or target_vid in u]
-            if matched_dom or matched_network_urls or (not target_vid and generic_network_urls):
-                break
-            page.wait_for_timeout(1200)
-
-        if aweme_detail is None and not dom_cdn_urls and not matched_network_urls:
-            aweme_detail = _extract_douyin_ssr_aweme(page, target_vid=target_vid)
-            if aweme_detail is None:
-                dom_cdn_urls, dom_title = _extract_douyin_dom_streams(page, target_vid=target_vid)
-
-        if aweme_detail is None and not dom_cdn_urls and not matched_network_urls and hasattr(page, "reload"):
             try:
-                page.reload(wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
-                second_phase = time.monotonic() + min(15.0, float(timeout_sec) * 0.5)
-                while time.monotonic() < second_phase and aweme_detail is None:
-                    current_page_url = _page_url_str() or current_page_url
-                    aweme_detail = _extract_douyin_ssr_aweme(page, target_vid=target_vid)
-                    if aweme_detail is not None:
-                        break
-                    dom_cdn_urls, dom_title = _extract_douyin_dom_streams(page, target_vid=target_vid)
-                    matched_dom = [u for u in dom_cdn_urls if not target_vid or target_vid in u]
-                    if matched_dom or matched_network_urls:
-                        break
-                    page.wait_for_timeout(1200)
+                ctx_cookies = list(session.context.cookies() or [])
             except Exception:
-                pass
+                ctx_cookies = list(attempt_cookies)
 
-        current_page_url = _page_url_str() or current_page_url
-        try:
-            ctx_cookies = list(session.context.cookies() or [])
-        except Exception:
-            ctx_cookies = list(cookies)
+        if aweme_detail:
+            cand_urls = _extract_douyin_cdn_urls(aweme_detail)
+        else:
+            redirected_away = bool(
+                target_vid
+                and current_page_url.startswith("http")
+                and target_vid not in current_page_url
+                and not matched_network_urls
+            )
+            fallback_net = matched_network_urls if (target_vid and matched_network_urls) else (
+                generic_network_urls if not redirected_away else []
+            )
+            cand_urls = _clean_douyin_stream_candidates(dom_cdn_urls + fallback_net, target_vid=target_vid)
+        return aweme_detail, cand_urls, dom_title, current_page_url, ctx_cookies
+
+    storage_state = None if (custom_cookies and custom_cookies.strip()) else load_platform_storage_state("douyin")
+    aweme_detail, cdn_urls, dom_title, current_page_url, ctx_cookies = _run_douyin_playwright_attempt(
+        clean_url, cookies, storage_state
+    )
+
+    if playwright_factory is None and (not aweme_detail or not cdn_urls):
+        fallback_targets = []
+        if cookies or storage_state:
+            fallback_targets.append(clean_url)
+        if target_vid:
+            fallback_targets.append(f"https://www.iesdouyin.com/share/video/{target_vid}/")
+        for fb_url in fallback_targets:
+            _log(f"🔄 [Douyin] Thử lại bằng phiên Playwright sạch (tự cấp ticket mới): {fb_url}")
+            try:
+                fb_aweme, fb_cdn, fb_title, fb_page_url, fb_cookies = _run_douyin_playwright_attempt(
+                    fb_url, [], None
+                )
+                if fb_aweme and fb_cdn:
+                    aweme_detail, cdn_urls, dom_title, current_page_url, ctx_cookies = (
+                        fb_aweme, fb_cdn, fb_title, fb_page_url, fb_cookies
+                    )
+                    break
+                if fb_cdn and not cdn_urls:
+                    aweme_detail, cdn_urls, dom_title, current_page_url, ctx_cookies = (
+                        fb_aweme, fb_cdn, fb_title, fb_page_url, fb_cookies
+                    )
+                    break
+            except Exception:
+                continue
 
     # Guard against Douyin redirecting to homepage/feed and trapping a recommended movie clip
     if (
         aweme_detail is None
+        and not cdn_urls
         and target_vid
         and current_page_url.startswith("http")
         and target_vid not in current_page_url
-        and not matched_network_urls
     ):
         raise RuntimeError(
             f"Douyin chuyển hướng khỏi video mục tiêu (cần ID {target_vid}, trang hiện tại: {current_page_url[:90]}). "
             "Cookie Douyin có thể hết hạn hoặc bị xác minh — từ chối tải nhầm video đề xuất."
         )
-
-    if aweme_detail:
-        cdn_urls = _extract_douyin_cdn_urls(aweme_detail)
-    else:
-        # Never blindly accept unverified generic_network_urls if Douyin navigated away from target_vid
-        fallback_net = matched_network_urls if (target_vid and matched_network_urls) else (
-            generic_network_urls if (not target_vid or not current_page_url.startswith("http") or target_vid in current_page_url) else []
-        )
-        cdn_urls = _clean_douyin_stream_candidates(dom_cdn_urls + fallback_net, target_vid=target_vid)
 
     if not aweme_detail and not cdn_urls:
         if not cookies:
@@ -932,12 +996,12 @@ _BROWSER_LOGIN_URLS = {
 }
 
 _BROWSER_LOGIN_SESSION_KEYS = {
-    "douyin": ("sessionid", "sessionid_ss", "sid_tt", "uid_tt", "odin_tt"),
+    "douyin": ("sessionid", "sessionid_ss", "sid_tt", "uid_tt"),
     "bilibili": ("SESSDATA", "DedeUserID"),
 }
 
 _BROWSER_GUEST_AUTH_KEYS = {
-    "douyin": ("ttwid", "s_v_web_id"),
+    "douyin": ("ttwid", "s_v_web_id", "odin_tt"),
     "bilibili": ("buvid3", "bili_jct"),
 }
 
@@ -959,6 +1023,7 @@ def capture_platform_cookies_via_browser(
     guest_keys = set(_BROWSER_GUEST_AUTH_KEYS[plat])
 
     latest_cookies: List[Dict[str, Any]] = []
+    captured_storage_state: Optional[Dict[str, Any]] = None
     has_login_cookie = False
     user_closed = False
 
@@ -1003,9 +1068,25 @@ def capture_platform_cookies_via_browser(
                         latest_cookies = snap2
                 except Exception:
                     pass
+                try:
+                    if hasattr(session.context, "storage_state"):
+                        st_raw = session.context.storage_state()
+                        if isinstance(st_raw, dict) and isinstance(st_raw.get("origins"), list) and st_raw["origins"]:
+                            captured_storage_state = {"cookies": [], "origins": st_raw["origins"]}
+                except Exception:
+                    pass
                 break
 
             time.sleep(max(0.1, float(poll_interval)))
+
+        if captured_storage_state is None and latest_cookies:
+            try:
+                if hasattr(session.context, "storage_state"):
+                    st_raw = session.context.storage_state()
+                    if isinstance(st_raw, dict) and isinstance(st_raw.get("origins"), list) and st_raw["origins"]:
+                        captured_storage_state = {"cookies": [], "origins": st_raw["origins"]}
+            except Exception:
+                pass
 
     if not latest_cookies:
         raise RuntimeError(
@@ -1030,4 +1111,5 @@ def capture_platform_cookies_via_browser(
         "cookie_count": len(latest_cookies),
         "has_login_cookie": has_login_cookie,
         "user_closed": user_closed,
+        "storage_state": captured_storage_state,
     }

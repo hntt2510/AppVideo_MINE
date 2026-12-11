@@ -1745,7 +1745,10 @@ class CreatorReupStore:
         if not clean_keys:
             return [], [{"video_key": "", "reason": "empty_selection"}]
 
-        safe_cfg_json = json.dumps(sanitize_job_config(config), ensure_ascii=False)
+        cfg_dict = sanitize_job_config(config)
+        if bypass_filter:
+            cfg_dict["bypass_filter"] = True
+        safe_cfg_json = json.dumps(cfg_dict, ensure_ascii=False)
         now = utc_now_iso()
 
         with self._lock, self._connect(manual_tx=True) as conn:
@@ -1852,7 +1855,12 @@ class CreatorReupStore:
             raise ValueError(f"Không thể tạo Reup job ({reason}).")
         return jobs[0]
 
-    def reverify_and_start_job(self, job_id: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    def reverify_and_start_job(
+        self,
+        job_id: str,
+        *,
+        bypass_filter: Optional[bool] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """Re-check filter/rights/dedup immediately before processing an individual queued job."""
         now = utc_now_iso()
         with self._lock, self._connect(manual_tx=True) as conn:
@@ -1869,8 +1877,22 @@ class CreatorReupStore:
                     conn.execute("ROLLBACK;")
                     return False, None, f"invalid_job_status:{job_row['status']}"
 
+                if bypass_filter is None:
+                    try:
+                        job_cfg = json.loads(job_row["config_json"] or "{}")
+                    except Exception:
+                        job_cfg = {}
+                    effective_bypass_filter = bool(job_cfg.get("bypass_filter", False))
+                else:
+                    effective_bypass_filter = bool(bypass_filter)
+
                 vk = job_row["video_key"]
-                vid, blk = self._validate_single_video_for_production_conn(conn, vk, exclude_job_id=job_id)
+                vid, blk = self._validate_single_video_for_production_conn(
+                    conn,
+                    vk,
+                    exclude_job_id=job_id,
+                    bypass_filter=effective_bypass_filter,
+                )
                 if blk is not None:
                     reason = blk["reason"]
                     conn.execute(

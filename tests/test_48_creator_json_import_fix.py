@@ -206,3 +206,11 @@ def test_run_selected_bypass_filter_allows_approved_filtered_out_but_blocks_unap
     assert r_ok.get_json()["ok"] is True
     assert r_ok.get_json()["queued"] == 1
 
+    # Worker pre-run re-validation must also honor bypass_filter persisted in job config
+    job_id = store.list_reup_jobs(limit=1)[0]["job_id"]
+    ok_start, started_job, pre_err = store.reverify_and_start_job(job_id)
+    assert ok_start is True, f"Expected reverify_and_start_job to pass, got {pre_err}"
+    assert started_job is not None
+    assert started_job["status"] == "running"
+    assert pre_err == ""
+
