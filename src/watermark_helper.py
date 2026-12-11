@@ -126,7 +126,13 @@ def _fetch_autopub_accounts() -> List[dict]:
     return load_autopub_accounts_cache()
 
 
-def _download_and_cache_avatar(account_id: str, avatar_url: str) -> str:
+def _download_and_cache_avatar(
+    account_id: str,
+    avatar_url: str,
+    *,
+    platform: str = "",
+    platform_account_id: str = "",
+) -> str:
     """Download channel avatarUrl from DB and cache in assets/logos/db_<account_id>.*."""
     clean_url = str(avatar_url or "").strip()
     if not clean_url:
@@ -141,7 +147,7 @@ def _download_and_cache_avatar(account_id: str, avatar_url: str) -> str:
     logos_dir = get_logos_dir()
     meta_file = logos_dir / f"db_{safe_id}.url"
 
-    # Reuse cached file if URL matches
+    # Reuse cached file if URL matches (re-upgrade 50x50 cached FB thumbnails when possible)
     existing_cached = ""
     for ext in (".png", ".jpg", ".jpeg", ".webp"):
         cand = logos_dir / f"db_{safe_id}{ext}"
@@ -152,28 +158,47 @@ def _download_and_cache_avatar(account_id: str, avatar_url: str) -> str:
     if existing_cached and meta_file.is_file():
         try:
             if meta_file.read_text(encoding="utf-8").strip() == clean_url:
-                return existing_cached
+                try:
+                    from PIL import Image
+                    with Image.open(existing_cached) as _im:
+                        if min(_im.size) >= 120 or platform.upper() != "FACEBOOK" or not platform_account_id:
+                            return existing_cached
+                except Exception:
+                    return existing_cached
         except OSError:
             pass
+
+    candidate_urls = []
+    if platform.upper() == "FACEBOOK" and str(platform_account_id or "").strip():
+        pid = re.sub(r"[^0-9A-Za-z_.-]+", "", str(platform_account_id).strip())
+        if pid:
+            candidate_urls.append(f"https://graph.facebook.com/{pid}/picture?width=400&height=400")
+    candidate_urls.append(clean_url)
 
     try:
         import requests
 
-        resp = requests.get(clean_url, timeout=6.0)
-        if resp.status_code == 200 and len(resp.content) > 100:
-            ct = str(resp.headers.get("Content-Type") or "").lower()
-            ext = ".png"
-            if "jpeg" in ct or "jpg" in ct:
-                ext = ".jpg"
-            elif "webp" in ct:
-                ext = ".webp"
-            target = logos_dir / f"db_{safe_id}{ext}"
-            target.write_bytes(resp.content)
+        for fetch_url in candidate_urls:
             try:
-                meta_file.write_text(clean_url, encoding="utf-8")
-            except OSError:
-                pass
-            return str(target.resolve())
+                resp = requests.get(fetch_url, timeout=6.0)
+                if resp.status_code == 200 and len(resp.content) > 100:
+                    ct = str(resp.headers.get("Content-Type") or "").lower()
+                    if "image" not in ct and not ct.startswith("application/octet-stream"):
+                        continue
+                    ext = ".png"
+                    if "jpeg" in ct or "jpg" in ct:
+                        ext = ".jpg"
+                    elif "webp" in ct:
+                        ext = ".webp"
+                    target = logos_dir / f"db_{safe_id}{ext}"
+                    target.write_bytes(resp.content)
+                    try:
+                        meta_file.write_text(clean_url, encoding="utf-8")
+                    except OSError:
+                        pass
+                    return str(target.resolve())
+            except Exception:
+                continue
     except Exception:
         pass
 
@@ -235,7 +260,16 @@ def resolve_channel_watermark_from_db(
         acc_id = str(matched_account.get("id") or "")
         acc_name = str(matched_account.get("accountName") or "").strip()
         avatar_url = str(matched_account.get("avatarUrl") or "").strip()
-        cached_logo = _download_and_cache_avatar(acc_id, avatar_url) if avatar_url else ""
+        cached_logo = (
+            _download_and_cache_avatar(
+                acc_id,
+                avatar_url,
+                platform=str(matched_account.get("platform") or ""),
+                platform_account_id=str(matched_account.get("platformAccountId") or ""),
+            )
+            if avatar_url
+            else ""
+        )
         result["account_id"] = acc_id
         result["avatar_url"] = avatar_url
         result["logo_path"] = cached_logo
@@ -334,10 +368,13 @@ def _make_circular_logo(logo_path: str, target_size: int) -> str:
 
             # Combine with any existing alpha channel
             r, g, b, orig_a = resized.split()
-            from PIL import ImageChops
+            from PIL import ImageChops, ImageFilter
             final_a = ImageChops.multiply(orig_a, mask)
             circ = Image.merge("RGBA", (r, g, b, final_a))
             final_img = circ.resize((target_size, target_size), Image.Resampling.LANCZOS)
+            if side < target_size:
+                # Subtle unsharp mask when upscaling small social avatars (e.g. 50x50)
+                final_img = final_img.filter(ImageFilter.UnsharpMask(radius=1.1, percent=120, threshold=2))
             final_img.save(str(out_path), format="PNG")
             return str(out_path.resolve())
     except Exception:
@@ -361,9 +398,9 @@ def build_watermark_filters(
     canvas_h: int = 1920,
     logo_path: str = "",
     watermark_text: str = "",
-    opacity: float = 0.45,
+    opacity: float = 0.90,
     position: str = "top_right",
-    logo_size: int = 210,
+    logo_size: int = 120,
     text_size: int = 56,
     text_color: str = "#FFFFFF",
     circle_logo: bool = True,

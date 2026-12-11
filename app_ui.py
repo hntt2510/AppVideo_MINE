@@ -2247,6 +2247,7 @@ HTML_TEMPLATE = """
               <div>
                 <label class="block opacity-70 mb-1">Khung hình xuất</label>
                 <select v-model="reup.frameMode" class="w-full glass-input rounded-lg px-2 py-1.5">
+                  <option value="white_bg">9:16 Nền trắng (Sạch)</option>
                   <option value="blur_bg">9:16 Nền mờ</option>
                   <option value="fill_crop">9:16 Crop đầy</option>
                   <option value="ratio_4x5">4:5 (1080x1350)</option>
@@ -2315,7 +2316,7 @@ HTML_TEMPLATE = """
                 </div>
               </div>
               <div>
-                <label class="block opacity-70 mb-1">Độ mờ (Opacity): <strong>{{ Math.round((reupSettings.logo_opacity ?? 0.45) * 100) }}%</strong></label>
+                <label class="block opacity-70 mb-1">Độ mờ (Opacity): <strong>{{ Math.round((reupSettings.logo_opacity ?? 0.90) * 100) }}%</strong></label>
                 <input v-model.number="reupSettings.logo_opacity" type="range" min="0.1" max="1" step="0.05" class="w-full accent-indigo-500">
               </div>
               <div class="grid grid-cols-3 gap-2">
@@ -9416,9 +9417,9 @@ HTML_TEMPLATE = """
             urlsText: '',
             voice: 'capcut:BV075_streaming',
             translationMode: 'genz_viet',
-            frameMode: 'blur_bg',
+            frameMode: 'white_bg',
             originalVolume: 0.0,
-            bgmChoice: 'random',
+            bgmChoice: 'none',
             maskOldSub: true,
             antiReup: false,
             mirrorVideo: false,
@@ -9511,11 +9512,11 @@ HTML_TEMPLATE = """
             zoom_percent: 102,
             use_db_channel_watermark: true,
             logo_path: '',
-            logo_opacity: 0.45,
+            logo_opacity: 0.90,
             watermark_text: '',
             watermark_position: 'top_right',
             watermark_text_size: 56,
-            watermark_logo_size: 210,
+            watermark_logo_size: 120,
             watermark_text_color: '#FFFFFF',
             watermark_circle_logo: true,
             watermark_center_enabled: true,
@@ -10250,7 +10251,7 @@ HTML_TEMPLATE = """
           const sw = Number(job.source_width || 0);
           const sh = Number(job.source_height || 0);
           if (!sw || !sh) return { x: 0, y: 0, w: 100, h: 100 };
-          const fm = String(this.reup?.frameMode || job.settings_snapshot?.frame_mode || 'blur_bg');
+          const fm = String(this.reup?.frameMode || job.settings_snapshot?.frame_mode || 'white_bg');
           if (['fill_crop', 'crop_fill', 'ratio_4x5'].includes(fm)) return { x: 0, y: 0, w: 100, h: 100 };
           const outW = 1080;
           const outH = fm === 'ratio_4x5' ? 1350 : 1920;
@@ -20171,7 +20172,7 @@ def api_reup_run():
 
     voice = str(body.get("voice") or "capcut:BV075_streaming")
     translation_mode = str(body.get("translation_mode") or "viral")
-    frame_mode = str(body.get("frame_mode") or "blur_bg")
+    frame_mode = str(body.get("frame_mode") or "white_bg")
     original_volume = float(body.get("original_volume") or 0.0)
     mask_old_sub = bool(body.get("mask_old_sub", True))
     anti_reup = bool(body.get("anti_reup", False))
@@ -20179,7 +20180,7 @@ def api_reup_run():
     custom_prompt = str(body.get("custom_prompt") or "")
     browser_cookies = str(body.get("browser_cookies") or "")
     custom_cookies = str(body.get("custom_cookies") or "")
-    bgm_choice = str(body.get("bgm_choice") or "random")
+    bgm_choice = str(body.get("bgm_choice") or "none")
 
     def _reup_worker():
         tracker.reset()
@@ -20612,13 +20613,13 @@ def api_creator_reup_run_selected():
     safe_job_cfg = sanitize_job_config({
         "voice": str(body.get("voice") or "capcut:BV075_streaming"),
         "translation_mode": str(body.get("translation_mode") or "genz_viet"),
-        "frame_mode": str(body.get("frame_mode") or "blur_bg"),
+        "frame_mode": str(body.get("frame_mode") or "white_bg"),
         "original_volume": float(body.get("original_volume") or 0.0),
         "mask_old_sub": bool(body.get("mask_old_sub", True)),
         "anti_reup": bool(body.get("anti_reup", False)),
         "mirror_video": bool(body.get("mirror_video", False)),
         "custom_prompt": str(body.get("custom_prompt") or ""),
-        "bgm_choice": str(body.get("bgm_choice") or "random"),
+        "bgm_choice": str(body.get("bgm_choice") or "none"),
         "browser_cookies": runtime_auth["browser_cookies"],
         "custom_cookies": runtime_auth["custom_cookies"],
     })

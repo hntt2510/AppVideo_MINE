@@ -1947,9 +1947,9 @@ def mix_reup_audio(
     video_duration_ms: int,
     original_volume: float = 0.0,
     tts_volume: float = 1.0,
-    bgm_volume: float = 0.35,
+    bgm_volume: float = 0.15,
     ducking_db: float = -7.0,
-    bgm_choice: str = "random",
+    bgm_choice: str = "none",
     meme_inserts: Optional[List[Dict]] = None,
     meme_volume: float = 0.85,
 ) -> str:
@@ -2483,7 +2483,7 @@ def compute_canvas_layout(
     src_h: int,
     out_w: int,
     out_h: int,
-    frame_mode: str = "blur_bg",
+    frame_mode: str = "white_bg",
 ) -> Tuple[float, float, float, float]:
     """Return foreground rectangle `(fg_x0, fg_y0, fg_w, fg_h)` inside the rendered output canvas."""
     sw = max(1, int(src_w or out_w))
@@ -2557,7 +2557,7 @@ def compute_effective_subtitle_layout(
     src_h: int,
     out_w: int,
     out_h: int,
-    frame_mode: str = "blur_bg",
+    frame_mode: str = "white_bg",
     crop_ratio: float = 1.0,
     *,
     subtitle_position_mode: str = "auto_by_aspect",
@@ -2675,7 +2675,7 @@ def render_reup_video(
     mixed_audio_wav: str,
     ass_path: str,
     output_mp4: str,
-    frame_mode: str = "blur_bg",
+    frame_mode: str = "white_bg",
     mask_old_sub: bool = True,
     anti_reup: bool = False,
     mirror_video: bool = False,
@@ -2735,16 +2735,22 @@ def render_reup_video(
     filters = []
     # 1. Tạo khung hình đầu ra
     if frame_mode in ("fill_crop", "crop_fill", "ratio_4x5"):
-        filters.append(f"[0:v]{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[base_v]")
-    else:
+        filters.append(f"[0:v]{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h}[base_v]")
+    elif frame_mode == "blur_bg":
         bg_w, bg_h = 270, max(320, int(round(out_h / 4)))
         filters.append("[0:v]split=2[bg_src][fg_src]")
         filters.append(
             f"[bg_src]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase,crop={bg_w}:{bg_h},"
             f"boxblur=8:2,eq=brightness=-0.12,scale={out_w}:{out_h}:flags=bilinear[bg_blur]"
         )
-        filters.append(f"[fg_src]{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[fg_fit]")
+        filters.append(f"[fg_src]{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos[fg_fit]")
         filters.append("[bg_blur][fg_fit]overlay=(W-w)/2:(H-h)/2[base_v]")
+    else:
+        # white_bg (default): nền trắng sạch, giữ nguyên tỷ lệ video gốc bằng Lanczos sắc nét
+        filters.append(
+            f"[0:v]{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=white[base_v]"
+        )
 
     cur = "[base_v]"
 
@@ -2943,6 +2949,10 @@ def render_reup_video(
 
     import watermark_helper
 
+    eff_wm_text_color = watermark_text_color
+    if frame_mode == "white_bg" and str(eff_wm_text_color or "").strip().upper() in ("", "#FFFFFF", "WHITE"):
+        eff_wm_text_color = "#111827"
+
     wm_inputs, wm_filters, cur, next_idx = watermark_helper.build_watermark_filters(
         cur,
         next_idx,
@@ -2954,7 +2964,7 @@ def render_reup_video(
         position=watermark_position,
         logo_size=watermark_logo_size,
         text_size=watermark_text_size,
-        text_color=watermark_text_color,
+        text_color=eff_wm_text_color,
         circle_logo=watermark_circle_logo,
         center_watermark=watermark_center_enabled,
         center_opacity=watermark_center_opacity,
@@ -2969,9 +2979,11 @@ def render_reup_video(
     encoder = detect_best_encoder(ffmpeg_exe)
     enc_args = ["-c:v", encoder]
     if encoder == "libx264":
-        enc_args.extend(["-preset", "superfast", "-crf", "22"])
-    elif encoder in ("h264_nvenc", "h264_qsv"):
-        enc_args.extend(["-preset", "fast"])
+        enc_args.extend(["-preset", "fast", "-crf", "18"])
+    elif encoder == "h264_nvenc":
+        enc_args.extend(["-preset", "fast", "-cq", "19"])
+    elif encoder == "h264_qsv":
+        enc_args.extend(["-preset", "fast", "-global_quality", "19"])
     elif encoder == "h264_amf":
         enc_args.extend(["-quality", "speed"])
 
@@ -3313,7 +3325,7 @@ def run_reup_pipeline(
         video_duration_ms=int(dur_sec * 1000),
         original_volume=original_volume,
         tts_volume=float(cfg.get("tts_volume", 1.0)),
-        bgm_volume=float(cfg.get("bgm_volume", 0.30)),
+        bgm_volume=float(cfg.get("bgm_volume", 0.15)),
         ducking_db=float(cfg.get("ducking_db", -8.0)),
         bgm_choice=bgm_choice,
         meme_inserts=meme_inserts,

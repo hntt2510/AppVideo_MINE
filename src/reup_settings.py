@@ -27,8 +27,8 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     # 2. Âm thanh 3 kênh
     "original_volume": 0.0,
     "tts_volume": 1.0,
-    "bgm_volume": 0.30,
-    "bgm_choice": "random",
+    "bgm_volume": 0.15,
+    "bgm_choice": "none",
     "ducking_db": -8.0,
     # 3. Che sub cũ & Đè sub mới
     "mask_old_sub": True,
@@ -69,17 +69,17 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "meme_position": "bottom_center",  # top_right | bottom_center | center
     "manual_memes": [],  # [{"time_sec": 5.0, "meme_file": "bruh.gif", "duration_sec": 2.0}]
     # 5. Khung hình, Anti-Reup & Branding
-    "frame_mode": "blur_bg",  # blur_bg | crop_fill | ratio_4x5 | original
+    "frame_mode": "white_bg",  # white_bg | blur_bg | crop_fill | ratio_4x5 | original
     "anti_reup": True,
     "zoom_percent": 102,
     "mirror_video": False,
     "use_db_channel_watermark": True,
     "logo_path": "",
-    "logo_opacity": 0.45,
+    "logo_opacity": 0.90,
     "watermark_text": "",
     "watermark_position": "top_right",  # top_right | top_left | top_center | bottom_right | bottom_left | center
     "watermark_text_size": 56,
-    "watermark_logo_size": 210,
+    "watermark_logo_size": 120,
     "watermark_text_color": "#FFFFFF",
     "watermark_circle_logo": True,
     "watermark_center_enabled": True,
