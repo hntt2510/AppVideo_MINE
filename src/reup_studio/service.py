@@ -592,16 +592,28 @@ def run_render_stage(
         cfg["manual_memes"] = list(job["meme_inserts"])
 
     work_dir = job["work_dir"]
-    dur_sec = float(job.get("duration_sec") or 0.0)
-    segments_in = list(job.get("segments") or [])
+    orig_dur_sec = float(job.get("duration_sec") or 0.0)
+    raw_segments_in = list(job.get("segments") or [])
     if cfg.get("enable_voice_cta") and cfg.get("voice_cta_text"):
-        last_end = max((int(s.get("end_ms") or 0) for s in segments_in), default=0)
-        segments_in.append({
+        last_end = max((int(s.get("end_ms") or 0) for s in raw_segments_in), default=0)
+        raw_segments_in.append({
             "start_ms": last_end + 300,
             "end_ms": last_end + 4000,
             "vi_text": str(cfg["voice_cta_text"]).strip(),
             "original_text": "[CTA]",
         })
+
+    eff_anti_reup = bool(cfg.get("anti_reup", True))
+    eff_speed = max(0.85, min(float(cfg.get("video_speed", 1.04) if eff_anti_reup else (cfg.get("video_speed") or 1.0)), 1.25))
+    segments_in, _, dur_sec, eff_orig_audio = reup_pipeline.scale_timeline_for_video_speed(
+        raw_segments_in,
+        [],
+        duration_sec=orig_dur_sec,
+        original_audio_wav=str(job.get("original_audio_wav") or ""),
+        work_dir=work_dir,
+        video_speed=eff_speed,
+        original_volume=float(cfg["original_volume"]),
+    )
 
     try:
         job_store.update_job(
@@ -643,7 +655,7 @@ def run_render_stage(
         mixed_wav = os.path.join(work_dir, "mixed_reup.wav")
         reup_pipeline.mix_reup_audio(
             enriched_segs,
-            str(job.get("original_audio_wav") or ""),
+            eff_orig_audio,
             mixed_wav,
             video_duration_ms=int(dur_sec * 1000),
             original_volume=float(cfg["original_volume"]),
@@ -696,7 +708,7 @@ def run_render_stage(
                     det_r = detect_subtitle_band(
                         source_video,
                         work_dir,
-                        duration_sec=dur_sec,
+                        duration_sec=orig_dur_sec,
                         ocr_engine=str(cfg.get("ocr_engine") or "auto"),
                         ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
                         segments=enriched_segs,
@@ -798,6 +810,7 @@ def run_render_stage(
             manual_logo_path=str(cfg.get("logo_path") or ""),
             manual_text=str(cfg.get("watermark_text") or ""),
         )
+        _, scaled_render_boxes, _, _ = reup_pipeline.scale_timeline_for_video_speed([], render_boxes, video_speed=eff_speed)
         reup_pipeline.render_reup_video(
             source_video=source_video,
             mixed_audio_wav=mixed_wav,
@@ -805,9 +818,13 @@ def run_render_stage(
             output_mp4=out_mp4,
             frame_mode=frame_mode,
             mask_old_sub=bool(cfg.get("mask_old_sub", True)),
-            anti_reup=bool(cfg.get("anti_reup", True)),
+            anti_reup=eff_anti_reup,
             mirror_video=bool(cfg.get("mirror_video", False)),
             duration_sec=dur_sec,
+            video_speed=eff_speed,
+            anti_reup_brightness=float(cfg.get("anti_reup_brightness", 0.02)),
+            anti_reup_contrast=float(cfg.get("anti_reup_contrast", 1.04)),
+            anti_reup_saturation=float(cfg.get("anti_reup_saturation", 1.07)),
             subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
             mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
             mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
@@ -815,7 +832,7 @@ def run_render_stage(
             mask_blur_strength=int(cfg.get("mask_blur_strength", 18)),
             mask_feather_px=int(cfg.get("mask_feather_px", 32)),
             mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.38)),
-            mask_boxes=render_boxes,
+            mask_boxes=scaled_render_boxes,
             zoom_percent=int(cfg.get("zoom_percent", 102)),
             meme_inserts=meme_inserts,
             logo_path=_eff_logo,

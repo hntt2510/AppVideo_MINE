@@ -71,6 +71,10 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     # 5. Khung hình, Anti-Reup & Branding
     "frame_mode": "white_bg",  # white_bg | blur_bg | crop_fill | ratio_4x5 | original
     "anti_reup": True,
+    "video_speed": 1.04,
+    "anti_reup_brightness": 0.02,
+    "anti_reup_contrast": 1.04,
+    "anti_reup_saturation": 1.07,
     "zoom_percent": 102,
     "mirror_video": False,
     "use_db_channel_watermark": True,
@@ -146,6 +150,10 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         merged["subtitle_position_mode"] = "auto_by_aspect"
     if merged.get("video_title_mode") not in ("off", "first_3s", "always"):
         merged["video_title_mode"] = "off"
+    merged["video_speed"] = round(max(0.85, min(float(merged.get("video_speed") or 1.0), 1.25)), 2)
+    merged["anti_reup_brightness"] = round(max(-0.15, min(float(merged.get("anti_reup_brightness") or 0.0), 0.15)), 3)
+    merged["anti_reup_contrast"] = round(max(0.85, min(float(merged.get("anti_reup_contrast") or 1.04), 1.25)), 2)
+    merged["anti_reup_saturation"] = round(max(0.80, min(float(merged.get("anti_reup_saturation") or 1.07), 1.35)), 2)
     merged["zoom_percent"] = max(100, min(int(merged["zoom_percent"]), 125))
     merged["logo_opacity"] = max(0.1, min(float(merged["logo_opacity"]), 1.0))
     if merged.get("watermark_position") not in ("top_right", "top_left", "top_center", "bottom_right", "bottom_left", "center"):

@@ -2901,6 +2901,65 @@ def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, o
     return out_path
 
 
+def scale_timeline_for_video_speed(
+    segments: Optional[List[Dict]] = None,
+    mask_boxes: Optional[List[Dict]] = None,
+    *,
+    duration_sec: float = 0.0,
+    original_audio_wav: str = "",
+    work_dir: str = "",
+    video_speed: float = 1.0,
+    original_volume: float = 0.0,
+) -> Tuple[List[Dict], List[Dict], float, str]:
+    """Scale segment timings, OCR mask windows, duration, and original audio cleanly for `video_speed`."""
+    import copy
+
+    eff_speed = max(0.85, min(float(video_speed or 1.0), 1.25))
+    scaled_segs = [copy.deepcopy(s) for s in (segments or []) if isinstance(s, dict)]
+    scaled_boxes = [copy.deepcopy(b) for b in (mask_boxes or []) if isinstance(b, dict)]
+    eff_dur = float(duration_sec or 0.0)
+    eff_audio = str(original_audio_wav or "")
+
+    if abs(eff_speed - 1.0) <= 0.005:
+        return scaled_segs, scaled_boxes, eff_dur, eff_audio
+
+    for seg in scaled_segs:
+        st = max(0, int(round(float(seg.get("start_ms") or 0) / eff_speed)))
+        en = max(st + 250, int(round(float(seg.get("end_ms") or (st + 250)) / eff_speed)))
+        seg["start_ms"] = st
+        seg["end_ms"] = en
+
+    for box in scaled_boxes:
+        if box.get("start_sec") is not None:
+            box["start_sec"] = round(max(0.0, float(box["start_sec"]) / eff_speed), 3)
+        if box.get("end_sec") is not None:
+            box["end_sec"] = round(max(float(box.get("start_sec") or 0.0) + 0.05, float(box["end_sec"]) / eff_speed), 3)
+
+    if eff_dur > 0.0:
+        eff_dur = eff_dur / eff_speed
+
+    if eff_audio and os.path.exists(eff_audio) and float(original_volume or 0.0) > 0.0:
+        out_dir = work_dir or os.path.dirname(eff_audio)
+        sped_wav = os.path.join(out_dir, f"original_audio_x{eff_speed:.2f}.wav")
+        try:
+            subprocess.run(
+                [
+                    get_ffmpeg_exe(), "-y", "-nostdin",
+                    "-i", eff_audio,
+                    "-af", f"atempo={eff_speed:.4f}",
+                    "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
+                    sped_wav,
+                ],
+                capture_output=True, check=True, timeout=60,
+            )
+            if os.path.exists(sped_wav) and os.path.getsize(sped_wav) > 512:
+                eff_audio = sped_wav
+        except Exception:
+            pass
+
+    return scaled_segs, scaled_boxes, eff_dur, eff_audio
+
+
 def render_reup_video(
     source_video: str,
     mixed_audio_wav: str,
@@ -2912,6 +2971,10 @@ def render_reup_video(
     mirror_video: bool = False,
     duration_sec: float = 0.0,
     *,
+    video_speed: float = 1.0,
+    anti_reup_brightness: float = 0.02,
+    anti_reup_contrast: float = 1.04,
+    anti_reup_saturation: float = 1.07,
     subtitle_cover_mode: str = "frosted_white",
     mask_y_percent: float = 0.76,
     mask_height_percent: float = 0.18,
@@ -2945,7 +3008,9 @@ def render_reup_video(
     src_info = probe_video_info(source_video)
     src_w = int(src_info.get("width") or 1080)
     src_h = int(src_info.get("height") or 1920)
-    vid_dur = src_info.get("duration") or 0.0
+    eff_speed = max(0.85, min(float(video_speed or 1.0), 1.25))
+    raw_vid_dur = src_info.get("duration") or 0.0
+    vid_dur = (raw_vid_dur / eff_speed) if raw_vid_dur > 0 else 0.0
 
     aud_dur = probe_video_info(mixed_audio_wav).get("duration") or 0.0
     if vid_dur > 0 and aud_dur > 0:
@@ -2957,6 +3022,7 @@ def render_reup_video(
 
     out_w = 1080
     out_h = 1350 if frame_mode == "ratio_4x5" else 1920
+    pts_expr = f"setpts=PTS/{eff_speed:.4f}," if abs(eff_speed - 1.0) > 0.005 else ""
     zoom_val = max(100, min(int(zoom_percent or (104 if anti_reup else 100)), 125))
     crop_ratio = 1.0 / (zoom_val / 100.0) if (anti_reup or zoom_val > 100) else 1.0
     crop_expr = f"crop=iw*{crop_ratio:.3f}:ih*{crop_ratio:.3f}:(iw-iw*{crop_ratio:.3f})/2:(ih-ih*{crop_ratio:.3f})/2," if crop_ratio < 0.999 else ""
@@ -2964,12 +3030,12 @@ def render_reup_video(
     extra_inputs: List[str] = []
     next_idx = 2
     filters = []
-    # 1. Tạo khung hình đầu ra
+    # 1. Tạo khung hình đầu ra (kèm setpts đổi tốc độ nếu video_speed != 1.0)
     if frame_mode in ("fill_crop", "crop_fill", "ratio_4x5"):
-        filters.append(f"[0:v]{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h}[base_v]")
+        filters.append(f"[0:v]{pts_expr}{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h}[base_v]")
     elif frame_mode == "blur_bg":
         bg_w, bg_h = 270, max(320, int(round(out_h / 4)))
-        filters.append("[0:v]split=2[bg_src][fg_src]")
+        filters.append(f"[0:v]{pts_expr}split=2[bg_src][fg_src]")
         filters.append(
             f"[bg_src]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase,crop={bg_w}:{bg_h},"
             f"boxblur=8:2,eq=brightness=-0.12,scale={out_w}:{out_h}:flags=bilinear[bg_blur]"
@@ -2979,18 +3045,21 @@ def render_reup_video(
     else:
         # white_bg (default): nền trắng sạch, giữ nguyên tỷ lệ video gốc bằng Lanczos sắc nét
         filters.append(
-            f"[0:v]{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"[0:v]{pts_expr}{crop_expr}scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=white[base_v]"
         )
 
     cur = "[base_v]"
 
-    # 2. Anti-reup nhẹ tự nhiên (hflip tùy chọn + chỉnh nhẹ màu/độ tương phản)
+    # 2. Anti-reup nhẹ tự nhiên (hflip tùy chọn + chỉnh nhẹ màu/độ sáng/tương phản)
     anti_ops = []
     if mirror_video:
         anti_ops.append("hflip")
     if anti_reup:
-        anti_ops.append("eq=contrast=1.04:saturation=1.07:brightness=0.01")
+        eff_br = max(-0.15, min(float(anti_reup_brightness if anti_reup_brightness is not None else 0.02), 0.15))
+        eff_ct = max(0.85, min(float(anti_reup_contrast if anti_reup_contrast is not None else 1.04), 1.25))
+        eff_sat = max(0.80, min(float(anti_reup_saturation if anti_reup_saturation is not None else 1.07), 1.35))
+        anti_ops.append(f"eq=contrast={eff_ct:.2f}:saturation={eff_sat:.2f}:brightness={eff_br:.3f}")
     if anti_ops:
         filters.append(f"{cur}{','.join(anti_ops)}[anti_v]")
         cur = "[anti_v]"
@@ -3551,10 +3620,22 @@ def run_reup_pipeline(
             "original_text": "[CTA]",
         })
 
-    default_tracker.start_step("tts", f"Đang lồng tiếng ({voice}) cho {len(segments_in)} câu...", percent=48)
-    _emit_log(f"🎙️ [TTS] Lồng tiếng giọng `{voice}` cho {len(segments_in)} câu...", progress=50, step_msg=f"Đang đọc TTS {len(segments_in)} câu...")
-    enriched_segs = synthesize_reup_tts(
+    orig_dur_sec = float(dur_sec or 0.0)
+    eff_speed = max(0.85, min(float(cfg.get("video_speed", 1.04) if anti_reup else (cfg.get("video_speed") or 1.0)), 1.25))
+    segments_for_tts, _, dur_sec, eff_orig_audio = scale_timeline_for_video_speed(
         segments_in,
+        [],
+        duration_sec=orig_dur_sec,
+        original_audio_wav=script_data.get("original_audio_wav", ""),
+        work_dir=work_dir,
+        video_speed=eff_speed,
+        original_volume=original_volume,
+    )
+
+    default_tracker.start_step("tts", f"Đang lồng tiếng ({voice}) cho {len(segments_for_tts)} câu...", percent=48)
+    _emit_log(f"🎙️ [TTS] Lồng tiếng giọng `{voice}` cho {len(segments_for_tts)} câu (speed={eff_speed:.2f}x)...", progress=50, step_msg=f"Đang đọc TTS {len(segments_for_tts)} câu...")
+    enriched_segs = synthesize_reup_tts(
+        segments_for_tts,
         work_dir,
         voice=voice,
         rate=rate,
@@ -3572,7 +3653,7 @@ def run_reup_pipeline(
     mixed_wav = os.path.join(work_dir, "mixed_reup.wav")
     mix_reup_audio(
         enriched_segs,
-        script_data.get("original_audio_wav", ""),
+        eff_orig_audio,
         mixed_wav,
         video_duration_ms=int(dur_sec * 1000),
         original_volume=original_volume,
@@ -3596,7 +3677,7 @@ def run_reup_pipeline(
             det = detect_subtitle_band(
                 source_video,
                 work_dir,
-                duration_sec=dur_sec,
+                duration_sec=orig_dur_sec,
                 ocr_engine=str(cfg.get("ocr_engine") or "auto"),
                 ffmpeg_exe=get_ffmpeg_exe(),
                 segments=enriched_segs,
@@ -3705,6 +3786,7 @@ def run_reup_pipeline(
         manual_logo_path=str(cfg.get("logo_path") or ""),
         manual_text=str(cfg.get("watermark_text") or ""),
     )
+    _, scaled_render_boxes, _, _ = scale_timeline_for_video_speed([], render_boxes, video_speed=eff_speed)
     render_reup_video(
         source_video=source_video,
         mixed_audio_wav=mixed_wav,
@@ -3715,6 +3797,10 @@ def run_reup_pipeline(
         anti_reup=anti_reup,
         mirror_video=mirror_video,
         duration_sec=dur_sec,
+        video_speed=eff_speed,
+        anti_reup_brightness=float(cfg.get("anti_reup_brightness", 0.02)),
+        anti_reup_contrast=float(cfg.get("anti_reup_contrast", 1.04)),
+        anti_reup_saturation=float(cfg.get("anti_reup_saturation", 1.07)),
         subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
         mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
         mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
@@ -3722,7 +3808,7 @@ def run_reup_pipeline(
         mask_blur_strength=int(cfg.get("mask_blur_strength", 18)),
         mask_feather_px=int(cfg.get("mask_feather_px", 32)),
         mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.38)),
-        mask_boxes=render_boxes,
+        mask_boxes=scaled_render_boxes,
         zoom_percent=int(cfg.get("zoom_percent", 102)),
         meme_inserts=meme_inserts,
         logo_path=_eff_logo,
