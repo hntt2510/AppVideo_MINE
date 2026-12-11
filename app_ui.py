@@ -9288,6 +9288,33 @@ HTML_TEMPLATE = """
       </div>
     </div>
 
+    <!-- Tiến trình Đẩy Google Drive Hàng Loạt nổi toàn cục (hiển thị mọi tab & vị trí cuộn) -->
+    <div v-if="!bulkDriveUpload.dismissed && (bulkDriveUpload.running || bulkDriveUpload.total > 0)"
+         class="fixed bottom-20 right-6 z-50 w-[390px] max-w-[calc(100vw-2rem)] p-3.5 rounded-xl shadow-2xl backdrop-blur-md border border-sky-500/50 bg-slate-950/95 text-slate-100 space-y-2 text-xs">
+      <div class="flex items-center justify-between gap-2">
+        <div class="font-bold text-sky-300 flex items-center gap-2 min-w-0">
+          <i v-if="bulkDriveUpload.running" class="fa-solid fa-spinner fa-spin shrink-0"></i>
+          <i v-else class="fa-solid fa-cloud-arrow-up text-sky-400 shrink-0"></i>
+          <span class="truncate">Đẩy Drive: {{ bulkDriveUpload.processed }}/{{ bulkDriveUpload.total }} ({{ bulkDriveUpload.total ? Math.round((bulkDriveUpload.processed / bulkDriveUpload.total) * 100) : 0 }}%)</span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button v-if="bulkDriveUpload.running" type="button" @click="cancelBulkDriveUpload()" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer">⏹️ Dừng</button>
+          <button v-else type="button" @click="bulkDriveUpload.dismissed = true" class="px-2 py-0.5 rounded border border-slate-500/40 text-[11px] cursor-pointer hover:bg-slate-800">✕ Ẩn</button>
+        </div>
+      </div>
+      <div class="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+        <div class="h-full bg-sky-400 transition-all" :style="{ width: (bulkDriveUpload.total ? Math.round((bulkDriveUpload.processed / bulkDriveUpload.total) * 100) : 0) + '%' }"></div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-[11px] opacity-90">
+        <span>✅ {{ bulkDriveUpload.uploaded_count || 0 }}</span>
+        <span>· ⏭️ {{ bulkDriveUpload.skipped_count || 0 }}</span>
+        <span>· ❌ {{ bulkDriveUpload.failed_count || 0 }}</span>
+      </div>
+      <div v-if="bulkDriveUpload.current_file && bulkDriveUpload.running" class="text-[11px] opacity-80 truncate">Đang tải: {{ bulkDriveUpload.current_file }}</div>
+      <div v-if="bulkDriveUpload.aborted_reason" class="text-[11px] text-rose-300 bg-rose-500/15 border border-rose-500/35 rounded px-2 py-1 break-words">⚠️ {{ bulkDriveUpload.aborted_reason }}</div>
+      <div v-else-if="bulkDriveUpload.errors && bulkDriveUpload.errors.length" class="text-[11px] text-amber-300 line-clamp-2 break-all">⚠️ {{ bulkDriveUpload.errors[bulkDriveUpload.errors.length - 1] }}</div>
+    </div>
+
     <!-- Toast Notification (Floating, Non-intrusive) -->
     <div v-if="toast.show" 
          class="fixed bottom-6 right-6 z-50 px-4 py-3 rounded-xl shadow-2xl backdrop-blur-md border flex items-center gap-3 transition-all transform animate-pulse"
@@ -10386,6 +10413,7 @@ HTML_TEMPLATE = """
         this.stopCreatorSyncPolling();
         this.stopReupPolling();
         this.stopThreadsPublishPolling();
+        this.stopBulkDrivePoll();
         if (window.StudioMotion) window.StudioMotion.cleanup();
       },
       methods: {
@@ -10405,6 +10433,7 @@ HTML_TEMPLATE = """
             this.loadThreadsQueueJobs();
             this.loadDriveSyncOverview();
             this.loadStorageStats();
+            this.hydrateBulkDriveUploadStatus();
           }, 350);
 
           // Nhóm 3 (trì hoãn 900ms): dữ liệu các tab phụ để tránh nghẽn 6 kết nối trình duyệt
@@ -14853,6 +14882,16 @@ HTML_TEMPLATE = """
             this.bulkDrivePollTimer = null;
           }
         },
+        async hydrateBulkDriveUploadStatus() {
+          try {
+            const res = await fetch('/api/vault/videos/bulk_upload_drive/status');
+            const data = await res.json();
+            if (data.success && data.state && data.state.running) {
+              this.bulkDriveUpload = { ...data.state, dismissed: false };
+              this.pollBulkDriveUploadStatus();
+            }
+          } catch (e) {}
+        },
         pollBulkDriveUploadStatus() {
           this.stopBulkDrivePoll();
           const tick = async () => {
@@ -14890,6 +14929,8 @@ HTML_TEMPLATE = """
         },
         async _startBulkDriveUpload(payload, confirmText) {
           if (this.bulkDriveUpload && this.bulkDriveUpload.running) {
+            this.bulkDriveUpload.dismissed = false;
+            this.pollBulkDriveUploadStatus();
             this.notify('⏳ Đang có tiến trình đẩy Google Drive hàng loạt chạy nền.', 'warning');
             return;
           }
@@ -14912,6 +14953,12 @@ HTML_TEMPLATE = """
             } else if (data.success && !data.started) {
               this.notify(data.message || 'Không có video nào cần đẩy lên Drive.', 'warning');
             } else {
+              if (data.state && data.state.running) {
+                this.bulkDriveUpload = { ...data.state, dismissed: false };
+                this.pollBulkDriveUploadStatus();
+              } else {
+                await this.hydrateBulkDriveUploadStatus();
+              }
               this.notify('⚠️ ' + (data.error || 'Không khởi chạy được đẩy Drive hàng loạt'), 'error');
             }
           } catch (e) {
@@ -15840,6 +15887,16 @@ HTML_TEMPLATE = """
             this.bulkDrivePollTimer = null;
           }
         },
+        async hydrateBulkDriveUploadStatus() {
+          try {
+            const res = await fetch('/api/vault/videos/bulk_upload_drive/status');
+            const data = await res.json();
+            if (data.success && data.state && data.state.running) {
+              this.bulkDriveUpload = { ...data.state, dismissed: false };
+              this.pollBulkDriveUploadStatus();
+            }
+          } catch (e) {}
+        },
         pollBulkDriveUploadStatus() {
           this.stopBulkDrivePoll();
           const tick = async () => {
@@ -15877,6 +15934,8 @@ HTML_TEMPLATE = """
         },
         async _startBulkDriveUpload(payload, confirmText) {
           if (this.bulkDriveUpload && this.bulkDriveUpload.running) {
+            this.bulkDriveUpload.dismissed = false;
+            this.pollBulkDriveUploadStatus();
             this.notify('⏳ Đang có tiến trình đẩy Google Drive hàng loạt chạy nền.', 'warning');
             return;
           }
@@ -15899,6 +15958,12 @@ HTML_TEMPLATE = """
             } else if (data.success && !data.started) {
               this.notify(data.message || 'Không có video nào cần đẩy lên Drive.', 'warning');
             } else {
+              if (data.state && data.state.running) {
+                this.bulkDriveUpload = { ...data.state, dismissed: false };
+                this.pollBulkDriveUploadStatus();
+              } else {
+                await this.hydrateBulkDriveUploadStatus();
+              }
               this.notify('⚠️ ' + (data.error || 'Không khởi chạy được đẩy Drive hàng loạt'), 'error');
             }
           } catch (e) {

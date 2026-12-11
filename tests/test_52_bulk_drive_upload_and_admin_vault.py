@@ -184,6 +184,8 @@ def test_app_ui_contains_admin_bulk_drive_and_analytics_tokens():
         "filteredReupVaultOutputs",
         "reupVaultStats",
         "bulkDriveUpload",
+        "hydrateBulkDriveUploadStatus",
+        "fixed bottom-20 right-6 z-50",
         "/api/vault/videos/bulk_upload_drive",
         "/api/vault/videos/bulk_upload_drive/status",
         "/api/vault/videos/bulk_upload_drive/cancel",
