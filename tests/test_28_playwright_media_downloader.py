@@ -315,3 +315,66 @@ def test_douyin_dom_stream_filters_probe_and_downloads_ssr_video(tmp_path, monke
     assert seen_urls[0].startswith("https://v5-dy-ov-experiment.zjcdn.com/")
     assert res["title"] == "Test Douyin Video"
     assert Path(res["video_path"]).exists()
+
+
+def test_douyin_goto_timeout_still_extracts_loaded_dom_streams(tmp_path, monkeypatch):
+    cookie_file = tmp_path / "douyin_cookies.txt"
+    cookie_file.write_text(".douyin.com\tTRUE\t/\tFALSE\t0\tsessionid\tvalid_long_session_token_9876543210\n", encoding="utf-8")
+    monkeypatch.setattr(pmd, "load_platform_cookies_for_playwright", lambda *a, **kw: [{"name": "sessionid", "value": "valid_long_session_token_9876543210", "domain": ".douyin.com", "path": "/"}])
+    monkeypatch.setattr(pmd, "load_platform_storage_state", lambda *a, **kw: None)
+    monkeypatch.setattr(pmd, "resolve_short_url", lambda u: u)
+
+    class _TimeoutPage:
+        def set_default_timeout(self, ms):
+            pass
+
+        def on(self, event, fn):
+            pass
+
+        def goto(self, url, **kwargs):
+            raise TimeoutError("Page.goto: Timeout 75000ms exceeded.")
+
+        def reload(self, **kwargs):
+            pass
+
+        def evaluate(self, script):
+            return ["https://v5-dy-ov-experiment.zjcdn.com/abc/video/tos/cn/tos-cn-ve-15/xyz/?__vid=7668610942380363042"]
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def title(self):
+            return "Recovered After Goto Timeout - 抖音"
+
+        def close(self):
+            pass
+
+    class _FakeCtx:
+        def add_cookies(self, cookies): pass
+        def new_page(self): return _TimeoutPage()
+        def cookies(self): return []
+        def close(self): pass
+
+    class _FakeBrowser:
+        def new_context(self, **kwargs): return _FakeCtx()
+        def close(self): pass
+
+    class _FakePw:
+        chromium = SimpleNamespace(launch=lambda **kw: _FakeBrowser())
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    monkeypatch.setattr(pmd.shutil, "which", lambda name: None)
+    monkeypatch.setattr(pmd, "_resolve_ffprobe_exe", lambda ff=None: "nonexistent_ffprobe")
+
+    logs = []
+    res = pmd.download_douyin_with_playwright(
+        "https://www.douyin.com/video/7668610942380363042",
+        str(tmp_path / "dy_timeout"),
+        playwright_factory=lambda: _FakePw(),
+        http_get=lambda *a, **kw: _FakeResponse(b"mp4data" * 10000),
+        log_cb=logs.append,
+    )
+    assert res["title"] == "Recovered After Goto Timeout"
+    assert Path(res["video_path"]).exists()
+    assert any("Page.goto quá thời gian" in m for m in logs)

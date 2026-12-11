@@ -502,7 +502,7 @@ def download_bilibili_with_playwright(
     custom_cookies: str = "",
     cookies_file: Optional[str] = None,
     headless: bool = True,
-    timeout_sec: float = 45.0,
+    timeout_sec: float = 75.0,
     ffmpeg_exe: Optional[str] = None,
     playwright_factory: Optional[Callable[[], Any]] = None,
     http_get: Optional[Callable[..., Any]] = None,
@@ -734,7 +734,7 @@ def download_douyin_with_playwright(
     custom_cookies: str = "",
     cookies_file: Optional[str] = None,
     headless: bool = True,
-    timeout_sec: float = 45.0,
+    timeout_sec: float = 75.0,
     ffmpeg_exe: Optional[str] = None,
     playwright_factory: Optional[Callable[[], Any]] = None,
     http_get: Optional[Callable[..., Any]] = None,
@@ -825,7 +825,13 @@ def download_douyin_with_playwright(
                         generic_network_urls.append(r_url)
 
             page.on("response", _on_response)
-            page.goto(target_nav_url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+            try:
+                page.goto(target_nav_url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+            except Exception as goto_exc:
+                err_low = str(goto_exc).lower()
+                if "timeout" not in err_low:
+                    raise
+                _log(f"⚠️ [Douyin] Page.goto quá thời gian ({int(timeout_sec)}s), thử đọc dữ liệu SSR/API đã tải được...")
 
             def _page_url_str() -> str:
                 try:
@@ -890,9 +896,19 @@ def download_douyin_with_playwright(
         return aweme_detail, cand_urls, dom_title, current_page_url, ctx_cookies
 
     storage_state = None if (custom_cookies and custom_cookies.strip()) else load_platform_storage_state("douyin")
-    aweme_detail, cdn_urls, dom_title, current_page_url, ctx_cookies = _run_douyin_playwright_attempt(
-        clean_url, cookies, storage_state
-    )
+    aweme_detail = None
+    cdn_urls = []
+    dom_title = ""
+    current_page_url = ""
+    ctx_cookies = list(cookies)
+    primary_pw_err = ""
+    try:
+        aweme_detail, cdn_urls, dom_title, current_page_url, ctx_cookies = _run_douyin_playwright_attempt(
+            clean_url, cookies, storage_state
+        )
+    except Exception as pw_exc:
+        primary_pw_err = str(pw_exc)
+        _log(f"⚠️ [Douyin] Phiên chính gặp lỗi ({primary_pw_err[:140]}), chuyển sang fallback Playwright...")
 
     if playwright_factory is None and (not aweme_detail or not cdn_urls):
         fallback_targets = []
@@ -938,8 +954,9 @@ def download_douyin_with_playwright(
                 "Chưa có cookie Douyin hợp lệ (Playwright Chrome không có cookie nên bị Douyin chặn xác minh). "
                 "Vui lòng dán cookie Douyin và bấm 'Lưu và sử dụng'."
             )
+        extra_err = f" Chi tiết: {primary_pw_err[:180]}" if primary_pw_err else ""
         raise RuntimeError(
-            "Không lấy được dữ liệu video Douyin đúng ID mục tiêu từ Playwright Chrome (có thể cookie hết hạn hoặc bị chặn xác minh)."
+            "Không lấy được dữ liệu video Douyin đúng ID mục tiêu từ Playwright Chrome (có thể cookie hết hạn hoặc mạng tới Douyin bị timeout)." + extra_err
         )
 
     if not cdn_urls:
