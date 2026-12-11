@@ -28,6 +28,7 @@ class PlaywrightSessionManager:
         user_agent: Optional[str] = None,
         playwright_factory: Optional[Callable[[], Any]] = None,
         timeout_ms: int = 30000,
+        storage_state: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.cookies = list(cookies or [])
         self.platform = str(platform or "").strip().lower()
@@ -36,6 +37,7 @@ class PlaywrightSessionManager:
         self.user_agent = user_agent or self.DEFAULT_USER_AGENT
         self._playwright_factory = playwright_factory
         self.timeout_ms = int(timeout_ms or 30000)
+        self.storage_state = storage_state
         self._pw_cm: Any = None
         self._pw: Any = None
         self._browser: Any = None
@@ -77,6 +79,8 @@ class PlaywrightSessionManager:
             ctx_kwargs["user_agent"] = self.user_agent
         if self._playwright_factory is None:
             ctx_kwargs["timezone_id"] = "Asia/Shanghai"
+            if self.storage_state:
+                ctx_kwargs["storage_state"] = self.storage_state
         self.context = self._browser.new_context(**ctx_kwargs)
         if hasattr(self.context, "add_init_script"):
             try:

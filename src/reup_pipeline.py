@@ -779,7 +779,10 @@ def capture_and_save_platform_cookies(
     playwright_factory: Optional[Any] = None,
 ) -> Dict:
     """Open visible isolated Chrome for manual platform login/verification and persist captured cookies."""
-    from creator_reup.playwright_media_downloader import capture_platform_cookies_via_browser
+    from creator_reup.playwright_media_downloader import (
+        _default_storage_state_path,
+        capture_platform_cookies_via_browser,
+    )
 
     plat = (platform or "douyin").strip().lower()
     res = capture_platform_cookies_via_browser(
@@ -794,6 +797,17 @@ def capture_and_save_platform_cookies(
         platform_source=plat,
         cookies_path=cookies_path,
     )
+    st_state = res.get("storage_state")
+    if isinstance(st_state, dict) and isinstance(st_state.get("origins"), list) and st_state["origins"]:
+        try:
+            st_path = _default_storage_state_path(plat)
+            st_path.parent.mkdir(parents=True, exist_ok=True)
+            st_path.write_text(
+                json.dumps({"cookies": [], "origins": st_state["origins"]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
     return {
         **saved,
         "platform": plat,
