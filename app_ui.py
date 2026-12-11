@@ -3599,22 +3599,50 @@ HTML_TEMPLATE = """
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
         <!-- Gemini API Keys -->
         <div class="datta-card p-5 space-y-3">
-          <div class="flex items-center justify-between border-b border-slate-200/70 pb-2.5">
-            <h2 class="text-sm font-bold"><i class="fa-solid fa-key text-amber-500 mr-1.5"></i>Quản lý Gemini API Keys</h2>
-            <button type="button" @click="loadGeminiKeys()" class="px-2.5 py-1 rounded border text-xs cursor-pointer"><i class="fa-solid fa-rotate"></i></button>
+          <div class="flex items-center justify-between gap-2 border-b border-slate-200/70 pb-2.5">
+            <div class="flex items-center gap-2 min-w-0">
+              <h2 class="text-sm font-bold truncate"><i class="fa-solid fa-key text-amber-500 mr-1.5"></i>Quản lý Gemini API Keys</h2>
+              <span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 text-[10px] font-semibold shrink-0">{{ (geminiKeys || []).filter(x => x.is_active && !(x.error_count > 0 || x.last_error)).length }}/{{ (geminiKeys || []).length }} OK</span>
+            </div>
+            <button type="button" @click="loadGeminiKeys()" class="px-2.5 py-1 rounded border text-xs cursor-pointer shrink-0" title="Tải lại danh sách"><i class="fa-solid fa-rotate"></i></button>
           </div>
-          <div class="flex items-center gap-2 min-w-0">
-            <input v-model="newGeminiKey" type="password" placeholder="Dán GEMINI_API_KEY mới (AIza...)" class="flex-1 min-w-0 glass-input rounded-lg px-3 py-2 text-xs">
-            <button type="button" @click="addGeminiKey()" class="px-3.5 py-2 rounded-lg text-xs datta-btn-teal shrink-0 cursor-pointer">+ Thêm Key</button>
+          <div class="flex items-start gap-2 min-w-0">
+            <textarea v-model="newGeminiKey" rows="2" placeholder="Dán 1 hoặc nhiều GEMINI_API_KEY (mỗi dòng 1 key hoặc cách nhau bởi dấu phẩy)..." class="flex-1 min-w-0 glass-input rounded-lg px-3 py-2 text-xs font-mono resize-y"></textarea>
+            <button type="button" @click="addGeminiKey()" :disabled="geminiKeyBusy" class="px-3.5 py-2 rounded-lg text-xs datta-btn-teal shrink-0 cursor-pointer disabled:opacity-50">{{ geminiKeyBusy ? 'Đang check...' : '+ Thêm & Check' }}</button>
           </div>
-          <div class="space-y-1.5 max-h-64 overflow-y-auto">
+          <div v-if="(geminiKeys || []).length" class="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <button type="button" @click="toggleSelectAllGeminiKeys()" class="px-2.5 py-1 rounded border border-slate-300/70 text-[11px] cursor-pointer">
+              {{ selectedGeminiKeyIds.length === (geminiKeys || []).length ? 'Bỏ chọn tất cả' : 'Chọn tất cả' }}
+            </button>
+            <button type="button" @click="checkSelectedGeminiKeys()" :disabled="geminiKeyBusy" class="px-2.5 py-1 rounded border border-sky-500/40 bg-sky-500/10 text-sky-600 text-[11px] font-medium cursor-pointer disabled:opacity-50">
+              <i class="fa-solid fa-stethoscope mr-1"></i>{{ selectedGeminiKeyIds.length ? ('Check đã chọn (' + selectedGeminiKeyIds.length + ')') : 'Check tất cả' }}
+            </button>
+            <button type="button" @click="deleteFailedGeminiKeys(true)" :disabled="geminiKeyBusy || !(geminiKeys || []).some(x => (x.error_count || 0) > 0 || !!x.last_error)" class="px-2.5 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-600 text-[11px] font-medium cursor-pointer disabled:opacity-40">
+              <i class="fa-solid fa-broom mr-1"></i>Xóa key lỗi ({{ (geminiKeys || []).filter(x => (x.error_count || 0) > 0 || !!x.last_error).length }})
+            </button>
+            <button v-if="selectedGeminiKeyIds.length" type="button" @click="deleteFailedGeminiKeys(false)" :disabled="geminiKeyBusy" class="px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] cursor-pointer disabled:opacity-50">
+              Xóa đã chọn ({{ selectedGeminiKeyIds.length }})
+            </button>
+          </div>
+          <div class="space-y-1.5 max-h-72 overflow-y-auto">
             <div v-if="!(geminiKeys || []).length" class="opacity-70 py-4 text-center">Chưa có key nào trong DB.</div>
-            <div v-for="k in (geminiKeys || [])" :key="k.id" class="p-2.5 rounded-lg border border-slate-200/80 flex items-center justify-between gap-2">
-              <div class="min-w-0">
-                <div class="font-mono font-semibold truncate">{{ k.masked_key || ('Key #' + k.id) }}</div>
-                <div class="text-[10px] opacity-70">{{ k.is_active ? 'Đang bật' : 'Đã tắt' }}</div>
+            <div v-for="k in (geminiKeys || [])" :key="k.id" class="p-2.5 rounded-lg border flex items-center justify-between gap-2" :class="((k.error_count || 0) > 0 || k.last_error) ? 'border-rose-500/50 bg-rose-500/5' : 'border-slate-200/80'">
+              <div class="flex items-start gap-2 min-w-0 flex-1">
+                <input type="checkbox" :value="k.id" v-model="selectedGeminiKeyIds" class="mt-1 rounded cursor-pointer shrink-0">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="font-mono font-semibold truncate text-xs">{{ k.masked_key || ('Key #' + k.id) }}</span>
+                    <span v-if="(k.error_count || 0) > 0 || k.last_error" class="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 text-[10px] font-semibold shrink-0">Lỗi ({{ k.error_count || 1 }})</span>
+                    <span v-else-if="k.is_active" class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 text-[10px] font-semibold shrink-0">Đang bật</span>
+                    <span v-else class="px-1.5 py-0.5 rounded bg-slate-500/15 text-slate-500 text-[10px] shrink-0">Đã tắt</span>
+                  </div>
+                  <div v-if="k.last_error" class="text-[10px] text-rose-500 truncate mt-0.5" :title="k.last_error">{{ k.last_error }}</div>
+                </div>
               </div>
-              <div class="flex items-center gap-1.5 shrink-0">
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" @click="checkSingleGeminiKey(k)" :disabled="geminiKeyBusy || !!checkingGeminiKeyIds[k.id]" class="px-2 py-1 rounded border border-sky-500/40 text-sky-600 text-[11px] cursor-pointer disabled:opacity-50" title="Kiểm tra key này">
+                  {{ checkingGeminiKeyIds[k.id] ? '...' : 'Check' }}
+                </button>
                 <button type="button" @click="toggleGeminiKey(k)" class="px-2 py-1 rounded border text-[11px] cursor-pointer">{{ k.is_active ? 'Tắt' : 'Bật' }}</button>
                 <button type="button" @click="deleteGeminiKey(k.id)" class="px-2 py-1 rounded bg-rose-600 text-white text-[11px] cursor-pointer">Xóa</button>
               </div>
@@ -9825,6 +9853,9 @@ HTML_TEMPLATE = """
           geminiKeys: [],
           newGeminiKey: '',
           newGeminiLabel: '',
+          selectedGeminiKeyIds: [],
+          geminiKeyBusy: false,
+          checkingGeminiKeyIds: {},
           proxiesList: [],
           newProxyInput: '',
           newProxyLabel: '',
@@ -11246,27 +11277,133 @@ HTML_TEMPLATE = """
             const res = await fetch('/api/gemini_keys');
             const data = await res.json();
             this.geminiKeys = data.keys || [];
+            const validIds = new Set(this.geminiKeys.map(x => x.id));
+            this.selectedGeminiKeyIds = (this.selectedGeminiKeyIds || []).filter(id => validIds.has(id));
           } catch(e) {}
         },
+        toggleSelectAllGeminiKeys() {
+          const allIds = (this.geminiKeys || []).map(x => x.id);
+          if ((this.selectedGeminiKeyIds || []).length === allIds.length) {
+            this.selectedGeminiKeyIds = [];
+          } else {
+            this.selectedGeminiKeyIds = allIds;
+          }
+        },
         async addGeminiKey() {
-          if (!this.newGeminiKey || !this.newGeminiKey.trim()) return;
+          if (!this.newGeminiKey || !this.newGeminiKey.trim() || this.geminiKeyBusy) return;
+          this.geminiKeyBusy = true;
           try {
             const res = await fetch('/api/gemini_keys', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ api_key: this.newGeminiKey.trim(), label: this.newGeminiLabel.trim() })
+              body: JSON.stringify({
+                api_key: this.newGeminiKey.trim(),
+                label: (this.newGeminiLabel || '').trim(),
+                verify: true
+              })
             });
             const data = await res.json();
+            if (Array.isArray(data.keys)) {
+              this.geminiKeys = data.keys;
+            } else {
+              await this.loadGeminiKeys();
+            }
             if (data.success) {
               this.newGeminiKey = '';
               this.newGeminiLabel = '';
-              await this.loadGeminiKeys();
-              this.notify('✅ Đã lưu GEMINI_API_KEY vào Cloud DB!', 'success');
+              const addedN = data.added_count || 1;
+              const rejN = data.rejected_count || 0;
+              if (rejN > 0) {
+                this.notify(`✅ Đã check & lưu ${addedN} key hợp lệ, bỏ qua ${rejN} key lỗi.`, 'warning');
+              } else {
+                this.notify(`✅ Đã check live OK & lưu ${addedN} GEMINI_API_KEY vào DB!`, 'success');
+              }
             } else {
-              this.notify(data.error || 'Lỗi thêm key', 'error');
+              this.notify(data.error || 'Key không hợp lệ hoặc đang lỗi', 'error');
             }
           } catch(e) {
             this.notify('Lỗi kết nối: ' + e, 'error');
+          } finally {
+            this.geminiKeyBusy = false;
+          }
+        },
+        async checkSingleGeminiKey(k) {
+          if (!k || !k.id || this.geminiKeyBusy) return;
+          this.checkingGeminiKeyIds = { ...this.checkingGeminiKeyIds, [k.id]: true };
+          try {
+            const res = await fetch('/api/gemini_keys/' + k.id + '/check', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({})
+            });
+            const data = await res.json();
+            if (Array.isArray(data.keys)) {
+              this.geminiKeys = data.keys;
+            } else {
+              await this.loadGeminiKeys();
+            }
+            const r = data.result || {};
+            if (r.ok) {
+              this.notify(`✅ Key ${k.masked_key || ('#' + k.id)} hoạt động tốt (${r.model || 'gemini'}).`, 'success');
+            } else {
+              this.notify(`❌ Key ${k.masked_key || ('#' + k.id)} lỗi: ${r.error || r.status || 'không khả dụng'}`, 'error');
+            }
+          } catch(e) {
+            this.notify('Lỗi check key: ' + e, 'error');
+          } finally {
+            const next = { ...this.checkingGeminiKeyIds };
+            delete next[k.id];
+            this.checkingGeminiKeyIds = next;
+          }
+        },
+        async checkSelectedGeminiKeys() {
+          if (this.geminiKeyBusy || !(this.geminiKeys || []).length) return;
+          this.geminiKeyBusy = true;
+          try {
+            const keyIds = (this.selectedGeminiKeyIds || []).length ? this.selectedGeminiKeyIds : null;
+            const res = await fetch('/api/gemini_keys/check', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key_ids: keyIds })
+            });
+            const data = await res.json();
+            if (Array.isArray(data.keys)) {
+              this.geminiKeys = data.keys;
+            } else {
+              await this.loadGeminiKeys();
+            }
+            const msg = `Đã check ${data.checked_count || 0} key: ${data.ok_count || 0} OK, ${data.error_count || 0} lỗi.`;
+            this.notify(msg, (data.error_count || 0) > 0 ? 'warning' : 'success');
+          } catch(e) {
+            this.notify('Lỗi check hàng loạt: ' + e, 'error');
+          } finally {
+            this.geminiKeyBusy = false;
+          }
+        },
+        async deleteFailedGeminiKeys(failedOnly) {
+          if (this.geminiKeyBusy) return;
+          this.geminiKeyBusy = true;
+          try {
+            const payload = failedOnly
+              ? { failed_only: true }
+              : { failed_only: false, key_ids: this.selectedGeminiKeyIds || [] };
+            const res = await fetch('/api/gemini_keys/delete_batch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (Array.isArray(data.keys)) {
+              this.geminiKeys = data.keys;
+            } else {
+              await this.loadGeminiKeys();
+            }
+            this.selectedGeminiKeyIds = [];
+            this.notify(`🗑️ Đã xóa ${data.deleted_count || 0} key khỏi DB.`, 'success');
+          } catch(e) {
+            this.notify('Lỗi xóa key: ' + e, 'error');
+          } finally {
+            this.geminiKeyBusy = false;
           }
         },
         async toggleGeminiKey(k) {
@@ -16621,16 +16758,108 @@ def api_bgm_preview():
 
 @app.route("/api/gemini_keys", methods=["GET", "POST"])
 def api_gemini_keys():
+    import re as _re
+
     db_mod = load_mod("db_store", "db_store.py")
     if request.method == "POST":
         data = request.json or {}
-        api_key = (data.get("api_key") or "").strip()
+        raw_input = data.get("api_keys") if data.get("api_keys") is not None else (data.get("api_key") or "")
         label = (data.get("label") or "").strip()
-        if not api_key:
+        verify = bool(data.get("verify", True))
+        parts = [p.strip() for p in _re.split(r"[\r\n,;]+", str(raw_input)) if p and p.strip()]
+        seen_keys = []
+        seen_set = set()
+        for p in parts:
+            if p not in seen_set:
+                seen_set.add(p)
+                seen_keys.append(p)
+        if not seen_keys:
             return jsonify({"success": False, "error": "api_key không được rỗng."}), 400
-        item = db_mod.add_gemini_key(api_key, label=label)
-        return jsonify({"success": True, "key": item})
+
+        added = []
+        rejected = []
+        for k in seen_keys:
+            if verify:
+                chk = db_mod.check_gemini_key_live(k)
+                if not chk.get("ok"):
+                    rejected.append({
+                        "masked_key": db_mod.mask_key(k),
+                        "status": chk.get("status") or "error",
+                        "fatal": bool(chk.get("fatal")),
+                        "error": chk.get("error") or "Key không khả dụng.",
+                    })
+                    continue
+            item = db_mod.add_gemini_key(k, label=label)
+            added.append(item)
+
+        all_keys = db_mod.list_gemini_keys()
+        if not added and rejected:
+            err_preview = "; ".join(f"{r['masked_key']}: {r['error']}" for r in rejected[:3])
+            return jsonify({
+                "success": False,
+                "error": f"Key không hợp lệ hoặc đang lỗi ({len(rejected)}): {err_preview}",
+                "added": added,
+                "rejected": rejected,
+                "added_count": 0,
+                "rejected_count": len(rejected),
+                "keys": all_keys,
+            }), 400
+
+        return jsonify({
+            "success": True,
+            "key": added[0] if len(added) == 1 else None,
+            "added": added,
+            "rejected": rejected,
+            "added_count": len(added),
+            "rejected_count": len(rejected),
+            "keys": all_keys,
+        })
     return jsonify({"success": True, "keys": db_mod.list_gemini_keys()})
+
+
+@app.route("/api/gemini_keys/check", methods=["POST"])
+def api_gemini_keys_check_batch():
+    db_mod = load_mod("db_store", "db_store.py")
+    data = request.json or {}
+    key_ids = data.get("key_ids")
+    remove_invalid = bool(data.get("remove_invalid", False))
+    summary = db_mod.check_gemini_keys_batch(key_ids=key_ids, remove_invalid=remove_invalid)
+    return jsonify({"success": True, **summary, "keys": db_mod.list_gemini_keys()})
+
+
+@app.route("/api/gemini_keys/<int:key_id>/check", methods=["POST"])
+def api_gemini_key_check_one(key_id):
+    db_mod = load_mod("db_store", "db_store.py")
+    data = request.json or {}
+    remove_invalid = bool(data.get("remove_invalid", False))
+    summary = db_mod.check_gemini_keys_batch(key_ids=[key_id], remove_invalid=remove_invalid)
+    if not summary.get("checked_count"):
+        return jsonify({"success": False, "error": "Không tìm thấy key."}), 404
+    return jsonify({
+        "success": True,
+        "result": (summary.get("results") or [{}])[0],
+        **summary,
+        "keys": db_mod.list_gemini_keys(),
+    })
+
+
+@app.route("/api/gemini_keys/delete_batch", methods=["POST"])
+def api_gemini_keys_delete_batch():
+    db_mod = load_mod("db_store", "db_store.py")
+    data = request.json or {}
+    failed_only = bool(data.get("failed_only", False))
+    key_ids = data.get("key_ids") or []
+    if failed_only:
+        deleted = db_mod.delete_error_gemini_keys(key_ids=key_ids or None)
+    else:
+        deleted = 0
+        for kid in key_ids:
+            try:
+                if db_mod.delete_gemini_key(int(kid)):
+                    deleted += 1
+            except Exception:
+                pass
+    return jsonify({"success": True, "deleted_count": deleted, "keys": db_mod.list_gemini_keys()})
 
 
 @app.route("/api/gemini_keys/<int:key_id>", methods=["PATCH", "DELETE"])

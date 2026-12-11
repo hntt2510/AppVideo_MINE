@@ -282,6 +282,156 @@ def delete_gemini_key(key_id: int, db_path: str = None) -> bool:
         return cur.rowcount > 0
 
 
+def check_gemini_key_live(api_key: str, *, timeout_ms: int = 12000) -> Dict:
+    """Kiểm tra trực tiếp 1 GEMINI_API_KEY có dùng được không (hỗ trợ mock google.genai.Client trong test)."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return {"ok": False, "status": "invalid", "fatal": True, "model": "", "error": "API key rỗng."}
+    try:
+        from google import genai
+    except Exception as exc:
+        return {"ok": False, "status": "transient", "fatal": False, "model": "", "error": f"Thiếu google-genai: {exc}"}
+
+    try:
+        client = genai.Client(api_key=clean_key, http_options={"timeout": int(timeout_ms)})
+    except TypeError:
+        client = genai.Client(api_key=clean_key)
+    except Exception as exc:
+        return {"ok": False, "status": "invalid", "fatal": True, "model": "", "error": str(exc)[:200]}
+
+    last_err = ""
+    for m in ("gemini-3.5-flash-lite", "gemini-3.5-flash"):
+        try:
+            res = client.models.generate_content(model=m, contents="OK")
+            _ = getattr(res, "text", None) or ""
+            return {"ok": True, "status": "ok", "fatal": False, "model": m, "error": ""}
+        except Exception as exc:
+            err_s = str(exc or "").strip()
+            low_e = err_s.lower()
+            last_err = err_s.splitlines()[0][:200] if err_s else repr(exc)
+            if "404" in err_s or "not_found" in low_e or "no longer available" in low_e:
+                continue
+            is_fatal = any(tok in low_e for tok in ("401", "403", "api_key_invalid", "api key not valid", "permission_denied"))
+            if is_fatal:
+                return {"ok": False, "status": "invalid", "fatal": True, "model": m, "error": last_err}
+            is_quota = any(tok in low_e for tok in ("429", "resource_exhausted", "quota"))
+            if is_quota:
+                return {"ok": False, "status": "quota", "fatal": False, "model": m, "error": last_err}
+            return {"ok": False, "status": "transient", "fatal": False, "model": m, "error": last_err}
+    return {"ok": False, "status": "transient", "fatal": False, "model": "", "error": last_err or "Không có model khả dụng."}
+
+
+def get_gemini_key_records(key_ids: Optional[List[int]] = None, db_path: str = None) -> List[Dict]:
+    """Lấy danh sách key đầy đủ (kèm raw api_key ở server-side) để phục vụ check/xóa hàng loạt."""
+    id_filter = {int(x) for x in (key_ids or []) if str(x).strip().isdigit()}
+    records: List[Dict] = []
+    sb_ok = False
+    if db_path is None:
+        client, ws = _sb_client()
+        if client is not None:
+            try:
+                rows = client.select(
+                    "studio_gemini_keys",
+                    {"workspace": f"eq.{ws}", "order": "id.asc"},
+                )
+                for r in rows:
+                    rid = int(r["id"])
+                    if id_filter and rid not in id_filter:
+                        continue
+                    records.append({
+                        "id": rid,
+                        "label": r.get("label") or f"Key #{rid}",
+                        "api_key": str(r.get("api_key") or ""),
+                        "masked_key": mask_key(r.get("api_key", "")),
+                        "is_active": bool(r.get("is_active", True)),
+                        "error_count": int(r.get("error_count") or 0),
+                        "last_error": r.get("last_error") or "",
+                    })
+                sb_ok = True
+            except Exception:
+                records = []
+    if not sb_ok:
+        with _get_conn(db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, label, api_key, is_active, error_count, last_error FROM gemini_keys ORDER BY id ASC"
+            ).fetchall()
+            for r in rows:
+                rid = int(r["id"])
+                if id_filter and rid not in id_filter:
+                    continue
+                records.append({
+                    "id": rid,
+                    "label": r["label"] or f"Key #{rid}",
+                    "api_key": str(r["api_key"] or ""),
+                    "masked_key": mask_key(r["api_key"] or ""),
+                    "is_active": bool(r["is_active"]),
+                    "error_count": int(r["error_count"] or 0),
+                    "last_error": r["last_error"] or "",
+                })
+    return records
+
+
+def check_gemini_keys_batch(
+    key_ids: Optional[List[int]] = None,
+    *,
+    remove_invalid: bool = False,
+    db_path: str = None,
+) -> Dict:
+    """Check 1, nhiều, hoặc toàn bộ Gemini key đang lưu; cập nhật trạng thái và tùy chọn xóa key lỗi nặng."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    targets = get_gemini_key_records(key_ids=key_ids, db_path=db_path)
+    if not targets:
+        return {"checked_count": 0, "ok_count": 0, "error_count": 0, "removed_count": 0, "results": []}
+
+    def _check_one(rec: Dict) -> Dict:
+        chk = check_gemini_key_live(rec["api_key"])
+        removed = False
+        if chk["ok"]:
+            report_key_success(rec["api_key"], db_path=db_path)
+        else:
+            if remove_invalid and chk.get("fatal"):
+                removed = delete_gemini_key(int(rec["id"]), db_path=db_path)
+            else:
+                report_key_error(rec["api_key"], chk.get("error") or chk.get("status") or "error", db_path=db_path)
+        return {
+            "id": rec["id"],
+            "masked_key": rec["masked_key"],
+            "ok": bool(chk["ok"]),
+            "status": chk["status"],
+            "fatal": bool(chk.get("fatal")),
+            "model": chk.get("model") or "",
+            "error": chk.get("error") or "",
+            "removed": removed,
+        }
+
+    max_w = min(4, len(targets))
+    if max_w > 1:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            results = list(ex.map(_check_one, targets))
+    else:
+        results = [_check_one(targets[0])]
+
+    return {
+        "checked_count": len(results),
+        "ok_count": sum(1 for r in results if r["ok"]),
+        "error_count": sum(1 for r in results if not r["ok"]),
+        "removed_count": sum(1 for r in results if r.get("removed")),
+        "results": results,
+    }
+
+
+def delete_error_gemini_keys(key_ids: Optional[List[int]] = None, db_path: str = None) -> int:
+    """Xóa các Gemini API key đang báo lỗi (hoặc theo danh sách key_ids đã chọn)."""
+    targets = get_gemini_key_records(key_ids=key_ids, db_path=db_path)
+    deleted = 0
+    for rec in targets:
+        if key_ids or int(rec.get("error_count") or 0) > 0 or bool(str(rec.get("last_error") or "").strip()):
+            if delete_gemini_key(int(rec["id"]), db_path=db_path):
+                deleted += 1
+    return deleted
+
+
 def get_active_gemini_keys(db_path: str = None) -> List[str]:
     """
     Trả về danh sách GEMINI_API_KEY đang hoạt động (ưu tiên key ít lỗi nhất trong DB).
