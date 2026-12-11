@@ -2325,13 +2325,80 @@ class CreatorReupStore:
                 conn.execute(
                     """
                     UPDATE creator_videos SET
-                        dedup_status = CASE WHEN matched_job_id = ? AND dedup_status = 'duplicate_in_queue' THEN 'new' ELSE dedup_status END,
-                        matched_job_id = CASE WHEN matched_job_id = ? AND dedup_status = 'duplicate_in_queue' THEN NULL ELSE matched_job_id END
+                        dedup_status = CASE
+                            WHEN dedup_status = 'duplicate_in_queue' AND (matched_job_id = ? OR matched_job_id IS NULL) THEN 'new'
+                            ELSE dedup_status
+                        END,
+                        matched_job_id = CASE
+                            WHEN dedup_status = 'duplicate_in_queue' AND (matched_job_id = ? OR matched_job_id IS NULL) THEN NULL
+                            ELSE matched_job_id
+                        END
                     WHERE video_key = ?
                     """,
                     (r["job_id"], r["job_id"], r["video_key"]),
                 )
             return len(rows)
+
+    def unlock_and_cancel_jobs_by_video_keys(
+        self,
+        video_keys: Optional[List[str]] = None,
+        *,
+        job_ids: Optional[List[str]] = None,
+        reason: str = "Đã hủy/xóa khỏi Hàng đợi Reup.",
+    ) -> Dict[str, Any]:
+        """Cancel queued/running creator_reup_jobs and reset dedup_status='new' when no completed job remains."""
+        clean_vks = [str(v).strip() for v in (video_keys or []) if str(v).strip()]
+        clean_jids = [str(j).strip() for j in (job_ids or []) if str(j).strip()]
+        if not clean_vks and not clean_jids:
+            return {"cancelled_jobs": 0, "unlocked_keys": []}
+
+        now = utc_now_iso()
+        cancelled_jobs = 0
+        unlocked_keys: List[str] = []
+        with self._lock, self._connect() as conn:
+            resolved_vks = list(clean_vks)
+            if clean_jids:
+                ph_j = ",".join("?" for _ in clean_jids)
+                for r in conn.execute(
+                    f"SELECT video_key FROM creator_reup_jobs WHERE job_id IN ({ph_j})",
+                    tuple(clean_jids),
+                ).fetchall():
+                    if r["video_key"] and r["video_key"] not in resolved_vks:
+                        resolved_vks.append(r["video_key"])
+
+            if resolved_vks:
+                ph_v = ",".join("?" for _ in resolved_vks)
+                cur = conn.execute(
+                    f"""
+                    UPDATE creator_reup_jobs SET
+                        status = 'cancelled',
+                        error_message = ?,
+                        updated_at = ?
+                    WHERE video_key IN ({ph_v}) AND status IN ('queued', 'running')
+                    """,
+                    (reason, now, *resolved_vks),
+                )
+                cancelled_jobs = int(cur.rowcount or 0)
+
+                for vk in resolved_vks:
+                    done_row = conn.execute(
+                        "SELECT job_id FROM creator_reup_jobs WHERE video_key = ? AND status = 'completed' LIMIT 1",
+                        (vk,),
+                    ).fetchone()
+                    if done_row is not None:
+                        continue
+                    vcur = conn.execute(
+                        """
+                        UPDATE creator_videos SET
+                            dedup_status = 'new',
+                            matched_job_id = NULL
+                        WHERE video_key = ? AND dedup_status = 'duplicate_in_queue'
+                        """,
+                        (vk,),
+                    )
+                    if (vcur.rowcount or 0) > 0:
+                        unlocked_keys.append(vk)
+        return {"cancelled_jobs": cancelled_jobs, "unlocked_keys": unlocked_keys}
 
     def recover_interrupted_jobs(
         self,

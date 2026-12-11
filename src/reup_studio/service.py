@@ -54,7 +54,7 @@ def cancel_job(job_id: str, *, work_root: Optional[str] = None) -> Optional[Dict
     job = job_store.get_job(job_id, work_root=work_root)
     if not job:
         return None
-    if job.get("status") in ("queued",):
+    if str(job.get("status") or "").strip().lower() in ("queued", "preparing", "rendering"):
         return job_store.update_job(
             job_id,
             {"status": "cancelled", "step": "cancelled", "message": "Đã hủy chờ trong hàng đợi."},
@@ -1102,19 +1102,24 @@ def bulk_delete_jobs(
     *,
     work_root: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Cancel queued jobs if needed and delete selected Reup jobs cleanly."""
+    """Cancel queued/running jobs if needed, delete selected Reup jobs, and report unlockable creator keys."""
     deleted_ids: List[str] = []
     not_found_ids: List[str] = []
+    unlock_video_keys: List[str] = []
 
     for jid in _dedupe_ids(job_ids):
         job = job_store.get_job(jid, work_root=work_root)
         if not job:
             not_found_ids.append(jid)
             continue
-        if str(job.get("status") or "").strip().lower() == "queued":
+        st = str(job.get("status") or "").strip().lower()
+        cvk = str(job.get("creator_video_key") or "").strip()
+        if st in ("queued", "preparing", "rendering"):
             cancel_job(jid, work_root=work_root)
         if job_store.delete_job(jid, work_root=work_root):
             deleted_ids.append(jid)
+            if cvk and st != "done" and cvk not in unlock_video_keys:
+                unlock_video_keys.append(cvk)
         else:
             not_found_ids.append(jid)
 
@@ -1123,6 +1128,7 @@ def bulk_delete_jobs(
         "deleted_ids": deleted_ids,
         "deleted_count": len(deleted_ids),
         "not_found_ids": not_found_ids,
+        "unlock_video_keys": unlock_video_keys,
     }
 
 
@@ -1391,19 +1397,24 @@ def bulk_delete_jobs(
     *,
     work_root: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Cancel queued jobs if needed and delete selected Reup jobs cleanly."""
+    """Cancel queued/running jobs if needed, delete selected Reup jobs, and report unlockable creator keys."""
     deleted_ids: List[str] = []
     not_found_ids: List[str] = []
+    unlock_video_keys: List[str] = []
 
     for jid in _dedupe_ids(job_ids):
         job = job_store.get_job(jid, work_root=work_root)
         if not job:
             not_found_ids.append(jid)
             continue
-        if str(job.get("status") or "").strip().lower() == "queued":
+        st = str(job.get("status") or "").strip().lower()
+        cvk = str(job.get("creator_video_key") or "").strip()
+        if st in ("queued", "preparing", "rendering"):
             cancel_job(jid, work_root=work_root)
         if job_store.delete_job(jid, work_root=work_root):
             deleted_ids.append(jid)
+            if cvk and st != "done" and cvk not in unlock_video_keys:
+                unlock_video_keys.append(cvk)
         else:
             not_found_ids.append(jid)
 
@@ -1412,6 +1423,7 @@ def bulk_delete_jobs(
         "deleted_ids": deleted_ids,
         "deleted_count": len(deleted_ids),
         "not_found_ids": not_found_ids,
+        "unlock_video_keys": unlock_video_keys,
     }
 
 

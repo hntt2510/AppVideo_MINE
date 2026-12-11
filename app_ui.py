@@ -16090,7 +16090,7 @@ HTML_TEMPLATE = """
                 this.selectedReupJob = null;
               }
               this.selectedReupJobIds = (this.selectedReupJobIds || []).filter(id => !delSet.has(id));
-              await this.loadReupJobs();
+              await Promise.all([this.loadReupJobs(), this.loadCreatorCrawlerAll()]);
               this.notify(`🗑️ Đã xóa ${data.deleted_count || 0} Job khỏi hàng đợi!`, 'success');
             } else {
               this.notify('❌ ' + (data.error || 'Lỗi xóa hàng loạt'), 'error');
@@ -16172,7 +16172,7 @@ HTML_TEMPLATE = """
           if (data.success) {
             this.selectedReupJobIds = (this.selectedReupJobIds || []).filter(id => id !== jobId);
             if (this.selectedReupJob && this.selectedReupJob.job_id === jobId) this.selectedReupJob = null;
-            await this.loadReupJobs();
+            await Promise.all([this.loadReupJobs(), this.loadCreatorCrawlerAll()]);
           }
         },
         async copySelectedReupLogs() {
@@ -19196,23 +19196,57 @@ def api_reup_jobs_bulk_retry():
 
 @app.route("/api/reup/jobs/bulk_delete", methods=["POST"])
 def api_reup_jobs_bulk_delete():
-    """Xóa hàng loạt Job Reup đã chọn khỏi hàng đợi."""
+    """Xóa hàng loạt Job Reup đã chọn khỏi hàng đợi và mở lại dedup cho các video chưa hoàn thành."""
     import reup_studio
 
     body = request.get_json(silent=True) or {}
     job_ids = [str(x).strip() for x in (body.get("job_ids") or []) if str(x).strip()]
     if not job_ids:
         return jsonify({"success": False, "error": "Chưa chọn Job nào để xóa."}), 400
+    for jid in job_ids:
+        _creator_reup_cancelled_jobs.add(jid)
     res = reup_studio.bulk_delete_jobs(job_ids)
+    unlock_vks = list(res.get("unlock_video_keys") or [])
+    deleted_cr_ids = [
+        jid[len("reup_"):] for jid in (res.get("deleted_ids") or [])
+        if str(jid).startswith("reup_crjob_")
+    ]
+    if unlock_vks or deleted_cr_ids:
+        try:
+            st = get_creator_reup_runtime()["store"]
+            st.unlock_and_cancel_jobs_by_video_keys(
+                unlock_vks,
+                job_ids=deleted_cr_ids,
+                reason="Đã xóa Job khỏi Hàng đợi Reup.",
+            )
+        except Exception:
+            pass
     return jsonify({"success": True, **res})
 
 
 @app.route("/api/reup/jobs/<job_id>", methods=["GET", "DELETE"])
 def api_reup_job_detail(job_id: str):
-    """Xem chi tiết hoặc xóa 1 Job Reup Studio."""
+    """Xem chi tiết hoặc xóa 1 Job Reup Studio (tự mở lại dedup nếu Job chưa hoàn thành)."""
     import reup_studio
     if request.method == "DELETE":
+        existing = reup_studio.get_job(job_id)
+        _creator_reup_cancelled_jobs.add(job_id)
+        if existing and str(existing.get("status") or "").strip().lower() in ("queued", "preparing", "rendering"):
+            reup_studio.cancel_job(job_id)
         ok = reup_studio.delete_job(job_id)
+        if ok and existing and str(existing.get("status") or "").strip().lower() != "done":
+            c_vk = str(existing.get("creator_video_key") or "").strip()
+            cr_id = job_id[len("reup_"):] if str(job_id).startswith("reup_crjob_") else ""
+            if c_vk or cr_id:
+                try:
+                    st = get_creator_reup_runtime()["store"]
+                    st.unlock_and_cancel_jobs_by_video_keys(
+                        [c_vk] if c_vk else [],
+                        job_ids=[cr_id] if cr_id else [],
+                        reason="Đã xóa Job khỏi Hàng đợi Reup.",
+                    )
+                except Exception:
+                    pass
         return jsonify({"success": ok})
     job = reup_studio.get_job(job_id)
     if not job:
@@ -19957,12 +19991,15 @@ def api_reup_job_cancel(job_id: str):
         return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
     _creator_reup_cancelled_jobs.add(job_id)
     c_vk = str(job.get("creator_video_key") or "").strip()
-    if c_vk:
+    cr_id = job_id[len("reup_"):] if str(job_id).startswith("reup_crjob_") else ""
+    if c_vk or cr_id:
         try:
             st = get_creator_reup_runtime()["store"]
-            active = [r["job_id"] for r in st.list_reup_jobs(limit=100) if r.get("video_key") == c_vk and r.get("status") in ("queued", "running")]
-            if active:
-                st.cancel_unfinished_jobs(active, status="cancelled", reason="Đã hủy từ Hàng đợi Reup.")
+            st.unlock_and_cancel_jobs_by_video_keys(
+                [c_vk] if c_vk else [],
+                job_ids=[cr_id] if cr_id else [],
+                reason="Đã hủy từ Hàng đợi Reup.",
+            )
         except Exception:
             pass
     return jsonify({"success": True, "job": job})

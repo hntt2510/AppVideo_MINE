@@ -15495,7 +15495,7 @@
                 this.selectedReupJob = null;
               }
               this.selectedReupJobIds = (this.selectedReupJobIds || []).filter(id => !delSet.has(id));
-              await this.loadReupJobs();
+              await Promise.all([this.loadReupJobs(), this.loadCreatorCrawlerAll()]);
               this.notify(`🗑️ Đã xóa ${data.deleted_count || 0} Job khỏi hàng đợi!`, 'success');
             } else {
               this.notify('❌ ' + (data.error || 'Lỗi xóa hàng loạt'), 'error');
@@ -15577,7 +15577,7 @@
           if (data.success) {
             this.selectedReupJobIds = (this.selectedReupJobIds || []).filter(id => id !== jobId);
             if (this.selectedReupJob && this.selectedReupJob.job_id === jobId) this.selectedReupJob = null;
-            await this.loadReupJobs();
+            await Promise.all([this.loadReupJobs(), this.loadCreatorCrawlerAll()]);
           }
         },
         async copySelectedReupLogs() {
