@@ -31,7 +31,7 @@ def test_reup_v5_settings_defaults_and_clamping(tmp_path):
     cfg_path = tmp_path / "reup_settings.json"
     d = reup_settings.load_reup_settings(cfg_path)
     assert d["subtitle_cover_mode"] == "frosted_white"
-    assert d["mask_frost_opacity"] == 0.38
+    assert d["mask_frost_opacity"] == 0.22
     assert d["mask_blur_strength"] == 18
     assert d["video_title_mode"] == "off"
     assert d["subtitle_position_mode"] == "auto_by_aspect"

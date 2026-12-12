@@ -39,22 +39,22 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "auto_detect_sub_box": True,
     "subtitle_cover_mode": "frosted_white",  # frosted_white | feathered_blur | blur_band | solid_box | none
     "mask_blur_strength": 18,
-    "mask_feather_px": 32,
-    "mask_frost_opacity": 0.38,
+    "mask_feather_px": 16,
+    "mask_frost_opacity": 0.22,
     "mask_x_percent": 0.04,
     "mask_width_percent": 0.92,
-    "mask_y_percent": 0.72,
-    "mask_height_percent": 0.10,
-    "mask_max_height_percent": 0.115,
+    "mask_y_percent": 0.76,
+    "mask_height_percent": 0.08,
+    "mask_max_height_percent": 0.09,
     "mask_bg_opacity": 0.75,
     "manual_mask_boxes": [],  # Per-profile saved manual boxes
     "auto_sync_manual_mask_to_settings": True,
     "subtitles_enabled": True,
     "subtitle_display_mode": "progressive_1line",  # progressive_1line | karaoke_1line | static_1line | kinetic_2line
-    "subtitle_max_chars_per_line": 30,
+    "subtitle_max_chars_per_line": 28,
     "subtitle_position_mode": "auto_by_aspect",  # auto_by_aspect | at_old_sub | below_video
     "subtitle_y_percent": 0.76,
-    "subtitle_font_size": 58,
+    "subtitle_font_size": 44,
     "subtitle_color": "#FFFFFF",
     "subtitle_outline_color": "#000000",
     "video_title_mode": "off",  # off | first_3s | always
@@ -134,11 +134,11 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     merged["mask_width_percent"] = max(0.08, min(float(merged.get("mask_width_percent") or 0.92), 1.0 - merged["mask_x_percent"]))
     merged["mask_y_percent"] = max(0.0, min(float(merged["mask_y_percent"]), 0.92))
     merged["mask_height_percent"] = max(0.04, min(float(merged["mask_height_percent"]), 0.45))
-    merged["mask_max_height_percent"] = max(0.07, min(float(merged.get("mask_max_height_percent") or 0.115), 0.24))
+    merged["mask_max_height_percent"] = max(0.05, min(float(merged.get("mask_max_height_percent") or 0.09), 0.24))
     merged["mask_bg_opacity"] = max(0.0, min(float(merged["mask_bg_opacity"]), 1.0))
-    merged["mask_frost_opacity"] = max(0.10, min(float(merged.get("mask_frost_opacity") or 0.38), 0.70))
+    merged["mask_frost_opacity"] = max(0.10, min(float(merged.get("mask_frost_opacity") or 0.22), 0.70))
     merged["mask_blur_strength"] = max(4, min(int(merged.get("mask_blur_strength") or 18), 35))
-    merged["mask_feather_px"] = max(6, min(int(merged.get("mask_feather_px") or 32), 96))
+    merged["mask_feather_px"] = max(6, min(int(merged.get("mask_feather_px") or 16), 96))
     if merged.get("subtitle_cover_mode") not in ("frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
         merged["subtitle_cover_mode"] = "frosted_white"
     merged["subtitle_y_percent"] = max(0.05, min(float(merged["subtitle_y_percent"]), 0.95))

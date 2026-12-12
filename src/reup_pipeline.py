@@ -2830,6 +2830,7 @@ def compute_effective_subtitle_layout(
     mask_x_percent: float = 0.04,
     mask_width_percent: float = 0.92,
     mirror_video: bool = False,
+    subtitle_font_size: int = 44,
 ) -> Dict[str, Any]:
     """Compute final ASS `subtitle_y_percent`, `margin_l`, `margin_r` on the output canvas.
 
@@ -2884,7 +2885,8 @@ def compute_effective_subtitle_layout(
             mask_width_percent=float(target_box.get("width_percent") if target_box.get("width_percent") is not None else mask_width_percent),
             mirror_video=mirror_video,
         )
-        eff_y = max(0.08, min(0.94, (by + bh * 0.68) / float(out_h)))
+        font_px = max(24, min(int(subtitle_font_size or 44), 90))
+        eff_y = max(0.08, min(0.94, (by + bh * 0.50 + font_px * 0.40) / float(out_h)))
         # Keep subtitles balanced & centered; only hug mask edges when mask is centered & >= 55% wide
         is_centered_wide = bw >= (out_w * 0.55) and abs((bx + bw / 2.0) - (out_w / 2.0)) <= (out_w * 0.14)
         if is_centered_wide:
@@ -2913,19 +2915,19 @@ def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, o
 
     w = max(32, int(width))
     h = max(32, int(height))
-    pad_x = max(6, min(int(feather_px or 28), w // 4))
-    pad_y = max(6, min(int(round((feather_px or 28) * 0.72)), h // 3))
-    # Keep a solid opaque center (>=45% width/height) so underlying text is 100% hidden
-    if (w - 2 * pad_x) < int(w * 0.45):
-        pad_x = max(4, int(w * 0.22))
-    if (h - 2 * pad_y) < int(h * 0.45):
-        pad_y = max(4, int(h * 0.22))
+    pad_x = max(4, min(int(round((feather_px or 16) * 0.45)), w // 5))
+    pad_y = max(2, min(int(round((feather_px or 16) * 0.25)), h // 6))
+    # Keep a solid opaque center (>=55% width/height) so underlying text is 100% hidden
+    if (w - 2 * pad_x) < int(w * 0.55):
+        pad_x = max(3, int(w * 0.18))
+    if (h - 2 * pad_y) < int(h * 0.55):
+        pad_y = max(2, int(h * 0.16))
 
     mask = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(mask)
-    rad = max(8, min(pad_x, pad_y, 28))
+    rad = max(5, min(pad_x, max(4, pad_y * 2), 18))
     draw.rounded_rectangle([pad_x, pad_y, max(pad_x + 4, w - pad_x - 1), max(pad_y + 4, h - pad_y - 1)], radius=rad, fill=255)
-    blur_r = max(3.5, min(float(max(pad_x, pad_y)) * 0.55, 22.0))
+    blur_r = max(2.5, min(float(max(pad_x, pad_y * 2)) * 0.45, 7.5))
     mask = mask.filter(ImageFilter.GaussianBlur(radius=blur_r))
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     mask.save(out_path, format="PNG")
@@ -3008,11 +3010,11 @@ def render_reup_video(
     anti_reup_saturation: float = 1.07,
     subtitle_cover_mode: str = "frosted_white",
     mask_y_percent: float = 0.76,
-    mask_height_percent: float = 0.18,
+    mask_height_percent: float = 0.08,
     mask_bg_opacity: float = 0.75,
     mask_blur_strength: int = 18,
-    mask_feather_px: int = 32,
-    mask_frost_opacity: float = 0.38,
+    mask_feather_px: int = 16,
+    mask_frost_opacity: float = 0.22,
     mask_boxes: Optional[List[Dict]] = None,
     zoom_percent: int = 102,
     meme_inserts: Optional[List[Dict]] = None,
@@ -3135,7 +3137,7 @@ def render_reup_video(
         elif cover_mode in ("frosted_white", "feathered_blur"):
             n_boxes = len(raw_boxes)
             blur_strength = max(4, min(int(mask_blur_strength or 18), 35))
-            feather_px = max(6, min(int(mask_feather_px or 32), 96))
+            feather_px = max(6, min(int(mask_feather_px or 16), 96))
             sigma = max(5.5, min(28.0, blur_strength * (0.85 if cover_mode == "frosted_white" else 0.72)))
             low_h = max(320, int(round(out_h / 4)))
 
@@ -3143,7 +3145,7 @@ def render_reup_video(
             blur_out_lbl = "[fb_0]" if n_boxes == 1 else "[full_blur_src]"
             blur_chain = f"[cur_for_blur]scale=270:{low_h},gblur=sigma={sigma:.1f},scale={out_w}:{out_h}:flags=bicubic"
             if cover_mode == "frosted_white":
-                frost_op = max(0.10, min(float(mask_frost_opacity or 0.38), 0.70))
+                frost_op = max(0.10, min(float(mask_frost_opacity or 0.22), 0.70))
                 keep = max(0.20, 1.0 - frost_op)
                 add_w = min(230.0, 255.0 * frost_op)
                 sat_keep = max(0.25, 1.0 - frost_op * 1.1)
@@ -3160,8 +3162,8 @@ def render_reup_video(
             os.makedirs(mask_dir, exist_ok=True)
             resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], int, int, int, int]] = []
             size_counts: Dict[Tuple[int, int], int] = {}
-            exp_x_pad = min(feather_px, 28)
-            exp_y_pad = min(max(6, feather_px // 3), 12)
+            exp_x_pad = max(8, min(feather_px, 22))
+            exp_y_pad = max(6, min(int(round(feather_px * 0.62)), 14))
             for box in raw_boxes:
                 bx, by, bw, bh = _compute_subtitle_mask_rect(
                     src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
@@ -3724,9 +3726,9 @@ def run_reup_pipeline(
                 ocr_engine=str(cfg.get("ocr_engine") or "auto"),
                 ffmpeg_exe=get_ffmpeg_exe(),
                 segments=enriched_segs,
-                tracking_mode=str(cfg.get("ocr_tracking_mode") or "dynamic_sub_only"),
+                tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                 ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
-                max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
+                max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
             )
             detected_band = det
             if det.get("detected"):
@@ -3775,11 +3777,12 @@ def run_reup_pipeline(
         subtitle_position_mode=str(cfg.get("subtitle_position_mode") or "auto_by_aspect"),
         subtitle_y_percent=float(cfg.get("subtitle_y_percent", 0.76)),
         mask_boxes=layout_boxes,
-        mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
-        mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
+        mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
+        mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
         mask_x_percent=float(cfg.get("mask_x_percent", 0.04)),
         mask_width_percent=float(cfg.get("mask_width_percent", 0.92)),
         mirror_video=mirror_video,
+        subtitle_font_size=int(cfg.get("subtitle_font_size", 44)),
     )
     ass_path = os.path.join(work_dir, "reup_subs.ass")
     write_reup_ass_subtitles(
@@ -3788,7 +3791,7 @@ def run_reup_pipeline(
         video_title=script_data.get("video_title", ""),
         subtitles_enabled=bool(cfg.get("subtitles_enabled", True)),
         subtitle_y_percent=float(sub_layout["subtitle_y_percent"]),
-        subtitle_font_size=int(cfg.get("subtitle_font_size", 58)),
+        subtitle_font_size=int(cfg.get("subtitle_font_size", 44)),
         subtitle_color=str(cfg.get("subtitle_color", "#FFFFFF")),
         subtitle_outline_color=str(cfg.get("subtitle_outline_color", "#000000")),
         play_res_y=out_h,
@@ -3845,12 +3848,12 @@ def run_reup_pipeline(
         anti_reup_contrast=float(cfg.get("anti_reup_contrast", 1.04)),
         anti_reup_saturation=float(cfg.get("anti_reup_saturation", 1.07)),
         subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
-        mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
-        mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
+        mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
+        mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
         mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
         mask_blur_strength=int(cfg.get("mask_blur_strength", 18)),
-        mask_feather_px=int(cfg.get("mask_feather_px", 32)),
-        mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.38)),
+        mask_feather_px=int(cfg.get("mask_feather_px", 16)),
+        mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.22)),
         mask_boxes=scaled_render_boxes,
         zoom_percent=int(cfg.get("zoom_percent", 102)),
         meme_inserts=meme_inserts,

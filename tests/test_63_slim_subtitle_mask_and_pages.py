@@ -1,0 +1,99 @@
+"""
+TEST MODULE 63: SLIM SUBTITLE BLUR MASK, STACK COLLAPSE & IMAGE-3 DEFAULTS
+=========================================================================
+Kiểm tra:
+  - Mặc định slim (mask_height_percent=0.08, mask_max_height_percent=0.09, feather=16, frost=0.22, font=44)
+  - _create_feathered_alpha_mask_png giữ lõi đục >= 245 ở giữa để không lộ mép chữ gốc
+  - static_sub_only tự gộp/chọn 1 dải bottom_sub gọn thay vì chồng 2 hộp che dày cộp
+  - compute_effective_subtitle_layout căn chữ Việt vào giữa khung che mỏng
+"""
+
+import os
+import sys
+from pathlib import Path
+from PIL import Image
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import reup_pipeline
+import reup_settings
+from reup_studio import subtitle_detector
+
+
+def test_slim_reup_defaults(tmp_path):
+    cfg = reup_settings.load_reup_settings(tmp_path / "missing.json")
+    assert cfg["mask_height_percent"] == 0.08
+    assert cfg["mask_max_height_percent"] == 0.09
+    assert cfg["mask_feather_px"] == 16
+    assert cfg["mask_frost_opacity"] == 0.22
+    assert cfg["subtitle_font_size"] == 44
+    assert cfg["subtitle_max_chars_per_line"] == 28
+    assert cfg["ocr_tracking_mode"] == "static_sub_only"
+
+
+def test_feathered_mask_png_keeps_solid_core_over_text_band(tmp_path):
+    # Simulating a slim text box bh=100px with feather_px=16 -> exp_y_pad=10 -> eh=120px
+    exp_y = max(6, min(int(round(16 * 0.62)), 14))
+    ew, eh = 920, 100 + 2 * exp_y
+    out_png = str(tmp_path / "mask.png")
+    reup_pipeline._create_feathered_alpha_mask_png(ew, eh, 16, out_png)
+    im = Image.open(out_png).convert("L")
+    px = im.load()
+    # Full text band [exp_y .. eh - exp_y] must remain opaque (>= 235) so Chinese glyphs never peek out
+    assert px[ew // 2, eh // 2] >= 250
+    assert px[ew // 2, exp_y] >= 235
+    assert px[ew // 2, eh - exp_y - 1] >= 235
+
+
+def test_static_sub_only_collapses_stacked_bottom_boxes(tmp_path, monkeypatch):
+    fr = tmp_path / "frame_0.jpg"
+    Image.new("RGB", (540, 960), (20, 20, 20)).save(fr)
+    monkeypatch.setattr(subtitle_detector, "_extract_sample_frames", lambda *a, **k: [fr])
+    monkeypatch.setattr(subtitle_detector, "_annotate_single_frame", lambda src, dst: fr)
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_detect_with_gemini_vision",
+        lambda *a, **k: {
+            "detected": True,
+            "source": "gemini_vision_ocr",
+            "mask_boxes": [
+                {"x_percent": 0.08, "y_percent": 0.69, "width_percent": 0.84, "height_percent": 0.09, "region": "bottom_sub", "confidence": 0.90},
+                {"x_percent": 0.08, "y_percent": 0.77, "width_percent": 0.84, "height_percent": 0.09, "region": "bottom_sub", "confidence": 0.96},
+            ],
+        },
+    )
+
+    det = subtitle_detector.detect_subtitle_band(
+        str(fr),
+        str(tmp_path),
+        ffmpeg_exe="ffmpeg",
+        tracking_mode="static_sub_only",
+        use_gemini=True,
+        use_easyocr=False,
+        max_sub_height_percent=0.09,
+    )
+    assert det["detected"] is True
+    assert len(det["mask_boxes"]) == 1
+    assert det["mask_boxes"][0]["height_percent"] <= 0.09
+
+
+def test_subtitle_layout_centers_text_inside_slim_mask():
+    lay = reup_pipeline.compute_effective_subtitle_layout(
+        1080,
+        1920,
+        1080,
+        1920,
+        frame_mode="blur_bg",
+        subtitle_position_mode="at_old_sub",
+        mask_y_percent=0.76,
+        mask_height_percent=0.08,
+        subtitle_font_size=44,
+    )
+    assert lay["mode"] == "at_old_sub"
+    # Vertical center of box [0.76 .. 0.84] is 0.80 -> baseline sits tightly around ~0.81
+    assert 0.78 <= lay["subtitle_y_percent"] <= 0.835

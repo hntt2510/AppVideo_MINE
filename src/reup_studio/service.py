@@ -379,7 +379,7 @@ def detect_job_ocr(
         segments=job.get("segments") or None,
         tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
         ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
-        max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
+        max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
     )
     snap = dict(job.get("settings_snapshot") or cfg)
     snap["mask_mode"] = "auto_ocr"
@@ -512,7 +512,7 @@ def run_prepare_stage(
                     segments=segs,
                     tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                     ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
-                    max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
+                    max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
                 )
                 if detected_band.get("detected") and detected_band.get("mask_y_percent") is not None:
                     cfg["mask_y_percent"] = float(detected_band["mask_y_percent"])
@@ -715,7 +715,7 @@ def run_render_stage(
                         segments=enriched_segs,
                         tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                         ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
-                        max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.115)),
+                        max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
                     )
                     if det_r.get("detected"):
                         dyn_tracks = list(det_r.get("dynamic_mask_tracks") or [])
@@ -744,7 +744,7 @@ def run_render_stage(
         crop_ratio = 1.0 / (zoom_val / 100.0) if (anti_reup_flag or zoom_val > 100) else 1.0
         eff_sub_pos_mode = str(job.get("subtitle_position_mode") or cfg.get("subtitle_position_mode") or "auto_by_aspect")
         eff_sub_y = float(job.get("subtitle_y_percent") if job.get("subtitle_y_percent") is not None else cfg.get("subtitle_y_percent", 0.76))
-        eff_sub_fs = int(job.get("subtitle_font_size") if job.get("subtitle_font_size") is not None else cfg.get("subtitle_font_size", 58))
+        eff_sub_fs = int(job.get("subtitle_font_size") if job.get("subtitle_font_size") is not None else cfg.get("subtitle_font_size", 44))
         sub_layout = reup_pipeline.compute_effective_subtitle_layout(
             src_w,
             src_h,
@@ -755,11 +755,12 @@ def run_render_stage(
             subtitle_position_mode=eff_sub_pos_mode,
             subtitle_y_percent=eff_sub_y,
             mask_boxes=layout_boxes,
-            mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
-            mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
+            mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
+            mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
             mask_x_percent=float(cfg.get("mask_x_percent", 0.04)),
             mask_width_percent=float(cfg.get("mask_width_percent", 0.92)),
             mirror_video=bool(cfg.get("mirror_video", False)),
+            subtitle_font_size=eff_sub_fs,
         )
 
         ass_path = os.path.join(work_dir, "reup_subs.ass")
@@ -827,12 +828,12 @@ def run_render_stage(
             anti_reup_contrast=float(cfg.get("anti_reup_contrast", 1.04)),
             anti_reup_saturation=float(cfg.get("anti_reup_saturation", 1.07)),
             subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
-            mask_y_percent=float(cfg.get("mask_y_percent", 0.72)),
-            mask_height_percent=float(cfg.get("mask_height_percent", 0.14)),
+            mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
+            mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
             mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
             mask_blur_strength=int(cfg.get("mask_blur_strength", 18)),
-            mask_feather_px=int(cfg.get("mask_feather_px", 32)),
-            mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.38)),
+            mask_feather_px=int(cfg.get("mask_feather_px", 16)),
+            mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.22)),
             mask_boxes=scaled_render_boxes,
             zoom_percent=int(cfg.get("zoom_percent", 102)),
             meme_inserts=meme_inserts,

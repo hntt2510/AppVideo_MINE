@@ -1540,8 +1540,8 @@
                 <input v-model.number="reupSettings.mask_frost_opacity" type="number" step="0.02" min="0.10" max="0.70" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
               <div>
-                <label class="block opacity-70 mb-1" title="Giới hạn chiều cao tối đa dải OCR để chỉ che gọn 1 dòng sub Trung">Cao tối đa OCR (0.07 - 0.22)</label>
-                <input v-model.number="reupSettings.mask_max_height_percent" type="number" step="0.005" min="0.07" max="0.22" class="w-full glass-input rounded-lg px-2.5 py-1.5">
+                <label class="block opacity-70 mb-1" title="Giới hạn chiều cao tối đa dải OCR để chỉ che gọn 1 dòng sub Trung">Cao tối đa OCR (0.05 - 0.22)</label>
+                <input v-model.number="reupSettings.mask_max_height_percent" type="number" step="0.005" min="0.05" max="0.22" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
               <div>
                 <label class="block opacity-70 mb-1">Kiểu hiển thị Sub Việt</label>
@@ -8958,22 +8958,22 @@
             auto_detect_sub_box: true,
             subtitle_cover_mode: 'frosted_white',
             mask_blur_strength: 18,
-            mask_feather_px: 32,
-            mask_frost_opacity: 0.38,
+            mask_feather_px: 16,
+            mask_frost_opacity: 0.22,
             mask_x_percent: 0.04,
             mask_width_percent: 0.92,
-            mask_y_percent: 0.72,
-            mask_height_percent: 0.10,
-            mask_max_height_percent: 0.115,
+            mask_y_percent: 0.76,
+            mask_height_percent: 0.08,
+            mask_max_height_percent: 0.09,
             mask_bg_opacity: 0.75,
             manual_mask_boxes: [],
             auto_sync_manual_mask_to_settings: true,
             subtitles_enabled: true,
             subtitle_display_mode: 'progressive_1line',
-            subtitle_max_chars_per_line: 30,
+            subtitle_max_chars_per_line: 28,
             subtitle_position_mode: 'auto_by_aspect',
             subtitle_y_percent: 0.76,
-            subtitle_font_size: 58,
+            subtitle_font_size: 44,
             video_title_mode: 'off',
             cover_style: 'yellow_pill',
             cover_label_position: 'upper',

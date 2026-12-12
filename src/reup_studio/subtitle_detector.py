@@ -155,11 +155,11 @@ def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if h <= 0.015 or h > 0.55 or w <= 0.04 or y < 0.0 or y >= 0.98:
         return None
 
-    # Tight padding so 1-line subtitle cover never bloats onto the main video subject
-    x_pad = max(0.0, x - 0.03)
-    y_pad = max(0.0, y - 0.012)
-    w_pad = min(1.0 - x_pad, w + 0.06)
-    h_pad = min(1.0 - y_pad, max(0.068, min(0.36, h + 0.024)))
+    # Tight padding so 1-line subtitle cover hugs the glyph box without bloating onto the video
+    x_pad = max(0.0, x - 0.02)
+    y_pad = max(0.0, y - 0.008)
+    w_pad = min(1.0 - x_pad, w + 0.04)
+    h_pad = min(1.0 - y_pad, max(0.052, min(0.32, h + 0.016)))
     yc = y_pad + h_pad / 2.0
     default_region = "top_title" if yc < 0.34 else ("mid_text" if yc < 0.56 else "bottom_sub")
     return {
@@ -448,7 +448,7 @@ def _detect_with_opencv_heuristic(frames: List[Path], crop_bottom_ratio: float =
     y1 = max(0, min(b[1] for b in filtered) - int(frame_h * 0.012))
     y2 = min(frame_h, max(b[3] for b in filtered) + int(frame_h * 0.015))
     y_pct = round(max(0.45, min(0.90, y1 / float(frame_h))), 3)
-    h_pct = round(max(0.06, min(0.32, (y2 - y1) / float(frame_h))), 3)
+    h_pct = round(max(0.055, min(0.24, (y2 - y1) / float(frame_h))), 3)
     conf = round(min(1.0, len(filtered) / max(3.0, float(len(frames)))), 2)
     return {
         "detected": True,
@@ -535,9 +535,9 @@ def _detect_with_pillow_heuristic(frames: List[Path], crop_bottom_ratio: float =
     while b_bot < 96 and row_scores[b_bot + 1] >= thresh:
         b_bot += 1
 
-    y_pct = round(max(0.50, min(0.84, (b_top / float(bins)) - 0.06)), 3)
-    y_end = min(0.97, ((b_bot + 1) / float(bins)) + 0.03)
-    h_pct = round(max(0.16, min(0.35, y_end - y_pct)), 3)
+    y_pct = round(max(0.50, min(0.84, (b_top / float(bins)) - 0.035)), 3)
+    y_end = min(0.97, ((b_bot + 1) / float(bins)) + 0.025)
+    h_pct = round(max(0.08, min(0.24, y_end - y_pct)), 3)
     conf = round(min(0.95, max(0.35, peak_val * 2.5)), 2)
     return {
         "detected": True,
@@ -821,7 +821,7 @@ def detect_subtitle_band(
     segments: Optional[List[Dict[str, Any]]] = None,
     tracking_mode: str = "auto",
     ignore_watermarks: bool = True,
-    max_sub_height_percent: float = 0.115,
+    max_sub_height_percent: float = 0.09,
 ) -> Dict[str, Any]:
     """Detect text/subtitle regions and optionally track dynamic subtitles over time."""
     if not video_path or not os.path.exists(video_path):
@@ -947,9 +947,9 @@ def detect_subtitle_band(
             use_easyocr=use_easyocr,
         )
 
-    # Summary boxes: clamp slim 1-line subtitle height [0.072 .. max_sub_height_percent] (trim from top so bottom sub stays covered)
-    max_h = max(0.075, min(0.24, float(max_sub_height_percent or 0.115)))
-    min_h = 0.072
+    # Summary boxes: clamp slim 1-line subtitle height [0.055 .. max_sub_height_percent] (trim from top so bottom sub stays covered)
+    max_h = max(0.055, min(0.22, float(max_sub_height_percent or 0.09)))
+    min_h = 0.055
 
     def _clamp_sub_box_height(box_in: Dict[str, Any]) -> Dict[str, Any]:
         nb = dict(box_in)
@@ -971,6 +971,24 @@ def detect_subtitle_band(
 
     summary_boxes = [_clamp_sub_box_height(b) for b in raw_boxes]
     if tmode == "static_sub_only" and summary_boxes:
+        # Collapse stacked/overlapping bottom_sub boxes into ONE slim bar so multi-line OCR hits never stack into a 18%+ wall
+        bottom_subs = [
+            nb for nb in summary_boxes
+            if str(nb.get("region") or "").lower() == "bottom_sub"
+            or (float(nb.get("y_percent") or 0.0) + float(nb.get("height_percent") or 0.0) / 2.0) >= 0.48
+        ]
+        if len(bottom_subs) > 1:
+            non_bottom = [nb for nb in summary_boxes if nb not in bottom_subs]
+            y1_all = min(float(nb["y_percent"]) for nb in bottom_subs)
+            y2_all = max(float(nb["y_percent"]) + float(nb["height_percent"]) for nb in bottom_subs)
+            if (y2_all - y1_all) <= max_h:
+                best_sub = dict(max(bottom_subs, key=lambda b: (float(b.get("confidence") or 0.0), float(b.get("width_percent") or 0.0))))
+                best_sub["y_percent"] = round(y1_all, 3)
+                best_sub["height_percent"] = round(max(min_h, y2_all - y1_all), 3)
+            else:
+                best_sub = dict(max(bottom_subs, key=lambda b: (float(b.get("confidence") or 0.0), float(b.get("width_percent") or 0.0), float(b.get("y_percent") or 0.0))))
+            summary_boxes = non_bottom + [best_sub]
+
         widened_boxes: List[Dict[str, Any]] = []
         for nb in summary_boxes:
             reg_l = str(nb.get("region") or "").lower()
