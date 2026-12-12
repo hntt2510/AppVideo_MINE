@@ -2401,14 +2401,14 @@ HTML_TEMPLATE = """
                 {{ autopub.gdriveStatus?.connected ? ('☁️ ' + (autopub.gdriveStatus.email || 'Đã kết nối')) : '☁️ Chưa kết nối' }}
               </strong>
             </p>
-            <div class="flex flex-wrap items-center gap-3 mt-1.5 text-[11px]">
+            <div class="flex flex-wrap items-center gap-2.5 mt-1.5 text-[11px]">
               <label class="flex items-center gap-1.5 cursor-pointer">
-                <input type="checkbox" v-model="autopub.autoUploadDrive" @change="apSaveLocalDrivePrefs()">
+                <input type="checkbox" v-model="autopub.autoUploadDrive" @change="apMarkDrivePrefsDirty()">
                 <span>Tự động đẩy lên Google Drive sau khi render xong</span>
               </label>
               <label class="flex items-center gap-1.5">
                 <span class="opacity-75">Lưu máy:</span>
-                <select v-model="autopub.driveRetentionMode" @change="autopub.deleteLocalAfterDrive = (autopub.driveRetentionMode === 'immediate'); apSaveLocalDrivePrefs()"
+                <select v-model="autopub.driveRetentionMode" @change="autopub.deleteLocalAfterDrive = (autopub.driveRetentionMode === 'immediate'); apMarkDrivePrefsDirty()"
                   class="glass-input rounded px-2 py-0.5 text-[11px]">
                   <option value="keep_latest_5">Giữ 5 video mới nhất (tự xóa cũ)</option>
                   <option value="immediate">Xóa MP4 ngay sau khi lên Drive</option>
@@ -2416,6 +2416,18 @@ HTML_TEMPLATE = """
                   <option value="keep_all">Giữ toàn bộ ở máy</option>
                 </select>
               </label>
+              <button type="button" @click="apSaveLocalDrivePrefs({ notifyUser: true, applyCleanup: true })" :disabled="autopub.drivePrefsSaving"
+                :class="autopub.drivePrefsDirty ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/60' : 'border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10'"
+                class="px-2.5 py-0.5 rounded border font-semibold cursor-pointer disabled:opacity-50 transition">
+                <i class="fa-solid fa-floppy-disk mr-1"></i>{{ autopub.drivePrefsSaving ? 'Đang lưu...' : (autopub.drivePrefsDirty ? 'Cập nhật *' : 'Cập nhật') }}
+              </button>
+              <span v-if="autopub.drivePrefsDirty" class="text-[10px] text-amber-400 font-semibold">• Chưa lưu</span>
+              <span v-else-if="autopub.drivePrefsSavedAt" class="text-[10px] text-emerald-400/90">✓ Đã lưu {{ autopub.drivePrefsSavedAt }}</span>
+              <button type="button" @click="apPushPendingVideosToDrive()" :disabled="autopub.pushingPendingDrive"
+                class="px-2 py-0.5 rounded border border-sky-500/40 text-sky-400 hover:bg-sky-500/10 font-semibold cursor-pointer disabled:opacity-50"
+                title="Đẩy toàn bộ video đã render xong trên PC nhưng chưa có trên Google Drive">
+                <i class="fa-solid fa-cloud-arrow-up mr-1"></i>{{ autopub.pushingPendingDrive ? 'Đang kích hoạt...' : 'Đẩy vid chưa lên Drive' }}
+              </button>
               <button type="button" @click="runStorageCleanup()" :disabled="isCleaningStorage"
                 class="px-2 py-0.5 rounded border border-amber-500/40 text-amber-400 hover:bg-amber-500/10 font-semibold cursor-pointer">
                 <i class="fa-solid fa-broom mr-1"></i>{{ isCleaningStorage ? 'Đang dọn...' : ('Dọn ổ cứng' + (storageStats ? ' (' + storageStats.total_mb + ' MB)' : '')) }}

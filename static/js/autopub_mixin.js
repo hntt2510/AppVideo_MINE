@@ -155,6 +155,10 @@
           autoUploadDrive: false,
           deleteLocalAfterDrive: false,
           driveRetentionMode: 'keep_all',
+          drivePrefsSaving: false,
+          drivePrefsDirty: false,
+          drivePrefsSavedAt: '',
+          pushingPendingDrive: false,
 
           // Media Library
           mediaItems: [],
@@ -623,6 +627,10 @@
         }
       },
 
+      apMarkDrivePrefsDirty() {
+        this.autopub.drivePrefsDirty = true;
+      },
+
       async apLoadLocalDrivePrefs(force = false) {
         if (this.autopub.standalone) return;
         if (!force && this.autopub._localPrefsLoaded) return;
@@ -632,18 +640,22 @@
           this.autopub.autoUploadDrive = Boolean(d.auto_upload);
           this.autopub.deleteLocalAfterDrive = Boolean(d.delete_local);
           this.autopub.driveRetentionMode = d.retention_mode || (d.delete_local ? 'immediate' : 'keep_all');
+          this.autopub.drivePrefsDirty = false;
           this.autopub._localPrefsLoaded = true;
           if (this.autopub.token && !d.has_token) {
-            await this.apSaveLocalDrivePrefs();
+            await this.apSaveLocalDrivePrefs({ notifyUser: false });
           }
         } catch (e) { }
       },
 
-      async apSaveLocalDrivePrefs() {
+      async apSaveLocalDrivePrefs(opts = {}) {
         if (this.autopub.standalone) return;
+        const notifyUser = Boolean(opts && opts.notifyUser);
+        const applyCleanup = Boolean(opts && opts.applyCleanup);
+        this.autopub.drivePrefsSaving = true;
         try {
           localStorage.setItem('autopub_auto_upload_set', '1');
-          await fetch('/api/autopub/local-drive-prefs', {
+          const res = await fetch('/api/autopub/local-drive-prefs', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -653,7 +665,93 @@
               token: this.autopub.token || ''
             })
           });
-        } catch (e) { }
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || data.success === false) {
+            throw new Error(data.error || ('HTTP ' + res.status));
+          }
+          this.autopub.autoUploadDrive = Boolean(data.auto_upload);
+          this.autopub.deleteLocalAfterDrive = Boolean(data.delete_local);
+          this.autopub.driveRetentionMode = data.retention_mode || this.autopub.driveRetentionMode || 'keep_all';
+          this.autopub.drivePrefsDirty = false;
+          this.autopub.drivePrefsSavedAt = new Date().toLocaleTimeString('vi-VN', { hour12: false });
+
+          let freedNote = '';
+          if (applyCleanup) {
+            try {
+              const cRes = await fetch('/api/storage/cleanup', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ retention_mode: this.autopub.driveRetentionMode })
+              });
+              const cData = await cRes.json().catch(() => ({}));
+              if (cData && cData.stats && typeof this.storageStats !== 'undefined') {
+                this.storageStats = cData.stats;
+              }
+              const freed = (cData?.mp4_cleanup?.freed_mb || 0) + (cData?.temp_cleanup?.freed_mb || 0);
+              if (freed > 0) {
+                freedNote = ` • Đã dọn ${freed.toFixed(1)} MB`;
+              }
+            } catch (e) {}
+          }
+
+          if (notifyUser && typeof this.notify === 'function') {
+            const modeLabels = {
+              keep_latest_5: 'Giữ 5 video mới nhất',
+              immediate: 'Xóa MP4 ngay sau khi lên Drive',
+              keep_24h: 'Giữ 24 giờ rồi xóa',
+              keep_all: 'Giữ toàn bộ ở máy'
+            };
+            const ml = modeLabels[this.autopub.driveRetentionMode] || this.autopub.driveRetentionMode;
+            this.notify(
+              `✅ Đã lưu cài đặt Drive: Tự động đẩy = ${this.autopub.autoUploadDrive ? 'BẬT' : 'TẮT'} | Lưu máy: ${ml}${freedNote}`,
+              'success'
+            );
+          }
+        } catch (e) {
+          if (notifyUser && typeof this.notify === 'function') {
+            this.notify('❌ Lưu cài đặt Drive thất bại: ' + (e.message || e), 'error');
+          }
+        } finally {
+          this.autopub.drivePrefsSaving = false;
+        }
+      },
+
+      async apPushPendingVideosToDrive() {
+        if (this.autopub.standalone || this.autopub.pushingPendingDrive) return;
+        this.autopub.pushingPendingDrive = true;
+        try {
+          if (this.autopub.drivePrefsDirty) {
+            await this.apSaveLocalDrivePrefs({ notifyUser: false });
+          }
+          const res = await fetch('/api/vault/videos/bulk_upload_drive', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              vault: 'all',
+              profile_slug: 'all',
+              delete_local: Boolean(this.autopub.deleteLocalAfterDrive || this.autopub.driveRetentionMode === 'immediate'),
+              token: this.autopub.token || ''
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok && res.status !== 409) {
+            throw new Error(data.error || ('HTTP ' + res.status));
+          }
+          if (res.status === 409) {
+            this.notify('⚠️ Tiến trình đẩy Google Drive hàng loạt đang chạy nền rồi.', 'warning');
+          } else if (data.started) {
+            this.notify(`🚀 Đang đẩy nền ${data.total || 0} video chưa lên Google Drive!`, 'success');
+            if (typeof this.startBulkDrivePolling === 'function') {
+              this.startBulkDrivePolling();
+            }
+          } else {
+            this.notify(data.message || 'ℹ️ Toàn bộ video trên PC đã có trên Google Drive.', 'info');
+          }
+        } catch (e) {
+          this.notify('❌ Lỗi kích hoạt đẩy Drive: ' + (e.message || e), 'error');
+        } finally {
+          this.autopub.pushingPendingDrive = false;
+        }
       },
 
       // --- Accounts & Proxy Pool ---

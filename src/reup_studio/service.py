@@ -111,7 +111,7 @@ def _on_reup_render_complete(job: Dict[str, Any], out_name: str, out_mp4: str, w
                 if str(level).upper() in ("WARN", "WARNING", "ERROR") or "⚠️" in str(msg):
                     drive_warnings.append(str(msg))
 
-            api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+            api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideomine-production.up.railway.app/api").strip()
             res = maybe_auto_upload_rendered_video(
                 final_dir=final_dir,
                 file_name=out_name,
@@ -1071,10 +1071,25 @@ def recover_orphaned_jobs(*, work_root: Optional[str] = None) -> Dict[str, Any]:
     cr_job_ids: List[str] = []
     for job in job_store.list_jobs(limit=500, work_root=work_root):
         st = str(job.get("status") or "").strip().lower()
-        if st not in ("queued", "preparing", "rendering"):
-            continue
         jid = str(job.get("job_id") or "").strip()
         if not jid:
+            continue
+        if st == "done" and str(job.get("drive_status") or "").strip().lower() == "uploading":
+            job_store.update_job(
+                jid,
+                {
+                    "drive_status": "failed",
+                    "drive_error": "Upload Google Drive bị ngắt do khởi động lại server (bấm ☁️ Drive để đẩy lại).",
+                },
+                work_root=work_root,
+            )
+            job_store.append_log(
+                jid,
+                "⚠️ [Startup Recovery] Tiến trình tự đẩy Drive bị ngắt khi khởi động lại server — bấm ☁️ Drive hoặc Đẩy hàng loạt để đẩy lại.",
+                work_root=work_root,
+            )
+            continue
+        if st not in ("queued", "preparing", "rendering"):
             continue
         job_store.update_job(
             jid,
@@ -1217,7 +1232,7 @@ def upload_job_to_drive(
 
     resolved_final = Path(final_dir or reup_pipeline.FINAL_DIR).resolve()
     eff_api_base = str(
-        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
+        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideomine-production.up.railway.app/api")
     ).strip()
 
     job_store.update_job(job_id, {"drive_status": "uploading", "drive_error": ""}, work_root=work_root)
@@ -1407,10 +1422,25 @@ def recover_orphaned_jobs(*, work_root: Optional[str] = None) -> Dict[str, Any]:
     cr_job_ids: List[str] = []
     for job in job_store.list_jobs(limit=500, work_root=work_root):
         st = str(job.get("status") or "").strip().lower()
-        if st not in ("queued", "preparing", "rendering"):
-            continue
         jid = str(job.get("job_id") or "").strip()
         if not jid:
+            continue
+        if st == "done" and str(job.get("drive_status") or "").strip().lower() == "uploading":
+            job_store.update_job(
+                jid,
+                {
+                    "drive_status": "failed",
+                    "drive_error": "Upload Google Drive bị ngắt do khởi động lại server (bấm ☁️ Drive để đẩy lại).",
+                },
+                work_root=work_root,
+            )
+            job_store.append_log(
+                jid,
+                "⚠️ [Startup Recovery] Tiến trình tự đẩy Drive bị ngắt khi khởi động lại server — bấm ☁️ Drive hoặc Đẩy hàng loạt để đẩy lại.",
+                work_root=work_root,
+            )
+            continue
+        if st not in ("queued", "preparing", "rendering"):
             continue
         job_store.update_job(
             jid,
@@ -1553,7 +1583,7 @@ def upload_job_to_drive(
 
     resolved_final = Path(final_dir or reup_pipeline.FINAL_DIR).resolve()
     eff_api_base = str(
-        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
+        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideomine-production.up.railway.app/api")
     ).strip()
 
     job_store.update_job(job_id, {"drive_status": "uploading", "drive_error": ""}, work_root=work_root)

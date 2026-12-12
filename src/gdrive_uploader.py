@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import requests
 
-CHUNK_SIZE_BYTES = 4 * 1024 * 1024  # 4 MiB (multiple of 256 KiB required by Drive API)
+CHUNK_SIZE_BYTES = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB required by Drive API)
 
 _DRIVE_TOKEN_CACHE_LOCK = threading.Lock()
 _DRIVE_TOKEN_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
@@ -210,6 +210,7 @@ def resumable_upload_to_drive(
         raise ValueError(f"Cannot upload empty file: {file_path}")
 
     http = session or requests.Session()
+    owns_session = session is None
     metadata: Dict[str, Any] = {"name": drive_name or file_path.name}
     if folder_id:
         metadata["parents"] = [folder_id]
@@ -248,7 +249,9 @@ def resumable_upload_to_drive(
             }
 
             resp = None
-            for attempt in range(3):
+            resumed_offset = None
+            max_attempts = 5
+            for attempt in range(max_attempts):
                 try:
                     resp = http.put(upload_url, headers=headers, data=chunk, timeout=120)
                     if resp.status_code in (200, 201, 308):
@@ -256,9 +259,42 @@ def resumable_upload_to_drive(
                     if resp.status_code < 500:
                         break
                 except requests.RequestException:
-                    if attempt == 2:
+                    if attempt == max_attempts - 1:
                         raise
-                time.sleep(1.5 * (attempt + 1))
+                    if owns_session:
+                        try:
+                            http.close()
+                        except Exception:
+                            pass
+                        http = requests.Session()
+                        try:
+                            probe = http.put(
+                                upload_url,
+                                headers={
+                                    "Content-Length": "0",
+                                    "Content-Range": f"bytes */{total_size}",
+                                },
+                                timeout=20,
+                            )
+                            if probe.status_code in (200, 201):
+                                return probe.json()
+                            if probe.status_code == 308:
+                                r_hdr = probe.headers.get("Range", "")
+                                if "-" in r_hdr:
+                                    try:
+                                        acked_end = int(r_hdr.split("-", 1)[1])
+                                        if acked_end + 1 > offset:
+                                            resumed_offset = acked_end + 1
+                                            break
+                                    except ValueError:
+                                        pass
+                        except Exception:
+                            pass
+                time.sleep(min(8.0, 1.5 * (attempt + 1)))
+
+            if resumed_offset is not None:
+                offset = resumed_offset
+                continue
 
             if resp is None:
                 raise RuntimeError("Google Drive chunk upload produced no response.")
