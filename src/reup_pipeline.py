@@ -126,9 +126,11 @@ def _make_gemini_client(api_key: str, timeout_ms: int = 45000):
 
 
 def is_gemini_pair_cooled(api_key: str, model: str) -> bool:
-    """Return True if `api_key` is dead, `model` is congested, or `(api_key, model)` is cooled."""
+    """Return True if `model` is retired/congested, `api_key` is dead, or `(api_key, model)` is cooled."""
     now = time.monotonic()
     with _GEMINI_STATE_LOCK:
+        if model in _GEMINI_RETIRED_MODELS:
+            return True
         dead_exp = _GEMINI_DEAD_KEYS.get(api_key)
         if dead_exp is not None:
             if now >= dead_exp:
@@ -149,6 +151,45 @@ def is_gemini_pair_cooled(api_key: str, model: str) -> bool:
             _GEMINI_COOLDOWN.pop((api_key, model), None)
             return False
         return True
+
+
+def should_skip_gemini_candidate(api_key: str, model: str, *, allow_cooled: bool = False) -> bool:
+    """Mid-loop gate: immediately skip keys/models invalidated or demoted earlier in the loop."""
+    now = time.monotonic()
+    with _GEMINI_STATE_LOCK:
+        if model in _GEMINI_RETIRED_MODELS:
+            return True
+        dead_exp = _GEMINI_DEAD_KEYS.get(api_key)
+        if dead_exp is not None and now < dead_exp:
+            return True
+    if not allow_cooled and is_gemini_pair_cooled(api_key, model):
+        return True
+    return False
+
+
+def _gemini_timeout_ms_for_request(model: str, has_audio_part: bool = False) -> int:
+    """Pick per-model HTTP/server timeout: fast models fail fast; slow audio fallbacks get 90s."""
+    m_low = str(model or "").lower()
+    if "gemini-3-flash" in m_low:
+        return 35000
+    if has_audio_part:
+        return 90000
+    return 45000
+
+
+def _build_gemini_gen_config(
+    model: str,
+    *,
+    response_mime_type: str = "application/json",
+    fast_audio: bool = False,
+) -> Dict[str, Any]:
+    """Build GenerateContent config; enable MINIMAL thinking on Gemini 3 Flash for ~3s audio latency."""
+    cfg: Dict[str, Any] = {}
+    if response_mime_type:
+        cfg["response_mime_type"] = response_mime_type
+    if fast_audio and "gemini-3-flash" in str(model or "").lower():
+        cfg["thinking_config"] = {"thinking_level": "MINIMAL"}
+    return cfg
 
 
 def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bool, bool]:
@@ -209,25 +250,29 @@ def mark_gemini_pair_error(api_key: str, model: str, err: Exception) -> Tuple[bo
 
     if is_transient_err:
         with _GEMINI_STATE_LOCK:
-            _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + 30.0
+            # 120s cooldown prevents Chunk 2/3 from immediately re-hitting the same stalled (key, model) pair.
+            _GEMINI_COOLDOWN[(api_key, model)] = time.monotonic() + 120.0
             fails = int(_GEMINI_MODEL_FAILS.get(model, 0)) + 1
             _GEMINI_MODEL_FAILS[model] = fails
             # If the same model stalls/congests (503/504/timeout) repeatedly across keys,
-            # temporarily demote the entire model so other keys immediately jump to healthy models.
+            # quarantine the entire model for 5 min so other keys skip straight to healthy models.
             if fails >= 2:
-                _GEMINI_MODEL_COOLDOWN[model] = time.monotonic() + 180.0
+                _GEMINI_MODEL_COOLDOWN[model] = time.monotonic() + 300.0
         return False, True
 
     return False, False
 
 
 def mark_gemini_pair_success(api_key: str, model: str) -> None:
-    """Clear cooldown for `(api_key, model)` and reset error count in DB."""
+    """Clear pair cooldown for `(api_key, model)` and reset error count in DB (preserve active model quarantine)."""
+    now = time.monotonic()
     with _GEMINI_STATE_LOCK:
         _GEMINI_DEAD_KEYS.pop(api_key, None)
         _GEMINI_COOLDOWN.pop((api_key, model), None)
         _GEMINI_MODEL_FAILS[model] = 0
-        _GEMINI_MODEL_COOLDOWN.pop(model, None)
+        m_exp = _GEMINI_MODEL_COOLDOWN.get(model)
+        if m_exp is not None and now >= m_exp:
+            _GEMINI_MODEL_COOLDOWN.pop(model, None)
     try:
         import db_store
         db_store.report_key_success(api_key)
@@ -1110,6 +1155,8 @@ def _translate_search_keyword_to_zh(keyword: str) -> str:
             kw_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
             clients: Dict[str, Any] = {}
             for key, m in iter_gemini_candidates(keys, kw_models):
+                if should_skip_gemini_candidate(key, m):
+                    continue
                 try:
                     client = clients.get(key) or _make_gemini_client(key, timeout_ms=25000)
                     clients[key] = client
@@ -1540,7 +1587,7 @@ def extract_and_translate_segments(
             capture_output=True, check=True, timeout=60
         )
         subprocess.run(
-            [ffmpeg_exe, "-y", "-nostdin", "-i", audio_wav, "-ac", "1", "-ar", "16000", "-b:a", "48k", audio_mp3],
+            [ffmpeg_exe, "-y", "-nostdin", "-i", audio_wav, "-ac", "1", "-ar", "16000", "-b:a", "32k", audio_mp3],
             capture_output=True, check=True, timeout=60
         )
         has_audio = os.path.exists(audio_mp3) and os.path.getsize(audio_mp3) > 2000
@@ -1558,7 +1605,24 @@ def extract_and_translate_segments(
         mode_desc = "Bản địa hóa tự nhiên tiếng Việt, ngắn gọn, cuốn hút."
 
     extra_note = f"\nYêu cầu thêm từ người dùng: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
-    models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    # Audio multimodal: prioritize gemini-3-flash-preview (~3s with MINIMAL thinking) ahead of slower 3.5/3.8 fallbacks (~47-69s)
+    audio_models = [
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.8-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+    ]
+    text_models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash",
+        "gemini-3.8-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+    ]
+    preferred_audio_model: Dict[str, Optional[str]] = {"model": None}
 
     def _emit_script_progress(pct: int, msg: str, log_line: str = "") -> None:
         default_tracker.update_progress(pct, msg)
@@ -1587,34 +1651,79 @@ def extract_and_translate_segments(
             raise ValueError(f"Expected JSON object from Gemini, got {type(data).__name__}")
         return data
 
-    def _call_gemini_json(req_parts: List, context_label: str = "") -> Dict:
+    def _ordered_models_for(base_models: List[str], sticky_model: Optional[str]) -> List[str]:
+        if sticky_model and sticky_model in base_models:
+            return [sticky_model] + [m for m in base_models if m != sticky_model]
+        return list(base_models)
+
+    def _call_gemini_json(
+        req_parts: List,
+        context_label: str = "",
+        *,
+        has_audio_part: Optional[bool] = None,
+    ) -> Dict:
+        if has_audio_part is None:
+            has_audio_part = any(
+                getattr(getattr(p, "inline_data", None), "mime_type", "") == "audio/mp3"
+                or str(getattr(p, "mime_type", "") or "").startswith("audio/")
+                for p in (req_parts or [])
+                if not isinstance(p, str)
+            )
+        base_models = audio_models if has_audio_part else text_models
+        sticky = preferred_audio_model["model"] if has_audio_part else None
+        active_models = _ordered_models_for(base_models, sticky)
+
         primary_err = None
         last_err = None
-        clients: Dict[str, Any] = {}
+        clients: Dict[Tuple[str, int], Any] = {}
         rot_logs = 0
         for round_idx in range(2):
             saw_transient = False
-            pairs = iter_gemini_candidates(keys, models, include_cooled_fallback=(round_idx == 0))
+            pairs = iter_gemini_candidates(keys, active_models, include_cooled_fallback=True)
+            has_uncooled = any(not is_gemini_pair_cooled(k, m) for k, m in pairs)
             for key, m in pairs:
                 default_tracker.check_cancelled()
+                # Immediately skip keys whose model was quarantined (fails >= 2) or key blacklisted earlier in this loop.
+                if should_skip_gemini_candidate(key, m, allow_cooled=not has_uncooled):
+                    continue
+                timeout_ms = _gemini_timeout_ms_for_request(m, has_audio_part=has_audio_part)
+                cfg = _build_gemini_gen_config(m, fast_audio=has_audio_part)
                 try:
-                    client = clients.get(key) or _make_gemini_client(key, timeout_ms=45000)
-                    clients[key] = client
-                    res = client.models.generate_content(
-                        model=m,
-                        contents=req_parts,
-                        config={"response_mime_type": "application/json"},
-                    )
+                    ckey = (key, timeout_ms)
+                    client = clients.get(ckey) or _make_gemini_client(key, timeout_ms=timeout_ms)
+                    clients[ckey] = client
+                    try:
+                        res = client.models.generate_content(
+                            model=m,
+                            contents=req_parts,
+                            config=cfg,
+                        )
+                    except Exception as cfg_exc:
+                        low_cfg = str(cfg_exc or "").lower()
+                        if "thinking_config" in cfg and (
+                            isinstance(cfg_exc, TypeError)
+                            or "thinking" in low_cfg
+                            or "invalid_argument" in low_cfg
+                        ):
+                            res = client.models.generate_content(
+                                model=m,
+                                contents=req_parts,
+                                config={"response_mime_type": "application/json"},
+                            )
+                        else:
+                            raise
                     raw_txt = getattr(res, "text", None) or ""
                     parsed_payload = _coerce_gemini_payload(raw_txt)
                     mark_gemini_pair_success(key, m)
+                    if has_audio_part:
+                        preferred_audio_model["model"] = m
                     return parsed_payload
                 except Exception as e:
                     err_s = str(e)
                     _retired, transient = mark_gemini_pair_error(key, m, e)
                     if transient:
                         saw_transient = True
-                    if primary_err is None and m in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
+                    if primary_err is None and m in ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"):
                         primary_err = f"{m}: {err_s}"
                     last_err = f"{m}: {err_s}"
                     if rot_logs < 3 and log_cb:
@@ -1628,12 +1737,55 @@ def extract_and_translate_segments(
                     continue
             if not saw_transient or round_idx == 1:
                 break
-            remaining_uncooled = iter_gemini_candidates(keys, models, include_cooled_fallback=False)
-            if not remaining_uncooled:
-                break
             default_tracker.check_cancelled()
             time.sleep(2.5)
         raise RuntimeError(f"Gemini không thể phân tích/dịch video Reup: {primary_err or last_err}")
+
+    def _fallback_whisper_plus_gemini_text(
+        audio_path: str,
+        dur_ms: int,
+        need_meta: bool,
+        context_label: str = "",
+    ) -> Optional[Dict]:
+        """Local faster-whisper CPU ASR (~2s) + fast Gemini text-only JSON translation (~0.4s) fallback."""
+        try:
+            from faster_whisper import WhisperModel
+        except Exception:
+            return None
+        try:
+            wm = WhisperModel("base", device="cpu", compute_type="int8")
+            raw_iter, _ = wm.transcribe(audio_path, vad_filter=True)
+            asr_items = []
+            for idx, seg in enumerate(raw_iter, 1):
+                txt_orig = (getattr(seg, "text", "") or "").strip()
+                if not txt_orig:
+                    continue
+                st = max(0, int(round(float(seg.start) * 1000)))
+                en = min(dur_ms, max(st + 250, int(round(float(seg.end) * 1000))))
+                asr_items.append({"id": idx, "start_ms": st, "end_ms": en, "original_text": txt_orig})
+            if not asr_items:
+                return None
+            if log_cb:
+                try:
+                    log_cb(f"🛟 [Whisper Fallback] {context_label or 'Audio'} tách được {len(asr_items)} câu thoại local, đang dịch nhanh qua Gemini Text...")
+                except Exception:
+                    pass
+            meta_line = (
+                f"4. {meta_rules}\n"
+                if need_meta
+                else "4. Đặt 'video_title', 'video_caption', 'hashtags' là chuỗi rỗng \"\".\n"
+            )
+            txt_prompt = (
+                f"Bạn là biên tập viên Reup Video chuyên nghiệp. Chế độ dịch/viết lại: {mode_desc}{extra_note}\n\n"
+                f"{genz_guide}\n\n"
+                "Dưới đây là danh sách lời thoại đã tách mốc thời gian từ audio gốc (JSON). Hãy giữ nguyên id, start_ms, end_ms, original_text và dịch/bản địa hóa 'vi_text' sang tiếng Việt tự nhiên, ngắn gọn (8-22 từ để đọc TTS).\n"
+                f"{meta_line}"
+                f"Input ASR JSON:\n{json.dumps(asr_items, ensure_ascii=False)}\n\n"
+                'Trả về JSON chuẩn: {"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{"id": 1, "start_ms": 0, "end_ms": 2000, "original_text": "...", "vi_text": "..."}]}'
+            )
+            return _call_gemini_json([txt_prompt], context_label=f"Text {context_label}".strip(), has_audio_part=False)
+        except Exception:
+            return None
 
     def _sanitize_segments(raw_segs: List, max_ms: int, offset_ms: int = 0) -> List[Dict]:
         cleaned: List[Dict] = []
@@ -1701,7 +1853,7 @@ def extract_and_translate_segments(
                     "-ss", f"{ch_start_s:.3f}",
                     "-t", f"{ch_dur_s:.3f}",
                     "-i", audio_wav if os.path.exists(audio_wav) else audio_mp3,
-                    "-ac", "1", "-ar", "16000", "-b:a", "48k", ch_mp3,
+                    "-ac", "1", "-ar", "16000", "-b:a", "32k", ch_mp3,
                 ],
                 capture_output=True, check=True, timeout=45,
             )
@@ -1752,10 +1904,19 @@ def extract_and_translate_segments(
             with open(ch_mp3, "rb") as f:
                 ch_bytes = f.read()
 
-            parsed_ch = _call_gemini_json(
-                [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")],
-                context_label=f"Phần {c_idx + 1}/{num_chunks}",
-            )
+            try:
+                parsed_ch = _call_gemini_json(
+                    [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")],
+                    context_label=f"Phần {c_idx + 1}/{num_chunks}",
+                    has_audio_part=True,
+                )
+            except Exception:
+                fb_ch = _fallback_whisper_plus_gemini_text(
+                    ch_mp3, ch_dur_ms, need_meta=need_meta, context_label=f"Phần {c_idx + 1}/{num_chunks}"
+                )
+                if fb_ch is None:
+                    raise
+                parsed_ch = fb_ch
             if need_meta:
                 meta_title = str(parsed_ch.get("video_title") or "").strip()
                 meta_caption = str(parsed_ch.get("video_caption") or "").strip()
@@ -1824,7 +1985,16 @@ def extract_and_translate_segments(
             with open(fp, "rb") as f:
                 parts.append(types.Part.from_bytes(data=f.read(), mime_type="image/jpeg"))
 
-    parsed = _call_gemini_json(parts)
+    try:
+        parsed = _call_gemini_json(parts, has_audio_part=has_audio)
+    except Exception:
+        if has_audio and os.path.exists(audio_mp3):
+            fb_full = _fallback_whisper_plus_gemini_text(audio_mp3, max_total_ms, need_meta=True)
+            if fb_full is None:
+                raise
+            parsed = fb_full
+        else:
+            raise
     raw_segs = parsed.get("segments") or []
     sanitized = _sanitize_segments(raw_segs, max_total_ms, offset_ms=0)
     if sanitized:
@@ -1865,6 +2035,8 @@ def regenerate_reup_metadata(
         models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash"]
         clients: Dict[str, Any] = {}
         for key, m in iter_gemini_candidates(keys, models):
+            if should_skip_gemini_candidate(key, m):
+                continue
             try:
                 client = clients.get(key) or _make_gemini_client(key, timeout_ms=30000)
                 clients[key] = client

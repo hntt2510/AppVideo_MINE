@@ -224,3 +224,132 @@ def test_detect_best_encoder_probes_256x256_and_nvenc_uses_cuda_decode(monkeypat
     rp_text = (Path(__file__).resolve().parents[1] / "src" / "reup_pipeline.py").read_text(encoding="utf-8")
     assert '"-hwaccel", "cuda"' in rp_text
     assert '_run_ffmpeg_encode("libx264", False)' in rp_text
+
+
+def test_audio_rotation_skips_quarantined_model_mid_loop_and_sticks_to_healthy_model(tmp_path):
+    _ensure_paths()
+    import subprocess
+    from pydub import AudioSegment
+    from pydub.generators import Sine
+    import reup_pipeline as rp
+
+    _reset_gemini_state(rp)
+    src_mp4 = tmp_path / "source.mp4"
+    src_mp4.write_bytes(b"fake")
+    wav_95s = Sine(440).to_audio_segment(duration=95000).apply_gain(-18)
+
+    def fake_subproc_run(cmd, *a, **kw):
+        out_p = Path(cmd[-1])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if out_p.suffix == ".wav":
+            wav_95s.export(str(out_p), format="wav")
+        elif out_p.suffix == ".mp3":
+            AudioSegment.silent(duration=1000).export(str(out_p), format="mp3")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    calls = []
+    timeouts = []
+
+    class _FakeModels:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def generate_content(self, *, model, contents, config=None):
+            calls.append((self.api_key, model, config))
+            # Simulate primary fast model stalling across first 2 keys (504 + timeout)
+            if model == "gemini-3-flash-preview":
+                raise RuntimeError("504 DEADLINE_EXCEEDED: Deadline expired")
+            # Next fallback succeeds cleanly
+            return MagicMock(text=json.dumps({
+                "video_title": "TITLE",
+                "video_caption": "CAP",
+                "hashtags": "#reup",
+                "segments": [{"id": 1, "start_ms": 0, "end_ms": 2000, "original_text": "orig", "vi_text": "Xin chao"}],
+            }))
+
+    class _FakeClient:
+        def __init__(self, *, api_key=None, http_options=None):
+            timeouts.append((http_options or {}).get("timeout"))
+            self.models = _FakeModels(api_key)
+
+    keys = ["k_0", "k_1", "k_2", "k_3", "k_4"]
+    with patch.object(rp, "_get_gemini_keys", return_value=keys), \
+         patch.object(subprocess, "run", side_effect=fake_subproc_run), \
+         patch("google.genai.Client", _FakeClient):
+        res = rp.extract_and_translate_segments(str(src_mp4), str(tmp_path), duration_sec=95.0)
+
+    assert len(res["segments"]) == 3
+    # gemini-3-flash-preview should be quarantined after 2 failures (NEVER tried on all 5 keys!)
+    primary_calls = [(k, m) for k, m, _ in calls if m == "gemini-3-flash-preview"]
+    assert len(primary_calls) == 2
+    # Chunk 1 sent thinking_level='MINIMAL' to gemini-3-flash-preview, and fallback audio got 90000ms timeout
+    assert any((cfg or {}).get("thinking_config") == {"thinking_level": "MINIMAL"} for _, m, cfg in calls if m == "gemini-3-flash-preview")
+    assert 35000 in timeouts
+    assert 90000 in timeouts
+    # Chunk 2 and Chunk 3 stuck to the healthy fallback model directly (total fallback calls == 3 for 3 chunks)
+    fallback_calls = [(k, m) for k, m, _ in calls if m == "gemini-3.5-flash-lite"]
+    assert len(fallback_calls) == 3
+
+
+def test_whisper_plus_gemini_text_fallback_when_all_gemini_audio_times_out(tmp_path):
+    _ensure_paths()
+    import subprocess
+    from pydub import AudioSegment
+    import reup_pipeline as rp
+
+    _reset_gemini_state(rp)
+    src_mp4 = tmp_path / "source.mp4"
+    src_mp4.write_bytes(b"fake")
+
+    def fake_subproc_run(cmd, *a, **kw):
+        out_p = Path(cmd[-1])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if out_p.suffix == ".wav":
+            AudioSegment.silent(duration=8000).export(str(out_p), format="wav")
+        elif out_p.suffix == ".mp3":
+            AudioSegment.silent(duration=8000).export(str(out_p), format="mp3")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    class _FakeSeg:
+        def __init__(self, start, end, text):
+            self.start = start
+            self.end = end
+            self.text = text
+
+    class _FakeWhisperModel:
+        def __init__(self, *a, **kw):
+            pass
+
+        def transcribe(self, path, **kw):
+            return [_FakeSeg(0.2, 2.4, "你好世界")], None
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config=None):
+            # Reject audio multimodal payloads with 504, allow text-only Whisper translation
+            has_audio = any(not isinstance(p, str) for p in (contents or []))
+            if has_audio:
+                raise RuntimeError("504 DEADLINE_EXCEEDED: audio stalled")
+            return MagicMock(text=json.dumps({
+                "video_title": "WHISPER RECOVERED",
+                "video_caption": "Cap",
+                "hashtags": "#ok",
+                "segments": [{"id": 1, "start_ms": 200, "end_ms": 2400, "original_text": "你好世界", "vi_text": "Xin chào thế giới"}],
+            }))
+
+    class _FakeClient:
+        def __init__(self, *, api_key=None, http_options=None):
+            self.models = _FakeModels()
+
+    fake_fw = MagicMock()
+    fake_fw.WhisperModel = _FakeWhisperModel
+
+    with patch.object(rp, "_get_gemini_keys", return_value=["k_0", "k_1"]), \
+         patch.object(subprocess, "run", side_effect=fake_subproc_run), \
+         patch("time.sleep"), \
+         patch.dict(sys.modules, {"faster_whisper": fake_fw}), \
+         patch("google.genai.Client", _FakeClient):
+        res = rp.extract_and_translate_segments(str(src_mp4), str(tmp_path), duration_sec=8.0)
+
+    assert res["video_title"] == "WHISPER RECOVERED"
+    assert len(res["segments"]) == 1
+    assert res["segments"][0]["vi_text"] == "Xin chào thế giới"

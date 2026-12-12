@@ -233,12 +233,14 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
             iter_gemini_candidates,
             mark_gemini_pair_error,
             mark_gemini_pair_success,
+            should_skip_gemini_candidate,
         )
     except Exception:
         _make_gemini_client = None
         iter_gemini_candidates = None
         mark_gemini_pair_error = None
         mark_gemini_pair_success = None
+        should_skip_gemini_candidate = None
 
     ocr_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
     pairs = (
@@ -248,6 +250,8 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
     )
     clients: Dict[str, Any] = {}
     for key, model_name in pairs:
+        if should_skip_gemini_candidate is not None and should_skip_gemini_candidate(key, model_name):
+            continue
         try:
             client = clients.get(key) or (
                 _make_gemini_client(key, timeout_ms=45000)
@@ -1351,12 +1355,14 @@ def _run_gemini_vision_qa(
             iter_gemini_candidates,
             mark_gemini_pair_error,
             mark_gemini_pair_success,
+            should_skip_gemini_candidate,
         )
     except Exception:
         _make_gemini_client = None
         iter_gemini_candidates = None
         mark_gemini_pair_error = None
         mark_gemini_pair_success = None
+        should_skip_gemini_candidate = None
 
     ocr_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
     pairs = (
@@ -1388,6 +1394,8 @@ def _run_gemini_vision_qa(
     fg_x0, fg_y0, fg_w, fg_h, pw, ph = fg_bounds
     clients: Dict[str, Any] = {}
     for key, model_name in pairs:
+        if should_skip_gemini_candidate is not None and should_skip_gemini_candidate(key, model_name):
+            continue
         try:
             client = clients.get(key) or (
                 _make_gemini_client(key, timeout_ms=35000) if _make_gemini_client else genai.Client(api_key=key)
