@@ -762,6 +762,69 @@ def run_render_stage(
             mirror_video=bool(cfg.get("mirror_video", False)),
             subtitle_font_size=eff_sub_fs,
         )
+        if (
+            bool(cfg.get("mask_old_sub", True))
+            and eff_mask_mode != "manual"
+            and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none"
+            and bool(cfg.get("qa_verify_ocr_before_render", True))
+        ):
+            try:
+                from .subtitle_detector import qa_verify_and_refine_subtitle_mask
+                job_store.append_log(job_id, "🔍 [AI QA] Tự kiểm tra lại khung che & sub Việt trước khi render...", work_root=work_root)
+                qa_res = qa_verify_and_refine_subtitle_mask(
+                    source_video,
+                    work_dir,
+                    duration_sec=dur_sec,
+                    src_w=src_w,
+                    src_h=src_h,
+                    out_w=out_w,
+                    out_h=out_h,
+                    frame_mode=frame_mode,
+                    crop_ratio=crop_ratio,
+                    mirror_video=bool(cfg.get("mirror_video", False)),
+                    subtitle_position_mode=eff_sub_pos_mode,
+                    subtitle_y_percent=eff_sub_y,
+                    subtitle_font_size=eff_sub_fs,
+                    mask_boxes=layout_boxes,
+                    dynamic_tracks=[b for b in render_boxes if "start_sec" in b] if render_boxes else None,
+                    mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.22)),
+                    max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                    ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
+                    segments=segs_in,
+                    use_gemini=(str(cfg.get("ocr_engine") or "auto").lower() != "easyocr"),
+                    use_easyocr=True,
+                    log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
+                )
+                if qa_res.get("healed") and qa_res.get("mask_boxes"):
+                    healed_boxes = list(qa_res["mask_boxes"])
+                    render_boxes = healed_boxes
+                    layout_boxes = healed_boxes
+                    if qa_res.get("mask_y_percent") is not None:
+                        cfg["mask_y_percent"] = float(qa_res["mask_y_percent"])
+                        cfg["mask_height_percent"] = float(qa_res["mask_height_percent"])
+                        cfg["mask_x_percent"] = float(qa_res["mask_x_percent"] or cfg.get("mask_x_percent", 0.04))
+                        cfg["mask_width_percent"] = float(qa_res["mask_width_percent"] or cfg.get("mask_width_percent", 0.92))
+                    sub_layout = reup_pipeline.compute_effective_subtitle_layout(
+                        src_w,
+                        src_h,
+                        out_w,
+                        out_h,
+                        frame_mode=frame_mode,
+                        crop_ratio=crop_ratio,
+                        subtitle_position_mode=eff_sub_pos_mode,
+                        subtitle_y_percent=eff_sub_y,
+                        mask_boxes=layout_boxes,
+                        mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
+                        mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
+                        mask_x_percent=float(cfg.get("mask_x_percent", 0.04)),
+                        mask_width_percent=float(cfg.get("mask_width_percent", 0.92)),
+                        mirror_video=bool(cfg.get("mirror_video", False)),
+                        subtitle_font_size=eff_sub_fs,
+                    )
+                else:
+                    job_store.append_log(job_id, f"✅ [AI QA] Đạt chuẩn ({qa_res.get('qa_reason', 'ok')})", work_root=work_root)
+            except Exception as qa_exc:
+                job_store.append_log(job_id, f"⚠️ [AI QA] Bỏ qua bước kiểm tra phụ ({qa_exc})", work_root=work_root)
 
         ass_path = os.path.join(work_dir, "reup_subs.ass")
         reup_pipeline.write_reup_ass_subtitles(

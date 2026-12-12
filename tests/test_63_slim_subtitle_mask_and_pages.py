@@ -127,3 +127,83 @@ def test_static_sub_only_never_hijacks_mid_screen_text(tmp_path, monkeypatch):
     )
     assert det["detected"] is False
     assert det["mask_boxes"] == []
+
+
+def test_qa_verify_heals_missing_mask_and_snapped_mid_box(tmp_path, monkeypatch):
+    fr = tmp_path / "sample.jpg"
+    Image.new("RGB", (540, 960), (20, 20, 20)).save(fr)
+
+    call_idx = {"n": 0}
+
+    def fake_scan(previews, **kwargs):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            return [{
+                "x_percent": 0.22,
+                "y_percent": 0.70,
+                "width_percent": 0.56,
+                "height_percent": 0.05,
+                "region": "bottom_sub",
+                "sample_text": "就抓住中心部分",
+                "confidence": 0.92,
+                "has_cjk": True,
+            }]
+        return []
+
+    monkeypatch.setattr(subtitle_detector, "_scan_masked_preview_for_leaked_subtitles", fake_scan)
+    monkeypatch.setattr(subtitle_detector, "_run_gemini_vision_qa", lambda *a, **k: None)
+
+    qa_res = subtitle_detector.qa_verify_and_refine_subtitle_mask(
+        str(fr),
+        str(tmp_path),
+        duration_sec=10.0,
+        src_w=540,
+        src_h=960,
+        frame_mode="blur_bg",
+        mask_boxes=[{"x_percent": 0.2, "y_percent": 0.35, "width_percent": 0.6, "height_percent": 0.06, "region": "mid_text"}],
+        dynamic_tracks=[{"start_sec": 0.0, "end_sec": 2.0, "x_percent": 0.2, "y_percent": 0.35, "width_percent": 0.6, "height_percent": 0.06, "region": "bottom_sub"}],
+        use_gemini=False,
+        use_easyocr=True,
+    )
+    assert qa_res["passed"] is True
+    assert qa_res["healed"] is True
+    assert qa_res["clear_dynamic_tracks"] is True
+    assert len(qa_res["mask_boxes"]) == 1
+    hb = qa_res["mask_boxes"][0]
+    assert 0.66 <= hb["y_percent"] <= 0.72
+    assert hb["height_percent"] >= 0.08
+
+
+def test_qa_verify_accepts_gemini_vision_qa_exposed_box(tmp_path, monkeypatch):
+    fr = tmp_path / "sample2.jpg"
+    Image.new("RGB", (540, 960), (20, 20, 20)).save(fr)
+
+    monkeypatch.setattr(subtitle_detector, "_scan_masked_preview_for_leaked_subtitles", lambda *a, **k: [])
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_run_gemini_vision_qa",
+        lambda *a, **k: {
+            "passed": False,
+            "chinese_sub_visible": True,
+            "exposed_src_boxes": [
+                {"x_percent": 0.12, "y_percent": 0.78, "width_percent": 0.76, "height_percent": 0.05, "region": "bottom_sub"}
+            ],
+            "mask_wrong_position": True,
+            "vn_sub_aligned": False,
+            "reason": "Lộ dòng sub Trung dưới khung che",
+        },
+    )
+
+    qa_res = subtitle_detector.qa_verify_and_refine_subtitle_mask(
+        str(fr),
+        str(tmp_path),
+        duration_sec=10.0,
+        src_w=540,
+        src_h=960,
+        mask_boxes=[],
+        use_gemini=True,
+        use_easyocr=False,
+    )
+    assert qa_res["healed"] is True
+    assert qa_res["mask_y_percent"] is not None
+    assert 0.74 <= qa_res["mask_y_percent"] <= 0.80

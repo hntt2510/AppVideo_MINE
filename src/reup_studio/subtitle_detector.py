@@ -1024,3 +1024,585 @@ def detect_subtitle_band(
     out["ignored_watermarks_count"] = ignored_wm
     out["tracking_mode"] = tmode
     return out
+
+
+def _contains_cjk_or_text(text: str) -> bool:
+    t = str(text or "").strip()
+    if not t:
+        return False
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t)
+    alnum_cnt = sum(1 for ch in t if ch.isalnum())
+    return has_cjk or alnum_cnt >= 2
+
+
+def _read_qa_sample_frames(
+    video_path: str,
+    duration_sec: float,
+    segments: Optional[List[Dict[str, Any]]] = None,
+    max_samples: int = 4,
+) -> List[Tuple[float, Any]]:
+    """Sample representative RGB frames (preferring dialogue midpoints, avoiding dark frames)."""
+    dur = max(0.0, float(duration_sec or 0.0))
+    ts_list: List[float] = []
+    valid_segs = [
+        s for s in (segments or [])
+        if isinstance(s, dict) and int(s.get("end_ms") or 0) > int(s.get("start_ms") or 0)
+    ]
+    if valid_segs:
+        step = max(1, math.ceil(len(valid_segs) / float(max_samples)))
+        for idx in range(0, len(valid_segs), step):
+            seg = valid_segs[idx]
+            mid_t = (int(seg["start_ms"]) + int(seg["end_ms"])) / 2000.0
+            if dur > 0.5:
+                mid_t = max(0.15, min(dur - 0.15, mid_t))
+            ts_list.append(round(mid_t, 2))
+    if not ts_list and dur > 1.0:
+        for frac in (0.18, 0.42, 0.65, 0.84):
+            ts_list.append(round(max(0.15, min(dur - 0.15, dur * frac)), 2))
+
+    if ts_list:
+        fmap = _read_frames_at_timestamps(video_path, ts_list[:max_samples], max_width=720)
+        if fmap:
+            return [(ts, fmap[ts]) for ts in sorted(fmap)]
+
+    # Fallback: read single image path or first frame
+    try:
+        from PIL import Image
+        import numpy as np
+
+        with Image.open(video_path) as im:
+            rgb = np.array(im.convert("RGB"))
+            return [(0.0, rgb)]
+    except Exception:
+        return []
+
+
+def _canvas_to_source_box(
+    x_c: float,
+    y_c: float,
+    w_c: float,
+    h_c: float,
+    *,
+    fg_x0: float,
+    fg_y0: float,
+    fg_w: float,
+    fg_h: float,
+    pw: int,
+    ph: int,
+    crop_ratio: float = 1.0,
+    mirror_video: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Map normalized [0..1] preview-canvas coordinates back to unflipped normalized source [0..1]."""
+    px1 = max(fg_x0, x_c * pw)
+    py1 = max(fg_y0, y_c * ph)
+    px2 = min(fg_x0 + fg_w, (x_c + w_c) * pw)
+    py2 = min(fg_y0 + fg_h, (y_c + h_c) * ph)
+    if px2 <= px1 + 4 or py2 <= py1 + 4:
+        return None
+
+    x1_fg = (px1 - fg_x0) / max(1.0, fg_w)
+    x2_fg = (px2 - fg_x0) / max(1.0, fg_w)
+    y1_fg = (py1 - fg_y0) / max(1.0, fg_h)
+    y2_fg = (py2 - fg_y0) / max(1.0, fg_h)
+
+    cr = max(0.5, min(1.0, float(crop_ratio or 1.0)))
+    x1_s = max(0.0, min(1.0, 0.5 + (x1_fg - 0.5) * cr))
+    x2_s = max(0.0, min(1.0, 0.5 + (x2_fg - 0.5) * cr))
+    y1_s = max(0.0, min(1.0, 0.5 + (y1_fg - 0.5) * cr))
+    y2_s = max(0.0, min(1.0, 0.5 + (y2_fg - 0.5) * cr))
+    w_s = max(0.02, x2_s - x1_s)
+    h_s = max(0.015, y2_s - y1_s)
+    if mirror_video:
+        x1_s = max(0.0, min(0.98, 1.0 - x2_s))
+
+    return {
+        "x_percent": round(x1_s, 3),
+        "y_percent": round(y1_s, 3),
+        "width_percent": round(min(1.0 - x1_s, w_s), 3),
+        "height_percent": round(min(1.0 - y1_s, h_s), 3),
+        "region": "bottom_sub",
+    }
+
+
+def _render_qa_preview_canvases(
+    samples: List[Tuple[float, Any]],
+    candidate_boxes: List[Dict[str, Any]],
+    dynamic_tracks: Optional[List[Dict[str, Any]]],
+    *,
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    frame_mode: str,
+    crop_ratio: float,
+    mirror_video: bool,
+    sub_y_canvas_pct: float,
+    frost_opacity: float = 0.22,
+    out_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Build lightweight 9:16 preview canvases (masked_only + annotated QA guide) for pre-render inspection."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter
+    import reup_pipeline
+
+    scale_p = 0.5
+    pw = max(270, int(round(out_w * scale_p)))
+    ph = max(480, int(round(out_h * scale_p)))
+    fg_x0, fg_y0, fg_w, fg_h = reup_pipeline.compute_canvas_layout(src_w, src_h, pw, ph, frame_mode)
+
+    previews: List[Dict[str, Any]] = []
+    for idx, (ts, src_rgb) in enumerate(samples):
+        im_src = Image.fromarray(src_rgb)
+        if mirror_video:
+            im_src = im_src.transpose(Image.FLIP_LEFT_RIGHT)
+        sw_i, sh_i = im_src.size
+        if crop_ratio < 0.999 and sw_i > 16 and sh_i > 16:
+            cw = max(8, int(round(sw_i * crop_ratio)))
+            ch = max(8, int(round(sh_i * crop_ratio)))
+            cx0 = (sw_i - cw) // 2
+            cy0 = (sh_i - ch) // 2
+            im_src = im_src.crop((cx0, cy0, cx0 + cw, cy0 + ch))
+
+        if frame_mode == "black_bg":
+            canvas = Image.new("RGB", (pw, ph), (12, 12, 14))
+        elif frame_mode == "white_bg":
+            canvas = Image.new("RGB", (pw, ph), (244, 244, 246))
+        else:
+            bg_img = im_src.resize((max(32, pw // 4), max(32, ph // 4)), Image.BILINEAR).filter(ImageFilter.GaussianBlur(radius=10))
+            canvas = bg_img.resize((pw, ph), Image.BILINEAR)
+
+        fg_img = im_src.resize((max(8, int(round(fg_w))), max(8, int(round(fg_h)))), Image.BILINEAR)
+        canvas.paste(fg_img, (int(round(fg_x0)), int(round(fg_y0))))
+
+        # Pick active mask boxes at timestamp ts
+        if dynamic_tracks:
+            active = [
+                t for t in dynamic_tracks
+                if float(t.get("start_sec") or 0.0) - 0.05 <= ts <= float(t.get("end_sec") or 0.0) + 0.05
+            ]
+            # Also include non-bottom persistent regions if any
+            active.extend(b for b in candidate_boxes if str(b.get("region") or "") != "bottom_sub")
+        else:
+            active = list(candidate_boxes)
+
+        for box in active:
+            bx, by, bw, bh = reup_pipeline._compute_subtitle_mask_rect(
+                src_w,
+                src_h,
+                pw,
+                ph,
+                frame_mode,
+                crop_ratio,
+                float(box.get("y_percent") or 0.76),
+                float(box.get("height_percent") or 0.08),
+                float(box.get("x_percent") or 0.04),
+                float(box.get("width_percent") or 0.92),
+                mirror_video=mirror_video,
+            )
+            rx1 = max(0, min(pw - 2, bx))
+            ry1 = max(0, min(ph - 2, by))
+            rx2 = max(rx1 + 2, min(pw, bx + bw))
+            ry2 = max(ry1 + 2, min(ph, by + bh))
+            patch = canvas.crop((rx1, ry1, rx2, ry2))
+            patch = patch.resize((max(8, (rx2 - rx1) // 8), max(4, (ry2 - ry1) // 8)), Image.BILINEAR)
+            patch = patch.resize((rx2 - rx1, ry2 - ry1), Image.BILINEAR).filter(ImageFilter.GaussianBlur(radius=14))
+            tint = Image.new("RGB", patch.size, (242, 244, 248))
+            frosted = Image.blend(patch, tint, max(0.22, min(0.55, float(frost_opacity or 0.22))))
+            canvas.paste(frosted, (rx1, ry1))
+
+        masked_np = np.array(canvas)
+        ann = canvas.copy()
+        draw = ImageDraw.Draw(ann)
+        for pct in (0.40, 0.50, 0.60, 0.70, 0.80, 0.90):
+            yy = int(ph * pct)
+            draw.line([(pw - 48, yy), (pw, yy)], fill=(255, 80, 80), width=2)
+            draw.text((pw - 46, max(0, yy - 12)), f"{int(pct * 100)}%", fill=(255, 220, 80))
+        sub_y_px = int(round(max(0.05, min(0.95, float(sub_y_canvas_pct or 0.80))) * ph))
+        draw.rectangle([(int(pw * 0.08), sub_y_px - 18), (int(pw * 0.92), sub_y_px + 18)], outline=(0, 235, 255), width=2)
+        draw.text((int(pw * 0.10), max(4, sub_y_px - 32)), f"VI SUB ({int(sub_y_canvas_pct * 100)}%)", fill=(0, 235, 255))
+
+        ann_path = None
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ann_path = out_dir / f"qa_preview_{idx}.jpg"
+            ann.save(ann_path, quality=88)
+
+        previews.append({
+            "ts": ts,
+            "masked_rgb": masked_np,
+            "ann_path": ann_path,
+            "fg_x0": fg_x0,
+            "fg_y0": fg_y0,
+            "fg_w": fg_w,
+            "fg_h": fg_h,
+            "pw": pw,
+            "ph": ph,
+        })
+    return previews
+
+
+def _scan_masked_preview_for_leaked_subtitles(
+    previews: List[Dict[str, Any]],
+    *,
+    crop_ratio: float,
+    mirror_video: bool,
+    ignore_watermarks: bool = True,
+    use_easyocr: bool = True,
+) -> List[Dict[str, Any]]:
+    """Run deterministic EasyOCR on masked preview lower zones to catch ANY leaked/uncovered Chinese sub glyphs."""
+    if not use_easyocr or not previews:
+        return []
+    try:
+        reader = _get_easyocr_reader()
+    except Exception:
+        return []
+
+    leaks: List[Dict[str, Any]] = []
+    for pv in previews:
+        rgb = pv["masked_rgb"]
+        fg_x0, fg_y0, fg_w, fg_h = pv["fg_x0"], pv["fg_y0"], pv["fg_w"], pv["fg_h"]
+        pw, ph = pv["pw"], pv["ph"]
+        strip_y0_px = max(0, int(round(fg_y0 + 0.45 * fg_h)))
+        strip_y1_px = min(ph, int(round(fg_y0 + fg_h)))
+        if strip_y1_px <= strip_y0_px + 20:
+            continue
+        strip = rgb[strip_y0_px:strip_y1_px, :, :]
+        try:
+            results = reader.readtext(strip, detail=1, paragraph=False)
+        except Exception:
+            continue
+        for box, txt, conf in (results or []):
+            c_val = float(conf or 0.0)
+            t_clean = str(txt or "").strip()
+            if c_val < 0.25 or not _contains_cjk_or_text(t_clean):
+                continue
+            xs = [pt[0] for pt in box]
+            ys = [pt[1] for pt in box]
+            x_c = max(0.0, min(xs) / float(pw))
+            w_c = max(0.01, (max(xs) - min(xs)) / float(pw))
+            y_c = (strip_y0_px + min(ys)) / float(ph)
+            h_c = max(0.01, (max(ys) - min(ys)) / float(ph))
+            src_box = _canvas_to_source_box(
+                x_c, y_c, w_c, h_c,
+                fg_x0=fg_x0, fg_y0=fg_y0, fg_w=fg_w, fg_h=fg_h, pw=pw, ph=ph,
+                crop_ratio=crop_ratio, mirror_video=mirror_video,
+            )
+            if not src_box:
+                continue
+            if ignore_watermarks and _is_corner_watermark(src_box):
+                continue
+            # Ignore narrow vertical corner stickers / tiny random edge specs without CJK
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
+            if not has_cjk and src_box["width_percent"] < 0.14:
+                continue
+            if src_box["y_percent"] < 0.48:
+                continue
+            src_box["sample_text"] = t_clean[:40]
+            src_box["confidence"] = round(c_val, 2)
+            src_box["has_cjk"] = has_cjk
+            leaks.append(src_box)
+    return leaks
+
+
+def _run_gemini_vision_qa(
+    annotated_paths: List[Path],
+    *,
+    has_mask: bool,
+    sub_y_canvas_pct: float,
+    fg_bounds: Tuple[float, float, float, float, int, int],
+    crop_ratio: float,
+    mirror_video: bool,
+) -> Optional[Dict[str, Any]]:
+    """Ask Gemini Vision AI QA whether the preview mask cleanly covers old Chinese subs & aligns VI subs."""
+    valid_paths = [p for p in annotated_paths if p and p.is_file()][:2]
+    if not valid_paths:
+        return None
+    try:
+        from google import genai
+        from google.genai import types
+        import reup_pipeline
+    except Exception:
+        return None
+
+    keys = reup_pipeline._get_gemini_keys()
+    if not keys:
+        return None
+    try:
+        from reup_pipeline import (
+            _make_gemini_client,
+            iter_gemini_candidates,
+            mark_gemini_pair_error,
+            mark_gemini_pair_success,
+        )
+    except Exception:
+        _make_gemini_client = None
+        iter_gemini_candidates = None
+        mark_gemini_pair_error = None
+        mark_gemini_pair_success = None
+
+    ocr_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    pairs = (
+        iter_gemini_candidates(keys, ocr_models)
+        if iter_gemini_candidates is not None
+        else [(k, m) for m in ocr_models for k in keys]
+    )
+
+    prompt = (
+        "You are a strict Visual QA inspector for a short-form Vietnamese video reup renderer.\n"
+        f"Look at the attached 9:16 preview frame(s). White/frosted blur boxes cover original subtitles (has_mask={has_mask}). "
+        f"The cyan box at ~{int(sub_y_canvas_pct * 100)}% marks where the new Vietnamese subtitle will sit.\n"
+        "Inspect carefully:\n"
+        "1. Is ANY original Chinese subtitle text in the lower half (y >= 0.45) still visible/uncovered or peeking above/below the frosted box? "
+        "(Ignore small corner logos/watermarks at top 25% or tiny side channel badges).\n"
+        "2. Is the frosted mask missing when subtitles exist, or wrongly placed mid-screen covering scene objects?\n"
+        "3. Does the cyan VI SUB band overlap/replace the covered subtitle (for portrait) or sit cleanly in the blurred bottom margin (for landscape)?\n"
+        "Return STRICT JSON ONLY:\n"
+        "{\n"
+        '  "passed": true or false,\n'
+        '  "chinese_sub_visible": true or false,\n'
+        '  "exposed_sub_boxes": [{"x_percent": 0.1, "y_percent": 0.72, "width_percent": 0.8, "height_percent": 0.08}],\n'
+        '  "mask_wrong_position": true or false,\n'
+        '  "vn_sub_aligned": true or false,\n'
+        '  "reason": "short explanation"\n'
+        "}"
+    )
+
+    fg_x0, fg_y0, fg_w, fg_h, pw, ph = fg_bounds
+    clients: Dict[str, Any] = {}
+    for key, model_name in pairs:
+        try:
+            client = clients.get(key) or (
+                _make_gemini_client(key, timeout_ms=35000) if _make_gemini_client else genai.Client(api_key=key)
+            )
+            clients[key] = client
+            contents: List[Any] = [prompt]
+            for ap in valid_paths:
+                contents.append(types.Part.from_bytes(data=ap.read_bytes(), mime_type="image/jpeg"))
+            res = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(temperature=0.1, response_mime_type="application/json"),
+            )
+            txt = (res.text or "").strip()
+            if txt.startswith("```"):
+                lines = [ln for ln in txt.splitlines() if not ln.strip().startswith("```")]
+                txt = "\n".join(lines).strip()
+            parsed = json.loads(txt)
+            if mark_gemini_pair_success is not None:
+                mark_gemini_pair_success(key, model_name)
+
+            exposed_src: List[Dict[str, Any]] = []
+            for rb in (parsed.get("exposed_sub_boxes") or []):
+                if not isinstance(rb, dict):
+                    continue
+                try:
+                    xc = float(rb.get("x_percent") or 0.0)
+                    yc = float(rb.get("y_percent") or 0.0)
+                    wc = float(rb.get("width_percent") or 0.0)
+                    hc = float(rb.get("height_percent") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if max(xc, yc, wc, hc) > 1.5:
+                    xc, yc, wc, hc = xc / 100.0, yc / 100.0, wc / 100.0, hc / 100.0
+                sb = _canvas_to_source_box(
+                    xc, yc, wc, hc,
+                    fg_x0=fg_x0, fg_y0=fg_y0, fg_w=fg_w, fg_h=fg_h, pw=pw, ph=ph,
+                    crop_ratio=crop_ratio, mirror_video=mirror_video,
+                )
+                if sb and sb["y_percent"] >= 0.48 and not _is_corner_watermark(sb):
+                    exposed_src.append(sb)
+
+            return {
+                "passed": bool(parsed.get("passed", True)),
+                "chinese_sub_visible": bool(parsed.get("chinese_sub_visible", False)),
+                "exposed_src_boxes": exposed_src,
+                "mask_wrong_position": bool(parsed.get("mask_wrong_position", False)),
+                "vn_sub_aligned": bool(parsed.get("vn_sub_aligned", True)),
+                "reason": str(parsed.get("reason") or ""),
+            }
+        except Exception as exc:
+            if mark_gemini_pair_error is not None:
+                mark_gemini_pair_error(key, model_name, exc)
+            continue
+    return None
+
+
+def qa_verify_and_refine_subtitle_mask(
+    source_video: str,
+    work_dir: str,
+    *,
+    duration_sec: float = 0.0,
+    src_w: int = 1080,
+    src_h: int = 1920,
+    out_w: int = 1080,
+    out_h: int = 1920,
+    frame_mode: str = "blur_bg",
+    crop_ratio: float = 1.0,
+    mirror_video: bool = False,
+    subtitle_position_mode: str = "auto_by_aspect",
+    subtitle_y_percent: float = 0.76,
+    subtitle_font_size: int = 44,
+    mask_boxes: Optional[List[Dict[str, Any]]] = None,
+    dynamic_tracks: Optional[List[Dict[str, Any]]] = None,
+    mask_frost_opacity: float = 0.22,
+    max_sub_height_percent: float = 0.09,
+    ignore_watermarks: bool = True,
+    segments: Optional[List[Dict[str, Any]]] = None,
+    use_gemini: bool = True,
+    use_easyocr: bool = True,
+    log_cb: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Pre-render Visual QA gate: preview frosted cover + VI sub band on sampled frames & self-heal leaks."""
+    import reup_pipeline
+
+    cand_boxes = [dict(b) for b in (mask_boxes or []) if isinstance(b, dict)]
+    cand_tracks = [dict(t) for t in (dynamic_tracks or []) if isinstance(t, dict)]
+    samples = _read_qa_sample_frames(source_video, duration_sec, segments=segments, max_samples=4)
+    if not samples:
+        return {
+            "passed": True,
+            "healed": False,
+            "mask_boxes": cand_boxes,
+            "clear_dynamic_tracks": False,
+            "qa_reason": "no_frames_to_verify",
+        }
+
+    qa_dir = Path(work_dir) / "sub_detect" / "qa_preview"
+    eff_max_h = max(0.06, min(float(max_sub_height_percent or 0.09), 0.18))
+    cur_boxes = list(cand_boxes)
+    cur_tracks = list(cand_tracks)
+    healed = False
+    clear_dyn = False
+    reasons: List[str] = []
+
+    for attempt in range(2):
+        layout_boxes = cur_boxes or cur_tracks
+        ref_y = float(cur_boxes[0]["y_percent"]) if cur_boxes else 0.76
+        ref_h = float(cur_boxes[0]["height_percent"]) if cur_boxes else 0.08
+        ref_x = float(cur_boxes[0]["x_percent"]) if cur_boxes else 0.04
+        ref_w = float(cur_boxes[0]["width_percent"]) if cur_boxes else 0.92
+        sub_lay = reup_pipeline.compute_effective_subtitle_layout(
+            src_w, src_h, out_w, out_h,
+            frame_mode=frame_mode,
+            crop_ratio=crop_ratio,
+            subtitle_position_mode=subtitle_position_mode,
+            subtitle_y_percent=subtitle_y_percent,
+            mask_boxes=layout_boxes,
+            mask_y_percent=ref_y,
+            mask_height_percent=ref_h,
+            mask_x_percent=ref_x,
+            mask_width_percent=ref_w,
+            mirror_video=mirror_video,
+            subtitle_font_size=subtitle_font_size,
+        )
+
+        previews = _render_qa_preview_canvases(
+            samples, cur_boxes, cur_tracks,
+            src_w=src_w, src_h=src_h, out_w=out_w, out_h=out_h,
+            frame_mode=frame_mode, crop_ratio=crop_ratio, mirror_video=mirror_video,
+            sub_y_canvas_pct=float(sub_lay["subtitle_y_percent"]),
+            frost_opacity=mask_frost_opacity,
+            out_dir=qa_dir,
+        )
+
+        ocr_leaks = _scan_masked_preview_for_leaked_subtitles(
+            previews,
+            crop_ratio=crop_ratio,
+            mirror_video=mirror_video,
+            ignore_watermarks=ignore_watermarks,
+            use_easyocr=use_easyocr,
+        )
+
+        gemini_res: Optional[Dict[str, Any]] = None
+        if attempt == 0 and use_gemini and previews:
+            p0 = previews[0]
+            ann_paths = [pv["ann_path"] for pv in previews if pv.get("ann_path")][:2]
+            gemini_res = _run_gemini_vision_qa(
+                ann_paths,
+                has_mask=bool(cur_boxes or cur_tracks),
+                sub_y_canvas_pct=float(sub_lay["subtitle_y_percent"]),
+                fg_bounds=(p0["fg_x0"], p0["fg_y0"], p0["fg_w"], p0["fg_h"], p0["pw"], p0["ph"]),
+                crop_ratio=crop_ratio,
+                mirror_video=mirror_video,
+            )
+
+        all_leaks = list(ocr_leaks)
+        if gemini_res:
+            all_leaks.extend(gemini_res.get("exposed_src_boxes") or [])
+            if gemini_res.get("reason"):
+                reasons.append(gemini_res["reason"])
+
+        needs_heal = bool(all_leaks)
+        if gemini_res and (not gemini_res.get("passed", True)) and (
+            gemini_res.get("chinese_sub_visible") or gemini_res.get("mask_wrong_position")
+        ) and all_leaks:
+            needs_heal = True
+
+        if not needs_heal:
+            if gemini_res and gemini_res.get("passed") is False and cur_boxes:
+                # Gemini disliked something subtle even though no exposed bottom box returned
+                reasons.append("qa_minor_flag")
+            break
+
+        # Build healed bottom_sub union box over leaked glyphs (+ existing valid bottom_sub if compatible)
+        valid_bottom_existing = [
+            b for b in cur_boxes
+            if str(b.get("region") or "bottom_sub") == "bottom_sub"
+            and 0.48 <= float(b.get("y_percent") or 0.0) <= 0.94
+        ]
+        # Drop mismatched old box if all leaks sit far outside (>0.12 away vertically)
+        leak_y1 = min(float(l["y_percent"]) for l in all_leaks)
+        leak_y2 = max(float(l["y_percent"]) + float(l["height_percent"]) for l in all_leaks)
+        compatible_existing = [
+            b for b in valid_bottom_existing
+            if abs((float(b["y_percent"]) + float(b["height_percent"]) * 0.5) - ((leak_y1 + leak_y2) * 0.5)) <= 0.10
+        ]
+        merge_pool = compatible_existing + all_leaks
+        mx1 = max(0.02, min(float(b["x_percent"]) for b in merge_pool) - 0.04)
+        mx2 = min(0.98, max(float(b["x_percent"]) + float(b["width_percent"]) for b in merge_pool) + 0.04)
+        my1 = max(0.48, min(float(b["y_percent"]) for b in merge_pool) - 0.012)
+        my2 = min(0.95, max(float(b["y_percent"]) + float(b["height_percent"]) for b in merge_pool) + 0.014)
+
+        raw_h = my2 - my1
+        cap_h = max(eff_max_h, min(0.16, raw_h + 0.01))
+        final_h = max(0.08, min(cap_h, raw_h))
+        if final_h < raw_h:
+            # Anchor near bottom of leaked subtitle strokes so descenders stay covered
+            my1 = max(0.48, my2 - final_h)
+
+        mw = max(0.30, min(1.0 - mx1, mx2 - mx1))
+        if mw < 0.72:
+            mx1 = min(mx1, 0.08)
+            mw = max(mw, min(0.84, 0.92 - mx1))
+
+        healed_box = {
+            "x_percent": round(mx1, 3),
+            "y_percent": round(my1, 3),
+            "width_percent": round(mw, 3),
+            "height_percent": round(final_h, 3),
+            "region": "bottom_sub",
+            "sample_text": str(all_leaks[0].get("sample_text") or "")[:40],
+            "confidence": 0.95,
+        }
+        other_boxes = [b for b in cur_boxes if str(b.get("region") or "") not in ("", "bottom_sub", "mid_text")]
+        cur_boxes = [healed_box] + other_boxes
+        if cur_tracks:
+            cur_tracks = []
+            clear_dyn = True
+        healed = True
+        reasons.append(f"healed_leak_y={my1:.3f}_h={final_h:.3f}")
+        if log_cb:
+            log_cb(f"🛠️ [AI QA] Phát hiện sub gốc còn lộ ({len(all_leaks)} vùng) -> tự chỉnh khung che Y={int(my1*100)}% H={int(final_h*100)}%")
+
+    top_box = cur_boxes[0] if cur_boxes else None
+    return {
+        "passed": True,
+        "healed": healed,
+        "mask_boxes": cur_boxes,
+        "clear_dynamic_tracks": clear_dyn,
+        "mask_x_percent": float(top_box["x_percent"]) if top_box else None,
+        "mask_y_percent": float(top_box["y_percent"]) if top_box else None,
+        "mask_width_percent": float(top_box["width_percent"]) if top_box else None,
+        "mask_height_percent": float(top_box["height_percent"]) if top_box else None,
+        "qa_reason": "; ".join(dict.fromkeys(reasons)) or "qa_clean",
+    }

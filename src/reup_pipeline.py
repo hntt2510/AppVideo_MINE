@@ -3784,6 +3784,72 @@ def run_reup_pipeline(
         mirror_video=mirror_video,
         subtitle_font_size=int(cfg.get("subtitle_font_size", 44)),
     )
+    if (
+        mask_old_sub
+        and mask_mode != "manual"
+        and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none"
+        and bool(cfg.get("qa_verify_ocr_before_render", True))
+    ):
+        try:
+            from reup_studio.subtitle_detector import qa_verify_and_refine_subtitle_mask
+            _emit_log("🔍 [AI QA] Tự kiểm tra lại vị trí khung che & chữ Việt trên khung hình xem trước...", progress=79)
+            qa_res = qa_verify_and_refine_subtitle_mask(
+                source_video,
+                work_dir,
+                duration_sec=orig_dur_sec,
+                src_w=int(vinfo.get("width") or 1080),
+                src_h=int(vinfo.get("height") or 1920),
+                out_w=out_w,
+                out_h=out_h,
+                frame_mode=frame_mode,
+                crop_ratio=crop_ratio,
+                mirror_video=mirror_video,
+                subtitle_position_mode=str(cfg.get("subtitle_position_mode") or "auto_by_aspect"),
+                subtitle_y_percent=float(cfg.get("subtitle_y_percent", 0.76)),
+                subtitle_font_size=int(cfg.get("subtitle_font_size", 44)),
+                mask_boxes=layout_boxes,
+                dynamic_tracks=dynamic_tracks,
+                mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.22)),
+                max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
+                segments=segments_in,
+                use_gemini=(str(cfg.get("ocr_engine") or "auto").lower() != "easyocr"),
+                use_easyocr=True,
+                log_cb=lambda m: _emit_log(m),
+            )
+            if qa_res.get("healed") and qa_res.get("mask_boxes"):
+                detected_boxes = list(qa_res["mask_boxes"])
+                if qa_res.get("clear_dynamic_tracks"):
+                    dynamic_tracks = []
+                render_boxes = dynamic_tracks or detected_boxes
+                layout_boxes = detected_boxes or dynamic_tracks
+                if qa_res.get("mask_y_percent") is not None:
+                    cfg["mask_y_percent"] = float(qa_res["mask_y_percent"])
+                    cfg["mask_height_percent"] = float(qa_res["mask_height_percent"])
+                    cfg["mask_x_percent"] = float(qa_res["mask_x_percent"] or cfg.get("mask_x_percent", 0.04))
+                    cfg["mask_width_percent"] = float(qa_res["mask_width_percent"] or cfg.get("mask_width_percent", 0.92))
+                sub_layout = compute_effective_subtitle_layout(
+                    int(vinfo.get("width") or 1080),
+                    int(vinfo.get("height") or 1920),
+                    out_w,
+                    out_h,
+                    frame_mode=frame_mode,
+                    crop_ratio=crop_ratio,
+                    subtitle_position_mode=str(cfg.get("subtitle_position_mode") or "auto_by_aspect"),
+                    subtitle_y_percent=float(cfg.get("subtitle_y_percent", 0.76)),
+                    mask_boxes=layout_boxes,
+                    mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
+                    mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
+                    mask_x_percent=float(cfg.get("mask_x_percent", 0.04)),
+                    mask_width_percent=float(cfg.get("mask_width_percent", 0.92)),
+                    mirror_video=mirror_video,
+                    subtitle_font_size=int(cfg.get("subtitle_font_size", 44)),
+                )
+            else:
+                _emit_log(f"✅ [AI QA] Đạt chuẩn ({qa_res.get('qa_reason', 'ok')})")
+        except Exception as qa_exc:
+            _emit_log(f"⚠️ [AI QA] Bỏ qua bước kiểm tra phụ ({qa_exc})")
+
     ass_path = os.path.join(work_dir, "reup_subs.ass")
     write_reup_ass_subtitles(
         enriched_segs,

@@ -37,6 +37,7 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "ocr_tracking_mode": "static_sub_only",  # static_sub_only | dynamic_sub_only | all_text
     "mask_ignore_watermarks": True,
     "auto_detect_sub_box": True,
+    "qa_verify_ocr_before_render": True,
     "subtitle_cover_mode": "frosted_white",  # frosted_white | feathered_blur | blur_band | solid_box | none
     "mask_blur_strength": 18,
     "mask_feather_px": 16,
@@ -166,6 +167,7 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if merged.get("ocr_tracking_mode") not in ("static_sub_only", "dynamic_sub_only", "all_text"):
         merged["ocr_tracking_mode"] = "static_sub_only"
     merged["mask_ignore_watermarks"] = bool(merged.get("mask_ignore_watermarks", True))
+    merged["qa_verify_ocr_before_render"] = bool(merged.get("qa_verify_ocr_before_render", True))
     clean_boxes = []
     for box in (merged.get("manual_mask_boxes") or []):
         if not isinstance(box, dict):
