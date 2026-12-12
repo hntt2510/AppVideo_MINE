@@ -175,6 +175,15 @@ def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def _summarize_boxes_result(boxes: List[Dict[str, Any]], source: str) -> Dict[str, Any]:
     """Build unified detector response from >=1 validated `mask_boxes`."""
+    norm_boxes: List[Dict[str, Any]] = []
+    for box in boxes:
+        nb = dict(box)
+        if str(nb.get("region") or "bottom_sub") == "bottom_sub" and float(nb.get("width_percent") or 0.0) < 0.86:
+            # Bottom subtitle strips span full caption width across long/short Chinese dialogue turns
+            nb["x_percent"] = min(float(nb.get("x_percent") or 0.06), 0.06)
+            nb["width_percent"] = round(min(1.0 - nb["x_percent"], max(float(nb.get("width_percent") or 0.88), 0.88)), 3)
+        norm_boxes.append(nb)
+    boxes = norm_boxes
     # Sort so bottom_sub becomes the primary mask_y_percent/mask_height_percent for backward compatibility
     bottom_cands = [b for b in boxes if (b["y_percent"] + b["height_percent"] / 2.0) >= 0.50]
     primary = max(bottom_cands, key=lambda b: b["confidence"]) if bottom_cands else max(boxes, key=lambda b: b["width_percent"] * b["height_percent"])
@@ -1571,9 +1580,9 @@ def qa_verify_and_refine_subtitle_mask(
             my1 = max(0.48, my2 - final_h)
 
         mw = max(0.30, min(1.0 - mx1, mx2 - mx1))
-        if mw < 0.72:
-            mx1 = min(mx1, 0.08)
-            mw = max(mw, min(0.84, 0.92 - mx1))
+        if mw < 0.86:
+            mx1 = min(mx1, 0.06)
+            mw = max(mw, min(1.0 - mx1, 0.88))
 
         healed_box = {
             "x_percent": round(mx1, 3),
