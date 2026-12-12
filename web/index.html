@@ -4936,7 +4936,7 @@
           <!-- Video Player Display -->
           <div v-show="previewMode === 'video'" class="w-full flex flex-col items-center">
             <div class="w-[300px] h-[533px] bg-black rounded-3xl overflow-hidden shadow-2xl border-4 border-slate-800 relative flex items-center justify-center group">
-              <video v-if="latestVideoUrl" :src="latestVideoUrl" controls autoplay loop
+              <video ref="studioPreviewPlayer" v-if="latestVideoUrl" :src="latestVideoUrl" controls preload="metadata"
                 class="w-full h-full object-cover"></video>
               <div v-else class="text-center p-6 text-slate-400 text-xs space-y-2">
                 <i class="fa-solid fa-video-slash text-4xl text-slate-600"></i>
@@ -9800,6 +9800,11 @@
             .catch(() => {});
         },
         currentTab(newTab) {
+          try {
+            if (newTab !== 'studio' && this.$refs.studioPreviewPlayer && typeof this.$refs.studioPreviewPlayer.pause === 'function') {
+              this.$refs.studioPreviewPlayer.pause();
+            }
+          } catch(e) {}
           const hasStudio = !this.isStudioStandalone || Boolean(this.studioConn && this.studioConn.apiUrl);
           if (newTab === 'market' && hasStudio) {
             this.refreshCrawlCenter(false);
