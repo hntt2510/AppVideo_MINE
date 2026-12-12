@@ -98,3 +98,32 @@ def test_subtitle_layout_centers_text_inside_slim_mask():
     assert lay["mode"] == "at_old_sub"
     # Vertical center of box [0.76 .. 0.84] is 0.80 -> baseline sits tightly around ~0.81
     assert 0.78 <= lay["subtitle_y_percent"] <= 0.835
+
+
+def test_static_sub_only_never_hijacks_mid_screen_text(tmp_path, monkeypatch):
+    fr = tmp_path / "frame_0.jpg"
+    Image.new("RGB", (540, 960), (20, 20, 20)).save(fr)
+    monkeypatch.setattr(subtitle_detector, "_extract_sample_frames", lambda *a, **k: [fr])
+    monkeypatch.setattr(subtitle_detector, "_annotate_single_frame", lambda src, dst: fr)
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_detect_with_gemini_vision",
+        lambda *a, **k: {
+            "detected": True,
+            "source": "gemini_vision_ocr",
+            "mask_boxes": [
+                {"x_percent": 0.25, "y_percent": 0.35, "width_percent": 0.50, "height_percent": 0.06, "region": "mid_text", "confidence": 0.92},
+            ],
+        },
+    )
+
+    det = subtitle_detector.detect_subtitle_band(
+        str(fr),
+        str(tmp_path),
+        ffmpeg_exe="ffmpeg",
+        tracking_mode="static_sub_only",
+        use_gemini=True,
+        use_easyocr=False,
+    )
+    assert det["detected"] is False
+    assert det["mask_boxes"] == []

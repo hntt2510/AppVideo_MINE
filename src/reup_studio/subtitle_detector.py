@@ -920,8 +920,7 @@ def detect_subtitle_band(
                 if str(b.get("region") or "").lower() == "bottom_sub"
                 or (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.48
             ]
-            if sub_cands:
-                raw_boxes = sub_cands
+            raw_boxes = sub_cands
 
     if not raw_boxes:
         return {
