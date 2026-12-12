@@ -326,7 +326,7 @@ def _detect_with_easyocr(frames: List[Path]) -> Optional[Dict[str, Any]]:
         return None
 
     hits: List[Tuple[int, float, float, float, float, str, float]] = []
-    for f_idx, fp in enumerate(frames[:4]):
+    for f_idx, fp in enumerate(frames[:6]):
         try:
             with Image.open(fp) as im:
                 rgb = im.convert("RGB")

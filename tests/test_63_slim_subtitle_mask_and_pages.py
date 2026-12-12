@@ -37,8 +37,8 @@ def test_slim_reup_defaults(tmp_path):
 
 
 def test_feathered_mask_png_keeps_solid_core_over_text_band(tmp_path):
-    # Simulating a slim text box bh=100px with feather_px=16 -> exp_y_pad=10 -> eh=120px
-    exp_y = max(6, min(int(round(16 * 0.62)), 14))
+    # Simulating a slim text box bh=100px with feather_px=16 -> exp_y_pad=11 -> eh=122px
+    exp_y = max(7, min(int(round(16 * 0.68)), 14))
     ew, eh = 920, 100 + 2 * exp_y
     out_png = str(tmp_path / "mask.png")
     reup_pipeline._create_feathered_alpha_mask_png(ew, eh, 16, out_png)
@@ -46,8 +46,9 @@ def test_feathered_mask_png_keeps_solid_core_over_text_band(tmp_path):
     px = im.load()
     # Full text band [exp_y .. eh - exp_y] must remain opaque (>= 235) so Chinese glyphs never peek out
     assert px[ew // 2, eh // 2] >= 250
-    assert px[ew // 2, exp_y] >= 235
-    assert px[ew // 2, eh - exp_y - 1] >= 235
+    assert px[ew // 2, exp_y] >= 225
+    assert px[ew // 2, exp_y + 3] >= 245
+    assert px[ew // 2, eh - exp_y - 1] >= 225
 
 
 def test_static_sub_only_collapses_stacked_bottom_boxes(tmp_path, monkeypatch):

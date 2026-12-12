@@ -2915,8 +2915,8 @@ def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, o
 
     w = max(32, int(width))
     h = max(32, int(height))
-    pad_x = max(4, min(int(round((feather_px or 16) * 0.45)), w // 5))
-    pad_y = max(2, min(int(round((feather_px or 16) * 0.25)), h // 6))
+    pad_x = max(6, min(int(round((feather_px or 16) * 0.65)), w // 5))
+    pad_y = max(2, min(int(round((feather_px or 16) * 0.22)), h // 6))
     # Keep a solid opaque center (>=55% width/height) so underlying text is 100% hidden
     if (w - 2 * pad_x) < int(w * 0.55):
         pad_x = max(3, int(w * 0.18))
@@ -2925,9 +2925,9 @@ def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, o
 
     mask = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(mask)
-    rad = max(5, min(pad_x, max(4, pad_y * 2), 18))
+    rad = max(8, min(pad_x, max(6, pad_y * 2), 22))
     draw.rounded_rectangle([pad_x, pad_y, max(pad_x + 4, w - pad_x - 1), max(pad_y + 4, h - pad_y - 1)], radius=rad, fill=255)
-    blur_r = max(2.5, min(float(max(pad_x, pad_y * 2)) * 0.45, 7.5))
+    blur_r = max(3.5, min(float(max(pad_x, pad_y * 2)) * 0.58, 9.5))
     mask = mask.filter(ImageFilter.GaussianBlur(radius=blur_r))
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     mask.save(out_path, format="PNG")
@@ -3138,12 +3138,12 @@ def render_reup_video(
             n_boxes = len(raw_boxes)
             blur_strength = max(4, min(int(mask_blur_strength or 18), 35))
             feather_px = max(6, min(int(mask_feather_px or 16), 96))
-            sigma = max(5.5, min(28.0, blur_strength * (0.85 if cover_mode == "frosted_white" else 0.72)))
-            low_h = max(320, int(round(out_h / 4)))
+            sigma = max(12.0, min(32.0, blur_strength * (0.95 if cover_mode == "frosted_white" else 0.80)))
+            low_h = max(240, int(round(out_h / 6)))
 
             filters.append(f"{cur}split=2[cur_unblurred][cur_for_blur]")
             blur_out_lbl = "[fb_0]" if n_boxes == 1 else "[full_blur_src]"
-            blur_chain = f"[cur_for_blur]scale=270:{low_h},gblur=sigma={sigma:.1f},scale={out_w}:{out_h}:flags=bicubic"
+            blur_chain = f"[cur_for_blur]scale=180:{low_h},gblur=sigma={sigma:.1f},scale={out_w}:{out_h}:flags=bicubic"
             if cover_mode == "frosted_white":
                 frost_op = max(0.10, min(float(mask_frost_opacity or 0.22), 0.70))
                 keep = max(0.20, 1.0 - frost_op)
@@ -3163,7 +3163,7 @@ def render_reup_video(
             resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], int, int, int, int]] = []
             size_counts: Dict[Tuple[int, int], int] = {}
             exp_x_pad = max(8, min(feather_px, 22))
-            exp_y_pad = max(6, min(int(round(feather_px * 0.62)), 14))
+            exp_y_pad = max(7, min(int(round(feather_px * 0.68)), 14))
             for box in raw_boxes:
                 bx, by, bw, bh = _compute_subtitle_mask_rect(
                     src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
