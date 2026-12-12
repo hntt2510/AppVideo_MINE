@@ -1280,6 +1280,7 @@ def _scan_masked_preview_for_leaked_subtitles(
             results = reader.readtext(strip, detail=1, paragraph=False)
         except Exception:
             continue
+        frame_hits: List[Dict[str, Any]] = []
         for box, txt, conf in (results or []):
             c_val = float(conf or 0.0)
             t_clean = str(txt or "").strip()
@@ -1304,12 +1305,20 @@ def _scan_masked_preview_for_leaked_subtitles(
             has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
             if not has_cjk and src_box["width_percent"] < 0.14:
                 continue
-            if src_box["y_percent"] < 0.48:
+            # Bottom dialogue subtitles sit in [0.60..0.92]; text higher up (e.g. chest apron tags at 0.55) is scene text
+            if src_box["y_percent"] < 0.60:
                 continue
             src_box["sample_text"] = t_clean[:40]
             src_box["confidence"] = round(c_val, 2)
             src_box["has_cjk"] = has_cjk
-            leaks.append(src_box)
+            frame_hits.append(src_box)
+
+        # Reject dense multi-line product/packaging/label text dumps spanning >20% vertically on a single close-up shot
+        if len(frame_hits) >= 4:
+            span_y = max(h["y_percent"] + h["height_percent"] for h in frame_hits) - min(h["y_percent"] for h in frame_hits)
+            if span_y > 0.20:
+                continue
+        leaks.extend(frame_hits)
     return leaks
 
 
@@ -1361,9 +1370,9 @@ def _run_gemini_vision_qa(
         f"Look at the attached 9:16 preview frame(s). White/frosted blur boxes cover original subtitles (has_mask={has_mask}). "
         f"The cyan box at ~{int(sub_y_canvas_pct * 100)}% marks where the new Vietnamese subtitle will sit.\n"
         "Inspect carefully:\n"
-        "1. Is ANY original Chinese subtitle text in the lower half (y >= 0.45) still visible/uncovered or peeking above/below the frosted box? "
-        "(Ignore small corner logos/watermarks at top 25% or tiny side channel badges).\n"
-        "2. Is the frosted mask missing when subtitles exist, or wrongly placed mid-screen covering scene objects?\n"
+        "1. Is ANY burned-in spoken Chinese dialogue subtitle in the lower half (y >= 0.60) still visible/uncovered or peeking above/below the frosted box? "
+        "(Ignore small corner logos/watermarks, and IGNORE small printed text on product bottles, packaging labels, signs, or clothing close-ups — ONLY check large burned-in spoken dialogue subtitles). "
+        "2. Is the frosted mask missing when spoken subtitles exist, or wrongly placed mid-screen covering scene objects/aprons?\n"
         "3. Does the cyan VI SUB band overlap/replace the covered subtitle (for portrait) or sit cleanly in the blurred bottom margin (for landscape)?\n"
         "Return STRICT JSON ONLY:\n"
         "{\n"
@@ -1535,11 +1544,21 @@ def qa_verify_and_refine_subtitle_mask(
                 mirror_video=mirror_video,
             )
 
-        all_leaks = list(ocr_leaks)
-        if gemini_res:
-            all_leaks.extend(gemini_res.get("exposed_src_boxes") or [])
-            if gemini_res.get("reason"):
-                reasons.append(gemini_res["reason"])
+        gemini_exposed = list(gemini_res.get("exposed_src_boxes") or []) if gemini_res else []
+        if gemini_res and gemini_res.get("reason"):
+            reasons.append(gemini_res["reason"])
+
+        if gemini_exposed:
+            all_leaks = gemini_exposed
+        elif gemini_res and gemini_res.get("passed") is True and not gemini_res.get("chinese_sub_visible") and not gemini_res.get("mask_wrong_position"):
+            # Gemini Visual QA confirmed clean; only keep tight offline OCR leaks if localized (not background clutter)
+            if ocr_leaks:
+                ocr_span = max(l["y_percent"] + l["height_percent"] for l in ocr_leaks) - min(l["y_percent"] for l in ocr_leaks)
+                all_leaks = list(ocr_leaks) if (len(ocr_leaks) <= 4 and ocr_span <= 0.14) else []
+            else:
+                all_leaks = []
+        else:
+            all_leaks = list(ocr_leaks)
 
         needs_heal = bool(all_leaks)
         if gemini_res and (not gemini_res.get("passed", True)) and (
