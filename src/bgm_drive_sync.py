@@ -183,8 +183,6 @@ def is_likely_vocal_track(
     if isinstance(meta, dict) and "has_vocal" in meta:
         return bool(meta.get("has_vocal"))
     fn_low = str(filename or "").lower().strip()
-    if fn_low.startswith(("funny_", "upbeat_", "tension_", "horror_", "epic_", "lofi_", "curious_", "gentle_", "sad_", "phonk_", "cine_")):
-        return False
     combined = f"{fn_low} {str(display_name or '').lower()}".strip()
     combined_ascii = _strip_accents(combined)
     norm_ascii = re.sub(r"[^a-z0-9]+", " ", combined_ascii).strip()
@@ -198,11 +196,11 @@ def is_likely_vocal_track(
     vocal_markers = (
         "vietsub", "lyric", "lyrics", "ft.", " feat ", "featuring",
         "official music video", "official mv", "vocal", "karaoke",
-        "lullaby", "asphyxia", "beast fiction", "beast-fiction",
+        "lullaby", "rauf faik", "asphyxia", "beast fiction", "beast-fiction",
         "tuy hong nhan", "noi nho tua thien ha", "nu cuoi cua co ay",
-        "you don t know me", "you don't know me", "despair looked at her",
-        "nevada", "cartoon jeja on on", "cartoon-jeja-on-on",
-        "cartoon on on",
+        "you don t know me", "you don't know me", "you dont know me",
+        "despair looked at her", "nevada", "cartoon jeja on on",
+        "cartoon-jeja-on-on", "cartoon on on", "on and on",
     )
     return any(m in combined_ascii or m in norm_ascii for m in vocal_markers)
 
@@ -612,11 +610,11 @@ def _scan_local_bgm_entries(bgm_dir: Path) -> List[Dict[str, Any]]:
 
 
 def get_bgm_catalog(
-    include_local_only: bool = True,
+    include_local_only: bool = False,
     manifest_path: Optional[Path] = None,
     bgm_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Build UI catalog options with AI Concept mode, Random, Category tags & individual tracks."""
+    """Build UI catalog options with AI Concept mode, Random, Category tags & individual Drive tracks only."""
     manifest_path = manifest_path or BGM_MANIFEST_PATH
     bgm_dir = bgm_dir or BGM_DIR
     manifest = load_bgm_manifest(auto_sync=True, manifest_path=manifest_path)
@@ -633,7 +631,7 @@ def get_bgm_catalog(
             it["has_vocal"] = is_likely_vocal_track(fname, str(it.get("name") or ""), it)
         by_cat.setdefault(cat, []).append(it)
 
-    if include_local_only and (not manifest.get("live_synced") or not raw_items) and bgm_dir.is_dir():
+    if include_local_only and not manifest.get("live_synced") and not raw_items and bgm_dir.is_dir():
         for entry in _scan_local_bgm_entries(bgm_dir):
             if entry["filename"].lower() not in seen_files:
                 raw_items.append(entry)
@@ -733,18 +731,19 @@ def infer_bgm_mood_from_script(
     *,
     title: str = "",
     caption: str = "",
+    story_context: str = "",
     segments: Optional[List[Dict[str, Any]]] = None,
     translation_mode: str = "genz_viet",
     script_bgm_mood: Optional[Any] = None,
     script_bgm_reason: str = "",
 ) -> Tuple[List[str], str]:
-    """Derive prioritized BGM category tags + human reason from script text, Gemini hint, and tone."""
+    """Derive prioritized BGM category tags + human reason from script text, story_context, Gemini hint, and tone."""
     seg_texts = [
         str(s.get("vi_text") or s.get("vi") or s.get("text") or "").strip()
         for s in (segments or [])[:25]
         if isinstance(s, dict)
     ]
-    raw_blob = f"{title} {caption} {' '.join(seg_texts)}".strip()
+    raw_blob = f"{title} {caption} {story_context} {' '.join(seg_texts)}".strip()
     blob_ascii = _strip_accents(raw_blob).lower()
 
     ordered_moods: List[str] = []
@@ -765,9 +764,9 @@ def infer_bgm_mood_from_script(
     # 1. Strong content-concept rules from actual script keywords (override generic tone defaults)
     horror_kw = ("kinh di", "rung ron", "am anh", "ma mi", "con ma", "bong ma", "xac song", "zombie", "nghia dia", "ma quy", "con quy", "hu doa", "ma am")
     chase_kw = ("ca map", "ruot duoi", "duoi theo", "chay ban song", "sap sap", "thoat hiem", "dung tim", "nguy hiem", "qua bay", "boss", "quai vat", "giet")
-    funny_kw = ("tau hai", "cuoi", "tu huy", "bop team", "vo tri", "ca khia", "con dung cai nit", "ao ma", "toang", "het cuu", "ngao")
+    funny_kw = ("thi cu", "quay cop", "tau hai", "cuoi", "tu huy", "bop team", "vo tri", "ca khia", "con dung cai nit", "ao ma", "toang", "het cuu", "ngao", "hai huoc", "bua", "troll")
     sad_kw = ("tram cam", "khoc", "toi nghiep", "bo roi", "co don", "roi nuoc mat", "xot xa", "nghen ngao")
-    science_kw = ("vat ly", "nguyen ly", "thi nghiem", "co che", "ap suat", "tu truong", "dien tich", "tai sao", "vi sao")
+    science_kw = ("vat ly", "nguyen ly", "thi nghiem", "co che", "ap suat", "tu truong", "dien tich", "tai sao", "vi sao", "khoa hoc", "kham pha", "bi an", "ky la", "su that")
     cooking_kw = ("nau an", "chien", "thit kho", "uop", "chao nong", "hao com", "mon ngon", "hap tom")
     cleaning_kw = ("don nha", "don bep", "sach bong", "bai rac", "bua bon", "cai tao", "lot xac")
 
@@ -844,6 +843,7 @@ def select_bgm_for_script(
     *,
     title: str = "",
     caption: str = "",
+    story_context: str = "",
     segments: Optional[List[Dict[str, Any]]] = None,
     translation_mode: str = "genz_viet",
     profile_slug: str = "",
@@ -854,7 +854,7 @@ def select_bgm_for_script(
     manifest_path: Optional[Path] = None,
     bgm_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Choose the best BGM file for a video AFTER script/TTS generation, excluding vocal songs in auto modes."""
+    """Choose the best Drive-only BGM track for a video AFTER script/TTS generation based on context."""
     manifest_path = manifest_path or BGM_MANIFEST_PATH
     bgm_dir = bgm_dir or BGM_DIR
     choice = str(bgm_choice or "auto_ai").strip()
@@ -864,15 +864,14 @@ def select_bgm_for_script(
 
     manifest = load_bgm_manifest(auto_sync=True, manifest_path=manifest_path)
     drive_items = [dict(it) for it in (manifest.get("items") or []) if str(it.get("filename") or "").strip()]
+    if not drive_items:
+        return None
+
     for it in drive_items:
         it["category"] = str(it.get("category") or _infer_bgm_category(it["filename"])).strip()
-        if "has_vocal" not in it:
-            it["has_vocal"] = is_likely_vocal_track(it["filename"], str(it.get("name") or ""), it)
-        it["_from_drive"] = True
-
-    local_entries = _scan_local_bgm_entries(bgm_dir)
-    for le in local_entries:
-        le["_from_drive"] = False
+        it["has_vocal"] = bool(it.get("has_vocal")) or is_likely_vocal_track(
+            it["filename"], str(it.get("name") or ""), {k: v for k, v in it.items() if k != "has_vocal"}
+        )
 
     recent_set = {str(fn).strip().lower() for fn in (recent_filenames or []) if str(fn).strip()}
 
@@ -881,7 +880,6 @@ def select_bgm_for_script(
             return None
         fresh = [it for it in pool if str(it.get("filename") or "").lower() not in recent_set]
         cands = fresh or pool
-        # Shuffle order slightly while preferring cached/Drive-present items cleanly
         random.shuffle(cands)
         for cand in cands:
             resolved = _materialize_track_item(cand, oauth_token=oauth_token, bgm_dir=bgm_dir)
@@ -894,53 +892,42 @@ def select_bgm_for_script(
                 }
         return None
 
-    # 1. Explicit manual track
+    # 1. Explicit manual Drive track
     if low not in ("auto_ai", "auto", "random") and not low.startswith("tag:"):
-        for it in drive_items + local_entries:
+        for it in drive_items:
             fn = str(it.get("filename") or "")
             rel = str(it.get("local_rel_path") or "")
             if fn.lower() == low or rel.lower() == low or str(it.get("id") or "").lower() == low:
                 picked = _pick_from_pool([it])
                 if picked:
                     picked["mood_tags"] = [picked["category"]]
-                    picked["reason"] = "Chọn thủ công theo cấu hình"
+                    picked["reason"] = "Chọn thủ công từ kho Drive"
                     return picked
-        direct = bgm_dir / choice
-        if direct.is_file() and direct.stat().st_size > 2048:
-            cat = _infer_bgm_category(direct.name)
-            return {
-                "path": str(direct),
-                "filename": direct.name,
-                "display_name": _clean_bgm_display_name(direct.name),
-                "category": cat,
-                "mood_tags": [cat],
-                "reason": "Chọn thủ công file cục bộ",
-            }
         return None
 
-    # 2. Explicit tag:<cat>
+    # 2. Explicit tag:<cat> (Drive-only, non-vocal first)
     if low.startswith("tag:"):
         tag_raw = low.split(":", 1)[1].strip()
         tag_key = _normalize_bgm_category_name(tag_raw) or tag_raw
-        drive_clean = [it for it in drive_items if not it.get("has_vocal") and _match_item_category(it, tag_key)]
-        local_clean = [it for it in local_entries if not it.get("has_vocal") and _match_item_category(it, tag_key)]
-        picked = _pick_from_pool(drive_clean) or _pick_from_pool(local_clean)
+        drive_tag_all = [it for it in drive_items if _match_item_category(it, tag_key)]
+        drive_tag_clean = [it for it in drive_tag_all if not it.get("has_vocal")]
+        picked = _pick_from_pool(drive_tag_clean) or _pick_from_pool(drive_tag_all)
         if picked:
             picked["mood_tags"] = [tag_key]
-            picked["reason"] = f"Theo tag cố định `{tag_key}`"
+            picked["reason"] = f"Theo tag Drive `{tag_key}`"
             return picked
 
-    # 3. AI Concept / Smart Auto selection
+    # 3. AI Concept / Context selection across Drive catalog only
     moods, reason_text = infer_bgm_mood_from_script(
         title=title,
         caption=caption,
+        story_context=story_context,
         segments=segments,
         translation_mode=translation_mode,
         script_bgm_mood=script_bgm_mood,
         script_bgm_reason=script_bgm_reason,
     )
     drive_inst = [it for it in drive_items if not it.get("has_vocal")]
-    local_inst = [it for it in local_entries if not it.get("has_vocal")]
 
     for mood in moods:
         d_cands = [it for it in drive_inst if _match_item_category(it, mood)]
@@ -949,17 +936,10 @@ def select_bgm_for_script(
             picked["mood_tags"] = moods
             picked["reason"] = reason_text
             return picked
-        l_cands = [it for it in local_inst if _match_item_category(it, mood)]
-        picked = _pick_from_pool(l_cands)
-        if picked:
-            picked["mood_tags"] = moods
-            picked["reason"] = f"{reason_text} (dùng kho instrumental dự phòng theo đúng tag `{mood}`)"
-            return picked
 
-    # Last clean fallback: avoid horror/vocal tracks when concept wasn't horror
+    # Last safe Drive-only fallback: exclude horror when script wasn't horror
     safe_drive = [it for it in drive_inst if not _match_item_category(it, "horror")]
-    safe_local = [it for it in local_inst if not _match_item_category(it, "horror")]
-    picked = _pick_from_pool(safe_drive) or _pick_from_pool(safe_local) or _pick_from_pool(drive_items) or _pick_from_pool(local_entries)
+    picked = _pick_from_pool(safe_drive) or _pick_from_pool(drive_inst) or _pick_from_pool(drive_items)
     if picked:
         picked["mood_tags"] = moods
         picked["reason"] = reason_text
@@ -968,16 +948,16 @@ def select_bgm_for_script(
 
 
 def resolve_bgm_file(
-    bgm_choice: str = "random",
+    bgm_choice: str = "auto_ai",
     mood_hint: str = "",
     oauth_token: str = "",
     manifest_path: Optional[Path] = None,
     bgm_dir: Optional[Path] = None,
 ) -> Optional[str]:
-    """Resolve `bgm_choice` ('none' | 'auto_ai' | 'random' | 'auto' | 'tag:<cat>' | '<filename>') to a local path."""
+    """Resolve `bgm_choice` ('none' | 'auto_ai' | 'random' | 'auto' | 'tag:<cat>' | '<filename>') strictly from Drive tracks."""
     manifest_path = manifest_path or BGM_MANIFEST_PATH
     bgm_dir = bgm_dir or BGM_DIR
-    choice = str(bgm_choice or "random").strip()
+    choice = str(bgm_choice or "auto_ai").strip()
     low = choice.lower()
     if low == "none":
         return None
@@ -992,35 +972,30 @@ def resolve_bgm_file(
         )
         return sel["path"] if sel else None
 
-    if low not in ("random", "auto") and not low.startswith("tag:"):
-        for cand in bgm_dir.rglob("*") if bgm_dir.is_dir() else []:
-            if cand.is_file() and cand.name.lower() == choice.lower() and cand.stat().st_size > 2048:
-                return str(cand)
-
     manifest = load_bgm_manifest(auto_sync=True, manifest_path=manifest_path)
-    items = list(manifest.get("items") or [])
-    picked: Optional[Dict[str, Any]] = None
+    items = [dict(it) for it in (manifest.get("items") or []) if str(it.get("filename") or "").strip()]
+    if not items:
+        return None
+    for it in items:
+        it["has_vocal"] = bool(it.get("has_vocal")) or is_likely_vocal_track(
+            it["filename"], str(it.get("name") or ""), {k: v for k, v in it.items() if k != "has_vocal"}
+        )
 
+    picked: Optional[Dict[str, Any]] = None
     if low.startswith("tag:"):
         tag_key = low.split(":", 1)[1].strip()
-        cands = [
-            it for it in items
-            if _match_item_category(it, tag_key)
-        ]
+        all_cands = [it for it in items if _match_item_category(it, tag_key)]
+        inst_cands = [it for it in all_cands if not it.get("has_vocal")]
+        cands = inst_cands or all_cands
         if cands:
             picked = random.choice(cands)
-        else:
-            local_entries = _scan_local_bgm_entries(bgm_dir)
-            loc_cands = [it for it in local_entries if _match_item_category(it, tag_key)]
-            if loc_cands:
-                return str(_find_local_track_path(random.choice(loc_cands), bgm_dir))
     elif low not in ("random", "auto"):
         for it in items:
-            if str(it.get("filename") or "").lower() == low:
+            if str(it.get("filename") or "").lower() == low or str(it.get("id") or "").lower() == low:
                 picked = it
                 break
     else:
-        cands = [it for it in items if not is_likely_vocal_track(str(it.get("filename") or ""), str(it.get("name") or ""), it)] or items
+        cands = [it for it in items if not it.get("has_vocal")] or items
         if mood_hint and cands:
             mh = mood_hint.lower()
             mood_cands = [it for it in cands if _match_item_category(it, mh) or mh in str(it.get("mood") or "").lower()]
@@ -1030,24 +1005,7 @@ def resolve_bgm_file(
             picked = random.choice(cands)
 
     if picked:
-        mat = _materialize_track_item(picked, oauth_token=oauth_token, bgm_dir=bgm_dir)
-        if mat:
-            return mat
-
-    local_entries = _scan_local_bgm_entries(bgm_dir)
-    if low.startswith("tag:"):
-        tag_key = low.split(":", 1)[1].strip()
-        tag_locals = [it for it in local_entries if _match_item_category(it, tag_key)]
-        if tag_locals:
-            p = _find_local_track_path(random.choice(tag_locals), bgm_dir)
-            if p:
-                return str(p)
-    non_vocal = [it for it in local_entries if not it.get("has_vocal")]
-    pool = non_vocal or local_entries
-    if pool:
-        p = _find_local_track_path(random.choice(pool), bgm_dir)
-        if p:
-            return str(p)
+        return _materialize_track_item(picked, oauth_token=oauth_token, bgm_dir=bgm_dir)
     return None
 
 
@@ -1056,9 +1014,9 @@ def download_all_bgm_files(
     manifest_path: Optional[Path] = None,
     bgm_dir: Optional[Path] = None,
     *,
-    prune_stale: bool = False,
+    prune_stale: bool = True,
 ) -> Dict[str, Any]:
-    """Download all Drive manifest tracks locally into `assets/bgm/` (organizing subfolders cleanly)."""
+    """Download all Drive manifest tracks locally into `assets/bgm/` and prune any non-Drive audio files."""
     manifest_path = manifest_path or BGM_MANIFEST_PATH
     bgm_dir = bgm_dir or BGM_DIR
     manifest = load_bgm_manifest(auto_sync=True, manifest_path=manifest_path)
@@ -1086,17 +1044,22 @@ def download_all_bgm_files(
             failed += 1
 
     pruned = 0
-    if prune_stale and manifest.get("live_synced"):
+    if prune_stale and items:
         live_names = {str(it.get("filename") or "").strip().lower() for it in items if str(it.get("filename") or "").strip()}
         for p in list(bgm_dir.rglob("*")):
             if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
-                # Keep built-in tagged starter tracks unless specifically not in drive and explicitly replaced
-                if str(p.resolve()) not in keep_paths and p.name.lower() not in live_names and p.name.startswith("YTSave.to_"):
+                if str(p.resolve()) not in keep_paths and p.name.lower() not in live_names:
                     try:
                         p.unlink()
                         pruned += 1
                     except OSError:
                         pass
+        for sub in sorted((d for d in bgm_dir.rglob("*") if d.is_dir()), reverse=True):
+            try:
+                if not any(sub.iterdir()):
+                    sub.rmdir()
+            except OSError:
+                pass
 
     return {
         "total": len(items),

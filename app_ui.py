@@ -9563,7 +9563,7 @@ HTML_TEMPLATE = """
             translationMode: 'genz_viet',
             frameMode: 'white_bg',
             originalVolume: 0.0,
-            bgmChoice: 'none',
+            bgmChoice: 'auto_ai',
             maskOldSub: true,
             antiReup: true,
             mirrorVideo: false,
@@ -9883,7 +9883,7 @@ HTML_TEMPLATE = """
             card_theme: 'auto',
             voice: 'capcut:BV075_streaming',
             rate: '+16%',
-            bgm_choice: 'random',
+            bgm_choice: 'auto_ai',
             bgm_volume: 25,
             meme_volume: 30
           },
@@ -16898,7 +16898,7 @@ def api_bgm_list():
     """Trả về AI Concept + các nhóm Tag Random + bài nhạc nền đồng bộ từ Drive Music Library."""
     try:
         import bgm_drive_sync
-        cat = bgm_drive_sync.get_bgm_catalog(include_local_only=True)
+        cat = bgm_drive_sync.get_bgm_catalog(include_local_only=False)
         return jsonify({"bgm_list": cat["options"], "categories": cat["categories"], "total": cat["total"]})
     except Exception:
         return jsonify({"bgm_list": [
@@ -16910,15 +16910,15 @@ def api_bgm_list():
 
 @app.route("/api/bgm/sync", methods=["POST"])
 def api_bgm_sync():
-    """Đồng bộ đệ quy thư mục nhạc nền trên Google Drive (bao gồm subfolder) và tải về assets/bgm."""
+    """Đồng bộ đệ quy thư mục nhạc nền trên Google Drive (bao gồm subfolder), tải về và xóa nhạc local cũ không còn trên Drive."""
     try:
         import bgm_drive_sync
         body = request.get_json(silent=True) or {}
         oauth_token = str(body.get("oauth_token") or "").strip()
         download_all = bool(body.get("download_all", True))
         bgm_drive_sync.sync_bgm_manifest(oauth_token=oauth_token)
-        dl_res = bgm_drive_sync.download_all_bgm_files(oauth_token=oauth_token) if download_all else None
-        cat = bgm_drive_sync.get_bgm_catalog(include_local_only=True)
+        dl_res = bgm_drive_sync.download_all_bgm_files(oauth_token=oauth_token, prune_stale=True) if download_all else None
+        cat = bgm_drive_sync.get_bgm_catalog(include_local_only=False)
         return jsonify({
             "success": True,
             "bgm_list": cat["options"],
@@ -16932,16 +16932,16 @@ def api_bgm_sync():
 
 @app.route("/api/bgm/preview", methods=["GET"])
 def api_bgm_preview():
-    """Nghe thử nhạc nền BGM (hỗ trợ tải on-demand từ Drive, Auto AI / Random / Tag & JSON metadata)."""
+    """Nghe thử nhạc nền BGM (chỉ dùng kho nhạc trên Drive, hỗ trợ Auto AI / Random / Tag & JSON metadata)."""
     import bgm_drive_sync
-    bgm_id = str(request.args.get("id") or "random").strip()
+    bgm_id = str(request.args.get("id") or "auto_ai").strip()
     exclude = str(request.args.get("exclude") or "").strip().lower()
     meta_only = str(request.args.get("meta") or "").strip() in ("1", "true", "yes")
     low = bgm_id.lower()
     if low in ("none", "off", ""):
         return jsonify({"success": False, "error": "Nhạc nền đang tắt."}), 400
 
-    cat = bgm_drive_sync.get_bgm_catalog(include_local_only=True)
+    cat = bgm_drive_sync.get_bgm_catalog(include_local_only=False)
     items = list(cat.get("items") or [])
     picked_item = None
 

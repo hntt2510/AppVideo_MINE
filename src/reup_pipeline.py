@@ -2795,7 +2795,7 @@ def mix_reup_audio(
     else:
         orig = AudioSegment.silent(duration=total_ms)
 
-    # Tìm BGM từ file AI đã chọn trước, hoặc Drive Music Library (bgm_drive_sync) / assets/bgm
+    # Tìm BGM từ file AI đã chọn trước, hoặc Drive Music Library (bgm_drive_sync)
     bgm = None
     if bgm_choice != "none" and bgm_volume > 0:
         bgm_file = ""
@@ -2804,22 +2804,9 @@ def mix_reup_audio(
         if not bgm_file:
             try:
                 import bgm_drive_sync
-                bgm_file = bgm_drive_sync.resolve_bgm_file(bgm_choice or "random") or ""
+                bgm_file = bgm_drive_sync.resolve_bgm_file(bgm_choice or "auto_ai") or ""
             except Exception:
                 bgm_file = ""
-        if not bgm_file:
-            for folder in (os.path.join(BASE_DIR, "assets", "bgm"), os.path.join(BASE_DIR, "assets", "music")):
-                if not os.path.isdir(folder):
-                    continue
-                if bgm_choice and bgm_choice not in ("random", "auto") and not str(bgm_choice).startswith("tag:"):
-                    cand = os.path.join(folder, bgm_choice)
-                    if os.path.isfile(cand):
-                        bgm_file = cand
-                        break
-                files = [os.path.join(folder, fn) for fn in sorted(os.listdir(folder)) if fn.lower().endswith((".mp3", ".wav", ".m4a"))]
-                if files:
-                    bgm_file = random.choice(files)
-                    break
         if bgm_file:
             try:
                 bgm_raw = _load_audio_via_ffmpeg(bgm_file, os.path.join(os.path.dirname(output_wav), "bgm_pcm.wav"))
@@ -4284,6 +4271,7 @@ def run_reup_pipeline(
                 bgm_choice=bgm_choice,
                 title=str(script_data.get("video_title") or ""),
                 caption=str(script_data.get("video_caption") or ""),
+                story_context=str(script_data.get("story_context") or ""),
                 segments=enriched_segs,
                 translation_mode=translation_mode,
                 profile_slug=str(profile_slug or "default"),

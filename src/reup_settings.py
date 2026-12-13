@@ -39,7 +39,7 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "original_volume": 0.0,
     "tts_volume": 1.0,
     "bgm_volume": 0.15,
-    "bgm_choice": "none",
+    "bgm_choice": "auto_ai",
     "ducking_db": -8.0,
     # 3. Che sub cũ & Đè sub mới
     "mask_old_sub": True,

@@ -75,11 +75,47 @@ def test_recursive_drive_subfolders_sync_and_mirror(tmp_path, monkeypatch):
     assert by_fn["Ghost Whisper Theme.mp3"]["category"] == "horror"
     assert by_fn["Shark Chase Battle.mp3"]["category"] == "tension"
 
-    dl_res = bgm_drive_sync.download_all_bgm_files(manifest_path=manifest_path, bgm_dir=bgm_dir)
+    dl_res = bgm_drive_sync.download_all_bgm_files(manifest_path=manifest_path, bgm_dir=bgm_dir, prune_stale=True)
     assert dl_res["downloaded"] == 4
     assert (bgm_dir / "funny" / "Funny Pixel Hop.mp3").is_file()
     assert (bgm_dir / "horror" / "Ghost Whisper Theme.mp3").is_file()
     assert (bgm_dir / "tension" / "Shark Chase Battle.mp3").is_file()
+
+
+def test_download_all_prunes_builtin_and_stale_local_bgm(tmp_path):
+    bgm_dir = tmp_path / "bgm"
+    bgm_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = tmp_path / "bgm_drive_manifest.json"
+
+    drive_file = bgm_dir / "funny_quirky_dog.mp3"
+    drive_file.write_bytes(b"ID3" + b"\x00" * 3000)
+
+    stale_files = [
+        bgm_dir / "gentle_chopin_nocturne.mp3",
+        bgm_dir / "funny_fluffing_a_duck.mp3",
+        bgm_dir / "YTSave.to_old.m4a",
+    ]
+    for sp in stale_files:
+        sp.write_bytes(b"ID3" + b"\x00" * 3000)
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "live_synced": True,
+                "items": [
+                    {"id": "d1", "filename": "funny_quirky_dog.mp3", "name": "Funny Quirky Dog", "category": "funny", "drive_file_id": "d1"}
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    dl_res = bgm_drive_sync.download_all_bgm_files(manifest_path=manifest_path, bgm_dir=bgm_dir, prune_stale=True)
+    assert dl_res["pruned"] == 3
+    assert drive_file.is_file()
+    for sp in stale_files:
+        assert not sp.exists()
 
 
 def test_is_likely_vocal_track_filters_songs():
@@ -87,8 +123,15 @@ def test_is_likely_vocal_track_filters_songs():
     assert bgm_drive_sync.is_likely_vocal_track("[Vietsub + Lyrics] Lullaby.mp3") is True
     assert bgm_drive_sync.is_likely_vocal_track("Nỗi Nhớ Tựa Thiên Hà.mp3") is True
     assert bgm_drive_sync.is_likely_vocal_track("Cartoon - On & On (feat. Daniel Levi).mp3") is True
+    # Category-prefixed Drive files must still be checked for vocal markers
+    assert bgm_drive_sync.is_likely_vocal_track("epic_beast_fiction.m4a") is True
+    assert bgm_drive_sync.is_likely_vocal_track("horror_asphyxia.m4a") is True
+    assert bgm_drive_sync.is_likely_vocal_track("upbeat_nevada_vicetone.m4a") is True
+    assert bgm_drive_sync.is_likely_vocal_track("sad_lullaby_rauf_faik.m4a") is True
 
-    assert bgm_drive_sync.is_likely_vocal_track("funny_fluffing_a_duck.mp3") is False
+    assert bgm_drive_sync.is_likely_vocal_track("funny_quirky_dog.mp3") is False
+    assert bgm_drive_sync.is_likely_vocal_track("tension_anxiety.mp3") is False
+    assert bgm_drive_sync.is_likely_vocal_track("curious_arcadia.mp3") is False
     assert bgm_drive_sync.is_likely_vocal_track("Inuyasha OST instrumental.mp3") is False
     assert bgm_drive_sync.is_likely_vocal_track("Inuyasha OST (Acoustic Instrumental).mp3") is False
 
@@ -99,20 +142,26 @@ def test_select_bgm_for_script_matches_concept_and_avoids_vocals_and_repeats(tmp
     manifest_path = tmp_path / "bgm_drive_manifest.json"
 
     tracks = [
-        {"id": "v1", "filename": "BEAST - FICTION MV.mp3", "name": "BEAST - FICTION", "category": "custom", "tags": ["custom"], "has_vocal": True},
-        {"id": "f1", "filename": "funny_shark_chase.mp3", "name": "Funny Shark Chase", "category": "funny", "tags": ["funny"], "has_vocal": False},
-        {"id": "f2", "filename": "upbeat_arcade_fun.mp3", "name": "Upbeat Arcade Fun", "category": "funny", "tags": ["funny", "upbeat"], "has_vocal": False},
-        {"id": "h1", "filename": "horror_dark_dungeon.mp3", "name": "Horror Dark Dungeon", "category": "horror", "tags": ["horror"], "has_vocal": False},
-        {"id": "c1", "filename": "curious_science_lab.mp3", "name": "Curious Science Lab", "category": "curious", "tags": ["curious"], "has_vocal": False},
-        {"id": "l1", "filename": "lofi_kitchen_chill.mp3", "name": "Lofi Kitchen Chill", "category": "lofi", "tags": ["lofi"], "has_vocal": False},
+        {"id": "v1", "filename": "epic_beast_fiction.m4a", "name": "Beast Fiction", "category": "epic", "tags": ["epic"], "has_vocal": True},
+        {"id": "f1", "filename": "funny_quirky_dog.mp3", "name": "Funny Quirky Dog", "category": "funny", "tags": ["funny"], "has_vocal": False},
+        {"id": "f2", "filename": "funny_run_amok.mp3", "name": "Funny Run Amok", "category": "funny", "tags": ["funny", "upbeat"], "has_vocal": False},
+        {"id": "h1", "filename": "horror_this_house.mp3", "name": "Horror This House", "category": "horror", "tags": ["horror"], "has_vocal": False},
+        {"id": "c1", "filename": "curious_arcadia.mp3", "name": "Curious Arcadia", "category": "curious", "tags": ["curious"], "has_vocal": False},
+        {"id": "l1", "filename": "lofi_airport_lounge.mp3", "name": "Lofi Airport Lounge", "category": "lofi", "tags": ["lofi"], "has_vocal": False},
     ]
     for t in tracks:
         (bgm_dir / t["filename"]).write_bytes(b"ID3" + b"\x00" * 3000)
+
+    # Extra rogue local file NOT in Drive manifest -> must NEVER be selected
+    (bgm_dir / "local_rogue_gentle.mp3").write_bytes(b"ID3" + b"\x00" * 3000)
 
     manifest_path.write_text(
         json.dumps({"live_synced": True, "items": tracks}, ensure_ascii=False),
         encoding="utf-8",
     )
+
+    assert bgm_drive_sync.resolve_bgm_file("local_rogue_gentle.mp3", manifest_path=manifest_path, bgm_dir=bgm_dir) is None
+    assert bgm_drive_sync.select_bgm_for_script("local_rogue_gentle.mp3", manifest_path=manifest_path, bgm_dir=bgm_dir) is None
 
     # 1. Shark game comedy -> must pick funny/upbeat/tension, never vocal or horror
     shark_pick = bgm_drive_sync.select_bgm_for_script(
@@ -125,7 +174,7 @@ def test_select_bgm_for_script_matches_concept_and_avoids_vocals_and_repeats(tmp
     )
     assert shark_pick is not None
     assert shark_pick["category"] in ("funny", "upbeat", "tension")
-    assert shark_pick["filename"] not in ("BEAST - FICTION MV.mp3", "horror_dark_dungeon.mp3")
+    assert shark_pick["filename"] not in ("epic_beast_fiction.m4a", "horror_this_house.mp3", "local_rogue_gentle.mp3")
 
     # Anti-repeat check within same funny pool
     shark_pick_2 = bgm_drive_sync.select_bgm_for_script(
@@ -140,17 +189,18 @@ def test_select_bgm_for_script_matches_concept_and_avoids_vocals_and_repeats(tmp
     assert shark_pick_2 is not None
     assert shark_pick_2["filename"] != shark_pick["filename"]
 
-    # 2. Horror game comedy -> must pick horror
-    horror_pick = bgm_drive_sync.select_bgm_for_script(
+    # 2. story_context alone drives mood selection (even with generic title/segments)
+    ctx_horror_pick = bgm_drive_sync.select_bgm_for_script(
         "auto_ai",
-        title="Game kinh dị đêm khuya",
-        segments=[{"text": "Bước vào căn phòng ma ám rợn tóc gáy"}],
-        translation_mode="gaming_comedy",
+        title="Video ngắn",
+        story_context="Game kinh dị khám phá căn nhà ma ám rùng rợn ban đêm",
+        segments=[{"text": "Đi nhẹ thôi"}],
+        translation_mode="genz_viet",
         manifest_path=manifest_path,
         bgm_dir=bgm_dir,
     )
-    assert horror_pick is not None
-    assert horror_pick["category"] == "horror"
+    assert ctx_horror_pick is not None
+    assert ctx_horror_pick["category"] == "horror"
 
     # 3. Cooking -> lofi
     cooking_pick = bgm_drive_sync.select_bgm_for_script(
