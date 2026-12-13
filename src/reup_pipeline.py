@@ -1553,6 +1553,155 @@ def probe_video_info(video_path: str) -> Dict:
     return info
 
 
+DEFAULT_VOICE_ROLE_MAP: Dict[str, str] = {
+    "narrator": "",
+    "male_main": "capcut:BV075_streaming",
+    "male_cocky": "capcut:BV560_streaming",
+    "female_main": "capcut:BV074_streaming",
+    "female_warm": "capcut:BV562_streaming",
+    "cute_child": "capcut:BV421_vivn_streaming",
+    "villain": "capcut:BV560_streaming",
+}
+
+
+def infer_voice_role(speaker: str = "", voice_role: str = "") -> str:
+    """Normalize or infer a canonical speaker voice_role from Gemini metadata."""
+    vr = str(voice_role or "").strip().lower()
+    if vr in DEFAULT_VOICE_ROLE_MAP:
+        return vr
+    sp = str(speaker or "").strip().lower()
+    if not sp:
+        return "narrator"
+    if any(tok in sp for tok in ("bánh bao", "thiếu gia", "cocky", "ngầu", "công tử")):
+        return "male_cocky"
+    if any(tok in sp for tok in ("bạo bạo", "bé", "nhỏ", "con", "em bé", "cháu", "child", "pup", "cute")):
+        return "cute_child"
+    if any(tok in sp for tok in ("mẹ", "bà", "cô lớn", "mom", "grandma", "warm")):
+        return "female_warm"
+    if any(tok in sp for tok in ("nữ", "chị", "em gái", "cô", "vợ", "female", "girl")):
+        return "female_main"
+    if any(tok in sp for tok in ("phản diện", "kẻ xấu", "trùm", "boss", "ác", "villain", "lão nhị")):
+        return "villain"
+    if any(tok in sp for tok in ("hắc tử", "thường ca", "đại ca", "anh", "nam", "bố", "chồng", "male")):
+        return "male_main"
+    return "narrator"
+
+
+def resolve_segment_voice(
+    seg: Dict[str, Any],
+    default_voice: str = "capcut:BV075_streaming",
+    *,
+    multi_voice_enabled: bool = False,
+    voice_role_map: Optional[Dict[str, str]] = None,
+) -> str:
+    """Resolve the concrete TTS voice ID for a segment cleanly."""
+    explicit = str(seg.get("voice") or "").strip()
+    if explicit:
+        return explicit
+    if not multi_voice_enabled:
+        return default_voice
+    role = infer_voice_role(str(seg.get("speaker") or ""), str(seg.get("voice_role") or ""))
+    merged_map = dict(DEFAULT_VOICE_ROLE_MAP)
+    if isinstance(voice_role_map, dict):
+        for k, v in voice_role_map.items():
+            if k and str(v or "").strip():
+                merged_map[str(k).strip().lower()] = str(v).strip()
+    chosen = str(merged_map.get(role) or "").strip()
+    return chosen or default_voice
+
+
+def _align_segments_to_speech_onsets(
+    segments: List[Dict[str, Any]],
+    wav_seg: Optional[AudioSegment],
+    total_dur_ms: int,
+) -> List[Dict[str, Any]]:
+    """Snap Gemini start_ms slightly onto real vocal onset in `original_audio.wav` to prevent drift.
+
+    Leaves uniform/synthetic audio (such as silence or steady test tones) untouched.
+    """
+    if not segments or wav_seg is None or len(wav_seg) < 600:
+        return segments
+    try:
+        dur_ms = len(wav_seg)
+        win = 40
+        samples = [
+            -95.0 if math.isinf(d) else max(-95.0, float(d))
+            for d in (wav_seg[t:min(dur_ms, t + win)].dBFS for t in range(0, dur_ms, win))
+        ]
+        if len(samples) < 10 or max(samples) <= -70.0:
+            return segments
+        spread = max(samples) - min(samples)
+        # Skip flat synthetic signals / constant noise
+        if spread < 8.0:
+            return segments
+        sorted_db = sorted(samples)
+        noise_floor = sorted_db[max(0, len(sorted_db) // 5)]
+        speech_thresh = max(-42.0, noise_floor + 6.0)
+
+        aligned: List[Dict[str, Any]] = []
+        prev_end = 0
+        for idx, seg in enumerate(segments):
+            cur = dict(seg)
+            st = int(cur.get("start_ms") or 0)
+            en = int(cur.get("end_ms") or (st + 1000))
+            next_st = int(segments[idx + 1].get("start_ms") or total_dur_ms) if idx + 1 < len(segments) else total_dur_ms
+
+            st_idx = max(0, min(len(samples) - 1, st // win))
+            # Only snap if Gemini's start_ms sits in silence while speech starts nearby (-280ms..+520ms)
+            if samples[st_idx] < speech_thresh:
+                lo_i = max(prev_end // win, max(0, (st - 280) // win))
+                hi_i = min(len(samples) - 1, min((en - 250) // win, (st + 520) // win))
+                best_i = None
+                for wi in range(lo_i, hi_i + 1):
+                    if samples[wi] >= speech_thresh:
+                        best_i = wi
+                        break
+                if best_i is not None:
+                    new_st = max(prev_end, min(best_i * win, en - 250))
+                    shift = new_st - st
+                    cur["start_ms"] = new_st
+                    if shift > 0 and en + shift <= next_st:
+                        cur["end_ms"] = min(total_dur_ms, en + shift)
+            prev_end = int(cur.get("end_ms") or st)
+            aligned.append(cur)
+        return aligned
+    except Exception:
+        return segments
+
+
+def _extract_chunk_contact_sheet(
+    ffmpeg_exe: str,
+    video_path: str,
+    start_s: float,
+    dur_s: float,
+    out_jpg: str,
+) -> Optional[bytes]:
+    """Extract one lightweight 2x2 visual contact-sheet JPEG (~25KB) for multi-speaker scene grounding."""
+    try:
+        if not video_path or not os.path.exists(video_path) or os.path.getsize(video_path) < 10000:
+            return None
+        fps_expr = f"4/{max(2.0, dur_s):.2f}"
+        subprocess.run(
+            [
+                ffmpeg_exe, "-y", "-nostdin",
+                "-ss", f"{max(0.0, start_s):.3f}",
+                "-t", f"{max(1.0, dur_s):.3f}",
+                "-i", video_path,
+                "-vf", f"fps={fps_expr},scale=320:-2,tile=2x2",
+                "-frames:v", "1", "-q:v", "5",
+                out_jpg,
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+        if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 500:
+            with open(out_jpg, "rb") as f:
+                return f.read()
+    except Exception:
+        pass
+    return None
+
+
 def extract_and_translate_segments(
     video_path: str,
     work_dir: str,
@@ -1561,6 +1710,8 @@ def extract_and_translate_segments(
     duration_sec: float = 0.0,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    multi_voice_enabled: bool = False,
+    align_to_audio_onsets: bool = True,
 ) -> Dict:
     """
     Trích audio (hoặc frame nếu không có audio) để Gemini Multimodal AI:
@@ -1775,13 +1926,20 @@ def extract_and_translate_segments(
                 if need_meta
                 else "4. Đặt 'video_title', 'video_caption', 'hashtags' là chuỗi rỗng \"\".\n"
             )
+            speaker_instr = (
+                "Kèm thêm 'speaker' (tên nhân vật/người nói) và 'voice_role' (chọn 1 trong: narrator, male_main, male_cocky, female_main, female_warm, cute_child, villain) cho từng câu.\n"
+                if multi_voice_enabled
+                else ""
+            )
+            speaker_schema = ', "speaker": "Hắc Tử", "voice_role": "male_main"' if multi_voice_enabled else ""
             txt_prompt = (
                 f"Bạn là biên tập viên Reup Video chuyên nghiệp. Chế độ dịch/viết lại: {mode_desc}{extra_note}\n\n"
                 f"{genz_guide}\n\n"
-                "Dưới đây là danh sách lời thoại đã tách mốc thời gian từ audio gốc (JSON). Hãy giữ nguyên id, start_ms, end_ms, original_text và dịch/bản địa hóa 'vi_text' sang tiếng Việt tự nhiên, ngắn gọn (8-22 từ để đọc TTS).\n"
+                "Dưới đây là danh sách lời thoại đã tách mốc thời gian từ audio gốc (JSON). Hãy giữ nguyên id, start_ms, end_ms, original_text và dịch/bản địa hóa 'vi_text' sang tiếng Việt tự nhiên, ngắn gọn (tỉ lệ ~2.5-3 từ/giây khớp thời lượng để TTS đọc không bị trễ sang cảnh sau).\n"
+                f"{speaker_instr}"
                 f"{meta_line}"
                 f"Input ASR JSON:\n{json.dumps(asr_items, ensure_ascii=False)}\n\n"
-                'Trả về JSON chuẩn: {"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{"id": 1, "start_ms": 0, "end_ms": 2000, "original_text": "...", "vi_text": "..."}]}'
+                f'Trả về JSON chuẩn: {{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 2000, "original_text": "...", "vi_text": "..."{speaker_schema}}}]}}'
             )
             return _call_gemini_json([txt_prompt], context_label=f"Text {context_label}".strip(), has_audio_part=False)
         except Exception:
@@ -1809,12 +1967,23 @@ def extract_and_translate_segments(
                 en = st + 2500
             st = max(0, min(st, max(0, upper_ms - 300)))
             en = max(st + 250, min(en, upper_ms))
-            cleaned.append({
+            seg_item: Dict[str, Any] = {
                 "start_ms": offset_ms + st,
                 "end_ms": offset_ms + en,
                 "original_text": str(item.get("original_text") or "").strip(),
                 "vi_text": vi_txt,
-            })
+            }
+            sp = str(item.get("speaker") or "").strip()
+            vr = str(item.get("voice_role") or "").strip().lower()
+            if sp:
+                seg_item["speaker"] = sp
+            if vr in DEFAULT_VOICE_ROLE_MAP:
+                seg_item["voice_role"] = vr
+            elif sp and multi_voice_enabled:
+                seg_item["voice_role"] = infer_voice_role(sp, "")
+            if str(item.get("voice") or "").strip():
+                seg_item["voice"] = str(item["voice"]).strip()
+            cleaned.append(seg_item)
         return cleaned
 
     audio_dur_sec = float(duration_sec or 0.0)
@@ -1826,6 +1995,19 @@ def extract_and_translate_segments(
                 audio_dur_sec = len(wav_seg) / 1000.0
         except Exception:
             wav_seg = None
+
+    speaker_prompt_rule = (
+        "4. PHÂN VAI ĐA GIỌNG ĐỌC (BẮT BUỘC): Tách riêng từng lượt nói của mỗi nhân vật thành câu riêng (không gộp 2 nhân vật vào 1 câu). "
+        "Dựa vào âm sắc audio gốc + ảnh khung hình đính kèm (nếu có) + bảng nhân vật trong hướng dẫn để điền 'speaker' (tên nhân vật/người nói) và 'voice_role' "
+        "(chọn ĐÚNG 1 trong: narrator, male_main, male_cocky, female_main, female_warm, cute_child, villain).\n"
+        if multi_voice_enabled
+        else ""
+    )
+    speaker_json_sample = ', "speaker": "Hắc Tử", "voice_role": "male_main"' if multi_voice_enabled else ""
+    pacing_rule = (
+        "ĐỘ DÀI KHỚP HÌNH & KHỚP GIỌNG ĐỌC: nhắm khoảng 2.5-3 từ tiếng Việt cho mỗi giây của (end_ms - start_ms) "
+        "(câu nói nhanh 1-1.5s chỉ viết 3-6 từ cực gọn; câu 3s viết 8-11 từ) để TTS đọc vừa khít không trễ sang cảnh sau."
+    )
 
     CHUNK_SEC = 45.0
     if has_audio and audio_dur_sec > 50.0:
@@ -1884,10 +2066,11 @@ def extract_and_translate_segments(
                 ctx_hint = "\nNgữ cảnh 2 câu ngay trước đó (giữ đồng nhất tên nhân vật & cách xưng hô):\n- " + "\n- ".join(prev_tail[-2:])
 
             need_meta = (c_idx == 0)
+            meta_step = "5." if multi_voice_enabled else "4."
             meta_instr = (
-                f"4. {meta_rules}\n"
+                f"{meta_step} {meta_rules}\n"
                 if need_meta
-                else "4. Đặt 'video_title', 'video_caption', 'hashtags' là chuỗi rỗng \"\".\n"
+                else f"{meta_step} Đặt 'video_title', 'video_caption', 'hashtags' là chuỗi rỗng \"\".\n"
             )
             ch_prompt = (
                 f"Bạn là biên tập viên Reup Video chuyên nghiệp. Đây là PHẦN {c_idx + 1}/{num_chunks} của video, độ dài ĐÚNG {ch_dur_s:.1f} giây (0ms đến {ch_dur_ms}ms).\n"
@@ -1895,18 +2078,31 @@ def extract_and_translate_segments(
                 f"{genz_guide}\n\n"
                 "NHIỆM VỤ BẮT BUỘC:\n"
                 "1. Nghe KỸ TỪNG GIÂY đoạn audio đính kèm và bóc tách + dịch ĐẦY ĐỦ 100% MỌI LỜI THOẠI sang tiếng Việt đúng Tone đã chọn. TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt hay bỏ sót bất kỳ câu thoại nào.\n"
-                f"2. Mọi start_ms và end_ms PHẢI là thời gian CỤC BỘ trong đoạn {ch_dur_s:.1f} giây này (0 <= start_ms < end_ms <= {ch_dur_ms}). Không được vượt quá {ch_dur_ms}.\n"
-                "3. Với mỗi câu thoại, điền 'original_text' (nguyên văn tiếng gốc) và 'vi_text' (lời thoại tiếng Việt ngắn gọn, thuận miệng đọc TTS, 8-22 từ).\n"
+                f"2. Mọi start_ms và end_ms PHẢI là thời gian CỤC BỘ trong đoạn {ch_dur_s:.1f} giây này (0 <= start_ms < end_ms <= {ch_dur_ms}), bám sát thời điểm người nói cất lời. Không được vượt quá {ch_dur_ms}.\n"
+                f"3. Với mỗi câu thoại, điền 'original_text' (nguyên văn tiếng gốc) và 'vi_text'. {pacing_rule}\n"
+                f"{speaker_prompt_rule}"
                 f"{meta_instr}"
                 "Trả về JSON chuẩn:\n"
-                '{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{"id": 1, "start_ms": 0, "end_ms": 2800, "original_text": "...", "vi_text": "..."}]}'
+                f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 2800, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
             )
             with open(ch_mp3, "rb") as f:
                 ch_bytes = f.read()
 
+            req_parts_ch: List[Any] = [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")]
+            if multi_voice_enabled:
+                sheet_bytes = _extract_chunk_contact_sheet(
+                    ffmpeg_exe,
+                    video_path,
+                    ch_start_s,
+                    ch_dur_s,
+                    os.path.join(chunks_dir, f"grid_{c_idx:03d}.jpg"),
+                )
+                if sheet_bytes:
+                    req_parts_ch.append(types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"))
+
             try:
                 parsed_ch = _call_gemini_json(
-                    [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")],
+                    req_parts_ch,
                     context_label=f"Phần {c_idx + 1}/{num_chunks}",
                     has_audio_part=True,
                 )
@@ -1927,8 +2123,9 @@ def extract_and_translate_segments(
                 # Thử lại 1 lần nếu Gemini bỏ trống chunk có âm thanh
                 try:
                     parsed_retry = _call_gemini_json(
-                        [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")],
+                        req_parts_ch,
                         context_label=f"Retry Phần {c_idx + 1}/{num_chunks}",
+                        has_audio_part=True,
                     )
                     ch_segs = _sanitize_segments(parsed_retry.get("segments") or [], ch_dur_ms, offset_ms=ch_offset_ms)
                 except Exception:
@@ -1936,10 +2133,13 @@ def extract_and_translate_segments(
 
             for seg in ch_segs:
                 merged_segments.append(seg)
-                prev_tail.append(seg["vi_text"])
+                sp_prefix = f"[{seg['speaker']}] " if seg.get("speaker") else ""
+                prev_tail.append(f"{sp_prefix}{seg['vi_text']}")
 
         if merged_segments:
             merged_segments.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
+            if align_to_audio_onsets and wav_seg is not None:
+                merged_segments = _align_segments_to_speech_onsets(merged_segments, wav_seg, total_dur_ms)
             for i_s, seg in enumerate(merged_segments, 1):
                 seg["id"] = i_s
                 seg["end_ms"] = min(total_dur_ms, max(seg["start_ms"] + 250, seg["end_ms"]))
@@ -1954,23 +2154,35 @@ def extract_and_translate_segments(
     dur_hint = f"{audio_dur_sec:.1f} giây" if audio_dur_sec > 0 else "tự xác định theo nội dung"
     max_total_ms = int(round(audio_dur_sec * 1000)) if audio_dur_sec > 0 else 600000
 
+    meta_step_full = "5." if multi_voice_enabled else "4."
     prompt = (
         f"Bạn là biên tập viên Reup Video chuyên nghiệp. Tổng thời lượng video: {dur_hint} (0ms đến {max_total_ms}ms).\n"
         f"Chế độ dịch/viết lại: {mode_desc}{extra_note}\n\n"
         f"{genz_guide}\n\n"
         "NHIỆM VỤ BẮT BUỘC:\n"
         "1. Nghe toàn bộ lời thoại (hoặc quan sát các khung hình nếu không có thoại) trong file đính kèm và viết lại ĐẦY ĐỦ 100% MỌI CÂU THOẠI đúng Tone đã chọn. TUYỆT ĐỐI KHÔNG bỏ sót hoặc chỉ tóm tắt vài đoạn.\n"
-        f"2. Mọi start_ms và end_ms PHẢI nằm trong khoảng [0, {max_total_ms}] khớp đúng nhịp video, mỗi đoạn dài vừa phải (8-22 từ tiếng Việt để đọc kịp tốc độ tự nhiên).\n"
-        "3. Với mỗi đoạn, điền 'original_text' (ngôn ngữ gốc hoặc mô tả cảnh ngắn) và 'vi_text' (lời thoại tiếng Việt dùng để lồng tiếng AI và hiện phụ đề).\n"
-        f"4. {meta_rules}\n"
+        f"2. Mọi start_ms và end_ms PHẢI nằm trong khoảng [0, {max_total_ms}] khớp đúng thời điểm người nói cất lời.\n"
+        f"3. Với mỗi đoạn, điền 'original_text' (ngôn ngữ gốc hoặc mô tả cảnh ngắn) và 'vi_text'. {pacing_rule}\n"
+        f"{speaker_prompt_rule}"
+        f"{meta_step_full} {meta_rules}\n"
         "Trả về JSON chuẩn theo cấu trúc:\n"
-        '{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{"id": 1, "start_ms": 0, "end_ms": 3200, "original_text": "...", "vi_text": "..."}]}'
+        f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 3200, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
     )
 
-    parts = [prompt]
+    parts: List[Any] = [prompt]
     if has_audio:
         with open(audio_mp3, "rb") as f:
             parts.append(types.Part.from_bytes(data=f.read(), mime_type="audio/mp3"))
+        if multi_voice_enabled:
+            sheet_bytes = _extract_chunk_contact_sheet(
+                ffmpeg_exe,
+                video_path,
+                0.0,
+                max(2.0, audio_dur_sec),
+                os.path.join(work_dir, "vision_grid_full.jpg"),
+            )
+            if sheet_bytes:
+                parts.append(types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"))
     else:
         # Fallback trích 6 frame đại diện khi video câm (scale <= 960px để không timeout trên 4K)
         frames_dir = os.path.join(work_dir, "vision_frames")
@@ -1998,6 +2210,8 @@ def extract_and_translate_segments(
     raw_segs = parsed.get("segments") or []
     sanitized = _sanitize_segments(raw_segs, max_total_ms, offset_ms=0)
     if sanitized:
+        if align_to_audio_onsets and wav_seg is not None:
+            sanitized = _align_segments_to_speech_onsets(sanitized, wav_seg, max_total_ms)
         for i_s, seg in enumerate(sanitized, 1):
             seg["id"] = i_s
         parsed["segments"] = sanitized
@@ -2172,8 +2386,12 @@ def synthesize_reup_tts(
     max_fit_speed: float = 1.35,
     on_segment_done: Optional[Callable[[int, int, int, str, float], None]] = None,
     on_log: Optional[Callable[[str], None]] = None,
+    translation_mode: str = "genz_viet",
+    multi_voice_enabled: bool = False,
+    voice_role_map: Optional[Dict[str, str]] = None,
+    video_duration_ms: int = 0,
 ) -> List[Dict]:
-    """Tổng hợp giọng đọc (CapCut/VieNeu/Edge-TTS/OmniVoice) chuẩn Gen Z VN cho từng phân đoạn Reup."""
+    """Tổng hợp giọng đọc (hỗ trợ đa vai TTS theo nhân vật + chống trễ nhịp) cho từng phân đoạn Reup."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     import reup_tts_localizer
 
@@ -2182,39 +2400,45 @@ def synthesize_reup_tts(
     os.makedirs(tts_dir, exist_ok=True)
     ffmpeg_exe = get_ffmpeg_exe()
 
-    valid_items: List[Tuple[int, Dict, str, str, str]] = []
+    valid_items: List[Tuple[int, Dict, str, str, str, str]] = []
     for idx, seg in enumerate(segments, 1):
         raw_text = (seg.get("vi_text") or "").strip()
-        text = reup_tts_localizer.localize_text_for_reup_tts(raw_text)
+        text = reup_tts_localizer.localize_text_for_reup_tts(raw_text, translation_mode=translation_mode)
         if not text:
             continue
+        seg_voice = resolve_segment_voice(
+            seg,
+            default_voice=voice,
+            multi_voice_enabled=multi_voice_enabled,
+            voice_role_map=voice_role_map,
+        )
         mp3_out = os.path.join(tts_dir, f"seg_{idx:03d}.mp3")
         wav_out = os.path.join(tts_dir, f"seg_{idx:03d}.wav")
-        valid_items.append((idx, seg, text, mp3_out, wav_out))
+        valid_items.append((idx, seg, text, mp3_out, wav_out, seg_voice))
 
     if not valid_items:
         return []
 
-    v_low = (voice or "").strip().lower()
-    use_parallel = v_low.startswith(("capcut:", "edge:", "vi-vn-")) or not v_low.startswith("vieneu:")
+    use_parallel = all(not str(it[5] or "").strip().lower().startswith("vieneu:") for it in valid_items)
 
-    def _synth_one(item: Tuple[int, Dict, str, str, str]) -> Tuple[int, Dict, str, str, str, float]:
+    def _synth_one(item: Tuple[int, Dict, str, str, str, str]) -> Tuple[int, Dict, str, str, str, float, str]:
         default_tracker.check_cancelled()
-        idx, seg, text, mp3_out, wav_out = item
+        idx, seg, text, mp3_out, wav_out, seg_voice = item
         if os.path.exists(mp3_out) and os.path.getsize(mp3_out) < 200:
             try:
                 os.remove(mp3_out)
             except OSError:
                 pass
         t0 = time.monotonic()
-        tts_mod.text_to_speech(text=text, output_path=mp3_out, voice=voice, rate=rate)
-        return idx, seg, text, mp3_out, wav_out, max(0.0, time.monotonic() - t0)
+        tts_mod.text_to_speech(text=text, output_path=mp3_out, voice=seg_voice, rate=rate)
+        return idx, seg, text, mp3_out, wav_out, max(0.0, time.monotonic() - t0), seg_voice
 
-    def _emit_tts_log(done_cnt: int, total: int, seg_idx: int, text: str, elapsed: float) -> None:
+    def _emit_tts_log(done_cnt: int, total: int, seg_idx: int, seg: Dict, text: str, elapsed: float, seg_voice: str) -> None:
         preview = (text[:48] + "…") if len(text) > 48 else text
         pct = 48 + int((done_cnt / max(1, total)) * 16)
+        sp_tag = f"[{seg.get('speaker')} · {seg_voice.split(':')[-1][:10]}] " if (multi_voice_enabled and seg.get("speaker")) else ""
         default_tracker.update_progress(pct, f"Đang tổng hợp giọng đọc ({done_cnt}/{total} câu)...")
-        default_tracker.log(f'🎙️ [TTS {done_cnt}/{total}] Xong câu #{seg_idx} ({elapsed:.1f}s): "{preview}"')
+        default_tracker.log(f'🎙️ [TTS {done_cnt}/{total}] {sp_tag}Xong câu #{seg_idx} ({elapsed:.1f}s): "{preview}"')
         if on_segment_done:
             try:
                 on_segment_done(done_cnt, total, seg_idx, text, elapsed)
@@ -2231,7 +2455,7 @@ def synthesize_reup_tts(
 
     total = len(valid_items)
     done_cnt = 0
-    failed_items: List[Tuple[int, Dict, str, str, str]] = []
+    failed_items: List[Tuple[int, Dict, str, str, str, str]] = []
     if use_parallel and len(valid_items) > 1:
         max_w = min(2, len(valid_items))
         completed_ids = set()
@@ -2242,10 +2466,10 @@ def synthesize_reup_tts(
                 for fut in as_completed(future_map, timeout=max(90.0, total * 8.0)):
                     it = future_map[fut]
                     try:
-                        seg_idx, _seg, text, _mp3, _wav, elapsed = fut.result(timeout=45.0)
+                        seg_idx, _seg, text, _mp3, _wav, elapsed, seg_voice = fut.result(timeout=45.0)
                         completed_ids.add(it[0])
                         done_cnt += 1
-                        _emit_tts_log(done_cnt, total, seg_idx, text, elapsed)
+                        _emit_tts_log(done_cnt, total, seg_idx, _seg, text, elapsed, seg_voice)
                     except Exception as exc:
                         if "PipelineCancelledError" in type(exc).__name__:
                             raise
@@ -2266,9 +2490,9 @@ def synthesize_reup_tts(
     else:
         for it in valid_items:
             try:
-                seg_idx, _seg, text, _mp3, _wav, elapsed = _synth_one(it)
+                seg_idx, _seg, text, _mp3, _wav, elapsed, seg_voice = _synth_one(it)
                 done_cnt += 1
-                _emit_tts_log(done_cnt, total, seg_idx, text, elapsed)
+                _emit_tts_log(done_cnt, total, seg_idx, _seg, text, elapsed, seg_voice)
             except Exception as exc:
                 if "PipelineCancelledError" in type(exc).__name__:
                     raise
@@ -2281,20 +2505,22 @@ def synthesize_reup_tts(
         for it in failed_items:
             default_tracker.check_cancelled()
             try:
-                seg_idx, _seg, text, _mp3, _wav, elapsed = _synth_one(it)
+                seg_idx, _seg, text, _mp3, _wav, elapsed, seg_voice = _synth_one(it)
             except Exception as retry_exc:
                 _emit_tts_warn(f"❌ [TTS] Câu #{it[0]} vẫn lỗi ở lượt phục hồi: {retry_exc}")
                 raise
             done_cnt += 1
-            _emit_tts_log(done_cnt, total, seg_idx, text, elapsed)
+            _emit_tts_log(done_cnt, total, seg_idx, _seg, text, elapsed, seg_voice)
             time.sleep(0.25)
 
     cursor_ms = 0
     enriched = []
-    for pos, (idx, seg, text, mp3_out, wav_out) in enumerate(valid_items):
+    for pos, (idx, seg, text, mp3_out, wav_out, seg_voice) in enumerate(valid_items):
         default_tracker.check_cancelled()
         orig_start = int(seg.get("start_ms") or 0)
         start_ms = max(cursor_ms, orig_start)
+        drift_ms = max(0, start_ms - orig_start)
+
         seg_audio = _load_audio_via_ffmpeg(mp3_out, wav_out)
         if _trim_tts_silence(ffmpeg_exe, wav_out):
             try:
@@ -2303,12 +2529,21 @@ def synthesize_reup_tts(
                 pass
         dur_ms = len(seg_audio)
 
-        if auto_fit_speed and pos + 1 < len(valid_items):
-            next_orig_start = int(valid_items[pos + 1][1].get("start_ms") or 0)
-            avail_ms = max(600, next_orig_start - orig_start - 120)
-            if dur_ms > avail_ms * 1.05:
-                fit_ratio = min(float(max_fit_speed or 1.35), dur_ms / avail_ms)
-                if _fit_audio_to_duration(ffmpeg_exe, wav_out, fit_ratio):
+        if auto_fit_speed:
+            avail_ms: Optional[int] = None
+            if pos + 1 < len(valid_items):
+                next_orig_start = int(valid_items[pos + 1][1].get("start_ms") or 0)
+                # Compute remaining budget from actual `start_ms` (not `orig_start`) so drift cannot snowball.
+                avail_ms = max(450, next_orig_start - start_ms - 80)
+            elif video_duration_ms > start_ms + 300:
+                avail_ms = max(450, int(video_duration_ms) - start_ms - 80)
+
+            if avail_ms is not None and dur_ms > avail_ms * 1.03:
+                base_cap = float(max_fit_speed or 1.35)
+                # Allow extra catch-up compression (up to 1.65x) if cumulative drift already started
+                fit_cap = min(1.65, max(base_cap, 1.55)) if drift_ms > 250 else base_cap
+                fit_ratio = min(fit_cap, dur_ms / avail_ms)
+                if fit_ratio > 1.03 and _fit_audio_to_duration(ffmpeg_exe, wav_out, fit_ratio):
                     seg_audio = AudioSegment.from_wav(wav_out)
                     dur_ms = len(seg_audio)
 
@@ -2323,9 +2558,10 @@ def synthesize_reup_tts(
             pass
 
         end_ms = start_ms + dur_ms
-        cursor_ms = end_ms + 150
+        gap_ms = 60 if drift_ms > 150 else 100
+        cursor_ms = end_ms + gap_ms
 
-        enriched.append({
+        item_out: Dict[str, Any] = {
             "id": idx,
             "start_ms": start_ms,
             "end_ms": end_ms,
@@ -2333,7 +2569,13 @@ def synthesize_reup_tts(
             "vi_text": text,
             "original_text": seg.get("original_text", ""),
             "tts_path": wav_out if os.path.exists(wav_out) else mp3_out,
-        })
+            "voice": seg_voice,
+        }
+        if seg.get("speaker"):
+            item_out["speaker"] = seg["speaker"]
+        if seg.get("voice_role"):
+            item_out["voice_role"] = seg["voice_role"]
+        enriched.append(item_out)
     return enriched
 
 
@@ -3814,6 +4056,9 @@ def run_reup_pipeline(
 
     default_tracker.start_step("cards", "Gemini AI đang nghe bóc thoại & dịch/viết lại kịch bản...", percent=28)
     _emit_log(f"🧠 [AI Script] Bóc thoại & dịch theo tone `{translation_mode}`...", progress=30, step_msg="Đang bóc thoại & dịch kịch bản...")
+    multi_voice_enabled = bool(cfg.get("multi_voice_enabled", False))
+    align_to_audio_onsets = bool(cfg.get("align_to_audio_onsets", True))
+    voice_role_map = cfg.get("voice_role_map") if isinstance(cfg.get("voice_role_map"), dict) else None
     script_data = extract_and_translate_segments(
         source_video,
         work_dir,
@@ -3822,6 +4067,8 @@ def run_reup_pipeline(
         duration_sec=dur_sec,
         progress_cb=lambda pct, smsg: _emit_log(smsg, progress=pct, step_msg=smsg),
         log_cb=lambda m: _emit_log(m),
+        multi_voice_enabled=multi_voice_enabled,
+        align_to_audio_onsets=align_to_audio_onsets,
     )
     default_tracker.finish_step("script")
     default_tracker.finish_step("cards")
@@ -3870,6 +4117,10 @@ def run_reup_pipeline(
         max_fit_speed=float(cfg.get("max_fit_speed", 1.6)),
         on_segment_done=_on_tts_sentence,
         on_log=lambda m: _emit_log(m),
+        translation_mode=translation_mode,
+        multi_voice_enabled=multi_voice_enabled,
+        voice_role_map=voice_role_map,
+        video_duration_ms=int(float(dur_sec or 0.0) * 1000),
     )
     if not enriched_segs:
         raise RuntimeError("Không tạo được đoạn giọng đọc nào từ kịch bản Reup.")

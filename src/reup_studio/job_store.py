@@ -295,13 +295,20 @@ def update_segments(
     for idx, s in enumerate(segments or [], 1):
         if not isinstance(s, dict):
             continue
-        clean_segs.append({
+        seg_out = {
             "id": int(s.get("id") or idx),
             "start_ms": max(0, int(s.get("start_ms") or 0)),
             "end_ms": max(0, int(s.get("end_ms") or 0)),
             "original_text": str(s.get("original_text") or ""),
             "vi_text": str(s.get("vi_text") or "").strip(),
-        })
+        }
+        if str(s.get("speaker") or "").strip():
+            seg_out["speaker"] = str(s["speaker"]).strip()
+        if str(s.get("voice_role") or "").strip():
+            seg_out["voice_role"] = str(s["voice_role"]).strip()
+        if str(s.get("voice") or "").strip():
+            seg_out["voice"] = str(s["voice"]).strip()
+        clean_segs.append(seg_out)
 
     updates: Dict[str, Any] = {"segments": clean_segs}
     if meme_inserts is not None:

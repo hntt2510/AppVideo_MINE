@@ -485,17 +485,26 @@ def run_prepare_stage(
             duration_sec=dur_sec,
             progress_cb=lambda pct, smsg: job_store.append_log(job_id, smsg, message=smsg, progress=pct, work_root=work_root),
             log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
+            multi_voice_enabled=bool(cfg.get("multi_voice_enabled", False)),
+            align_to_audio_onsets=bool(cfg.get("align_to_audio_onsets", True)),
         )
 
         segs = []
         for idx, s in enumerate(script_data.get("segments") or [], 1):
-            segs.append({
+            seg_entry = {
                 "id": idx,
                 "start_ms": int(s.get("start_ms") or 0),
                 "end_ms": int(s.get("end_ms") or 0),
                 "original_text": str(s.get("original_text") or ""),
                 "vi_text": str(s.get("vi_text") or "").strip(),
-            })
+            }
+            if str(s.get("speaker") or "").strip():
+                seg_entry["speaker"] = str(s["speaker"]).strip()
+            if str(s.get("voice_role") or "").strip():
+                seg_entry["voice_role"] = str(s["voice_role"]).strip()
+            if str(s.get("voice") or "").strip():
+                seg_entry["voice"] = str(s["voice"]).strip()
+            segs.append(seg_entry)
         job_store.append_log(job_id, f"✍️ [AI Script OK] Bóc được {len(segs)} câu thoại.", work_root=work_root)
 
         detected_band: Dict[str, Any] = {}
@@ -642,6 +651,10 @@ def run_render_stage(
             max_fit_speed=float(cfg.get("max_fit_speed", 1.6)),
             on_segment_done=_on_tts_sentence,
             on_log=lambda m: job_store.append_log(job_id, m, work_root=work_root),
+            translation_mode=str(cfg.get("translation_mode") or "genz_viet"),
+            multi_voice_enabled=bool(cfg.get("multi_voice_enabled", False)),
+            voice_role_map=cfg.get("voice_role_map") if isinstance(cfg.get("voice_role_map"), dict) else None,
+            video_duration_ms=int(float(dur_sec or 0.0) * 1000),
         )
         if not enriched_segs:
             raise RuntimeError("Không có câu thoại hợp lệ để tạo TTS.")

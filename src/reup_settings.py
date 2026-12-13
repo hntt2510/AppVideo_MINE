@@ -24,6 +24,17 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "custom_prompt_default": "",
     "auto_fit_speed": True,
     "max_fit_speed": 1.35,
+    "multi_voice_enabled": False,
+    "align_to_audio_onsets": True,
+    "voice_role_map": {
+        "narrator": "",
+        "male_main": "capcut:BV075_streaming",
+        "male_cocky": "capcut:BV560_streaming",
+        "female_main": "capcut:BV074_streaming",
+        "female_warm": "capcut:BV562_streaming",
+        "cute_child": "capcut:BV421_vivn_streaming",
+        "villain": "capcut:BV560_streaming",
+    },
     # 2. Âm thanh 3 kênh
     "original_volume": 0.0,
     "tts_volume": 1.0,
@@ -122,6 +133,13 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                 pass
         elif isinstance(default_val, list):
             merged[k] = list(val) if isinstance(val, list) else copy.deepcopy(default_val)
+        elif isinstance(default_val, dict):
+            base_map = copy.deepcopy(default_val)
+            if isinstance(val, dict):
+                for dk, dv in val.items():
+                    if dk is not None and dv is not None:
+                        base_map[str(dk).strip()] = str(dv).strip()
+            merged[k] = base_map
         else:
             merged[k] = str(val)
 

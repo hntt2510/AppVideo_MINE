@@ -1650,10 +1650,17 @@ HTML_TEMPLATE = """
                   Job đang xử lý hoặc chưa có danh sách câu thoại. Khi bóc thoại xong, toàn bộ câu thoại sẽ hiện ở đây để bạn chỉnh sửa trực tiếp.
                 </div>
                 <div v-else class="space-y-2 max-h-[430px] overflow-y-auto pr-1">
-                  <div v-for="(seg, sIdx) in (selectedReupJob.segments || [])" :key="sIdx" class="p-2.5 rounded-lg border border-slate-500/25 space-y-1">
-                    <div class="flex items-center justify-between text-[11px] opacity-70 font-mono">
-                      <span>Câu #{{ seg.id || (sIdx + 1) }} • {{ (seg.start_ms / 1000).toFixed(1) }}s - {{ (seg.end_ms / 1000).toFixed(1) }}s</span>
-                      <span class="truncate max-w-xs">{{ seg.original_text }}</span>
+                  <div v-for="(seg, sIdx) in (selectedReupJob.segments || [])" :key="sIdx" class="p-2.5 rounded-lg border border-slate-500/25 space-y-1.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] opacity-85 font-mono">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span>Câu #{{ seg.id || (sIdx + 1) }} • {{ (seg.start_ms / 1000).toFixed(1) }}s - {{ (seg.end_ms / 1000).toFixed(1) }}s</span>
+                        <span v-if="seg.speaker" class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 font-sans font-semibold text-[10px]">🎭 {{ seg.speaker }}</span>
+                        <select v-model="seg.voice" @change="reupSegmentsDirty = true" class="glass-input rounded px-1.5 py-0.5 text-[10px] font-sans max-w-[175px]" title="Chọn giọng TTS riêng cho câu này">
+                          <option value="">Giọng mặc định ({{ seg.voice_role || 'narrator' }})</option>
+                          <option v-for="v in ttsVoices" :key="'sv_' + sIdx + '_' + v.id" :value="v.id">{{ v.name }}</option>
+                        </select>
+                      </div>
+                      <span class="truncate max-w-xs opacity-70">{{ seg.original_text }}</span>
                     </div>
                     <textarea v-model="seg.vi_text" @input="reupSegmentsDirty = true" rows="2" class="w-full glass-input rounded px-2.5 py-1.5 text-xs"></textarea>
                   </div>
@@ -2027,6 +2034,26 @@ HTML_TEMPLATE = """
                 <input type="checkbox" v-model="reupSettings.auto_fit_speed" class="accent-sky-600">
                 <span>Tự động co tốc độ TTS khớp thời lượng câu gốc (max {{ reupSettings.max_fit_speed || 1.35 }}x)</span>
               </label>
+              <label class="col-span-2 flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" v-model="reupSettings.align_to_audio_onsets" class="accent-emerald-600">
+                <span>🎯 Khớp mốc thoại theo tiếng gốc (VAD) &amp; chống trễ nhịp hình ảnh</span>
+              </label>
+              <label class="col-span-2 flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" v-model="reupSettings.multi_voice_enabled" class="accent-purple-600">
+                <span>🎭 Tự động phân vai nhiều giọng TTS theo nhân vật (Hợp Chó Mèo Thành Tinh / Drama nhiều vai)</span>
+              </label>
+              <div v-if="reupSettings.multi_voice_enabled && reupSettings.voice_role_map" class="col-span-2 p-2.5 rounded-lg border border-purple-500/30 bg-purple-500/5 space-y-2">
+                <div class="text-[11px] font-semibold text-purple-300">Bảng phân vai giọng đọc TTS (theo vai AI nhận diện)</div>
+                <div class="grid grid-cols-2 gap-2 text-[11px]">
+                  <div v-for="(rLabel, rKey) in { male_main: '🧑 Nam chính / Đại ca (Hắc Tử)', male_cocky: '😼 Thiếu gia / Cá tính (Bánh Bao)', cute_child: '🐶 Bé / Thú cưng hiền (Bạo Bạo)', female_main: '👩 Nữ chính / Hoạt ngôn', female_warm: '👩‍🦳 Mẹ / Nữ trầm ấm', villain: '😈 Boss / Phản diện' }" :key="'vr-' + rKey">
+                    <label class="block opacity-75 mb-0.5">{{ rLabel }}</label>
+                    <select v-model="reupSettings.voice_role_map[rKey]" class="w-full glass-input rounded px-2 py-1 text-[11px]">
+                      <option value="">Theo giọng mặc định kênh</option>
+                      <option v-for="v in ttsVoices" :key="'vr_' + rKey + '_' + v.id" :value="v.id">{{ v.name }}</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
               <div class="col-span-2">
                 <label class="block opacity-70 mb-1">Ghi chú / Prompt hướng dẫn AI riêng cho Profile này (tùy chọn)</label>
                 <textarea v-model="reupSettings.custom_prompt_default" rows="2" placeholder="VD: Bảng tên nhân vật cố định hoặc lưu ý xưng hô riêng cho page này..." class="w-full glass-input rounded-lg px-2.5 py-1.5 text-xs"></textarea>
@@ -9583,6 +9610,17 @@ HTML_TEMPLATE = """
             custom_prompt_default: '',
             auto_fit_speed: true,
             max_fit_speed: 1.35,
+            multi_voice_enabled: false,
+            align_to_audio_onsets: true,
+            voice_role_map: {
+              narrator: '',
+              male_main: 'capcut:BV075_streaming',
+              male_cocky: 'capcut:BV560_streaming',
+              female_main: 'capcut:BV074_streaming',
+              female_warm: 'capcut:BV562_streaming',
+              cute_child: 'capcut:BV421_vivn_streaming',
+              villain: 'capcut:BV560_streaming'
+            },
             original_volume: 0.0,
             tts_volume: 1.0,
             bgm_volume: 0.30,
