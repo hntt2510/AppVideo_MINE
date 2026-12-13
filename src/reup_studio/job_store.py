@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -190,6 +191,62 @@ def create_job(
     return job
 
 
+def _hydrate_drive_metadata(job: Dict[str, Any], *, work_root: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Backfill Drive fields from sibling `drive_meta.json` when missing on `job.json`."""
+    if not isinstance(job, dict):
+        return job
+    if str(job.get("drive_url") or "").strip() and str(job.get("drive_status") or "").strip() == "uploaded":
+        return job
+
+    candidates: List[Path] = []
+    vpath_raw = str(job.get("video_path") or "").strip()
+    if vpath_raw:
+        vp = Path(vpath_raw)
+        candidates.extend([vp.parent / "drive_meta.json", vp.with_name(f"{vp.stem}_drive_meta.json")])
+
+    out_rel = str(job.get("output_filename") or "").strip().replace("\\", "/").lstrip("/")
+    if out_rel:
+        reup_mod = sys.modules.get("reup_pipeline")
+        final_base: Optional[Path] = None
+        if reup_mod is not None and getattr(reup_mod, "FINAL_DIR", None):
+            final_base = Path(str(getattr(reup_mod, "FINAL_DIR")))
+        elif work_root is None and not os.environ.get("REUP_STUDIO_WORK_DIR", "").strip():
+            final_base = BASE_DIR / "output" / "final"
+        if final_base is not None:
+            out_p = final_base / out_rel
+            candidates.extend([out_p.parent / "drive_meta.json", out_p.with_name(f"{out_p.stem}_drive_meta.json")])
+
+    seen: set[Path] = set()
+    for meta_path in candidates:
+        if meta_path in seen or not meta_path.is_file():
+            continue
+        seen.add(meta_path)
+        try:
+            dm = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(dm, dict):
+            continue
+        fid = str(dm.get("driveFileId") or "").strip()
+        durl = str(dm.get("driveUrl") or "").strip() or (
+            f"https://drive.google.com/file/d/{fid}/view" if fid else ""
+        )
+        if not fid and not durl:
+            continue
+        job["drive_status"] = "uploaded"
+        job["drive_file_id"] = str(job.get("drive_file_id") or fid)
+        job["drive_url"] = str(job.get("drive_url") or durl)
+        job["drive_folder_id"] = str(
+            job.get("drive_folder_id") or dm.get("driveVideoFolderId") or dm.get("driveFolderId") or ""
+        )
+        job["drive_folder_url"] = str(job.get("drive_folder_url") or dm.get("driveFolderUrl") or "")
+        if dm.get("bundleFiles") and not job.get("drive_bundle_files"):
+            job["drive_bundle_files"] = list(dm.get("bundleFiles") or [])
+        job["drive_error"] = ""
+        break
+    return job
+
+
 def get_job(job_id: str, *, work_root: Optional[str | Path] = None) -> Optional[Dict[str, Any]]:
     """Read a single Reup Studio job by ID."""
     path = _job_json_path(job_id, work_root)
@@ -197,9 +254,10 @@ def get_job(job_id: str, *, work_root: Optional[str | Path] = None) -> Optional[
         if not path.exists():
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            job = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return None
+    return _hydrate_drive_metadata(job, work_root=work_root) if isinstance(job, dict) else None
 
 
 def update_job(
@@ -380,6 +438,8 @@ def list_jobs(limit: int = 50, *, work_root: Optional[str | Path] = None) -> Lis
                     jobs.append(data)
             except Exception:
                 continue
+    for item in jobs:
+        _hydrate_drive_metadata(item, work_root=work_root)
     jobs.sort(key=lambda j: str(j.get("created_at") or ""), reverse=True)
     return jobs[:max(1, int(limit))]
 

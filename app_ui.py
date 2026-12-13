@@ -535,6 +535,23 @@ def _attach_studio_cors_headers(resp):
     return resp
 
 
+def _studio_drive_updates_from_result(drive_res, warnings=None):
+    """Map `maybe_auto_upload_rendered_video` output/warnings to Studio job metadata fields."""
+    if isinstance(drive_res, dict) and drive_res.get("driveFileId"):
+        return {
+            "drive_status": "uploaded",
+            "drive_file_id": drive_res.get("driveFileId"),
+            "drive_url": drive_res.get("driveUrl", ""),
+            "drive_folder_id": drive_res.get("driveVideoFolderId") or drive_res.get("driveFolderId") or "",
+            "drive_folder_url": drive_res.get("driveFolderUrl", ""),
+            "drive_bundle_files": drive_res.get("bundleFiles") or [],
+            "drive_error": "",
+        }
+    if warnings:
+        return {"drive_status": "failed", "drive_error": str(warnings[-1])}
+    return {}
+
+
 def _auto_push_rendered_to_drive(
     output_path_or_name,
     post_obj=None,
@@ -544,9 +561,10 @@ def _auto_push_rendered_to_drive(
     profile_slug="",
     profile_name="",
     creator_name="",
+    log_fn=None,
 ):
     if not output_path_or_name:
-        return
+        return None
     try:
         from pathlib import Path as _Path
         from gdrive_uploader import maybe_auto_upload_rendered_video
@@ -586,14 +604,14 @@ def _auto_push_rendered_to_drive(
         except Exception:
             pass
 
-        maybe_auto_upload_rendered_video(
+        return maybe_auto_upload_rendered_video(
             final_dir=final_root,
             file_name=rel,
             api_base=_autopub_api_base(),
-            log_fn=tracker.log,
+            log_fn=log_fn or tracker.log,
         )
     except Exception:
-        pass
+        return None
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -21331,6 +21349,39 @@ def api_creator_reup_run_selected():
         except Exception:
             pass
 
+    def _push_creator_drive_and_mirror(c_job_id, target_path_or_name, *, title="", profile_slug="", profile_name="", creator_name="", log_cb=None):
+        drive_warnings = []
+        try:
+            from pathlib import Path as _Path
+            from gdrive_uploader import load_drive_prefs
+            if load_drive_prefs(_Path(FINAL_DIR).resolve()).get("auto_upload"):
+                _mirror_studio_job(c_job_id, {"drive_status": "uploading", "drive_error": ""})
+        except Exception:
+            pass
+
+        def _drive_log(msg, level="INFO"):
+            if callable(log_cb):
+                log_cb(str(msg))
+            else:
+                tracker.log(str(msg))
+            if str(level).upper() in ("WARN", "WARNING", "ERROR") or "⚠️" in str(msg):
+                drive_warnings.append(str(msg))
+
+        drive_res = _auto_push_rendered_to_drive(
+            target_path_or_name,
+            video_type="reup_douyin",
+            title=title,
+            vault="reup",
+            profile_slug=profile_slug,
+            profile_name=profile_name,
+            creator_name=creator_name,
+            log_fn=_drive_log,
+        )
+        drive_upd = _studio_drive_updates_from_result(drive_res, warnings=drive_warnings)
+        if drive_upd:
+            _mirror_studio_job(c_job_id, drive_upd)
+        return drive_res
+
     def _creator_batch_worker():
         reup_mod = load_mod("reup_pipeline", "reup_pipeline.py")
         last_ok = None
@@ -21384,11 +21435,6 @@ def api_creator_reup_run_selected():
                         caption=res.get("caption", ""),
                     )
                     if updated_job and updated_job["status"] == "completed":
-                        _auto_push_rendered_to_drive(
-                            out_path or res.get("video_filename"),
-                            video_type="reup_douyin",
-                            title=res.get("title") or job.get("title") or job.get("video_key") or "",
-                        )
                         _mirror_studio_job(job_id, {
                             "status": "done",
                             "step": "done",
@@ -21399,6 +21445,11 @@ def api_creator_reup_run_selected():
                             "caption": res.get("caption", ""),
                             "error": "",
                         })
+                        _push_creator_drive_and_mirror(
+                            job_id,
+                            out_path or res.get("video_filename"),
+                            title=res.get("title") or job.get("title") or job.get("video_key") or "",
+                        )
                         last_ok = res
                         succeeded_count += 1
                     else:
@@ -21557,15 +21608,6 @@ def api_creator_reup_run_selected():
                 caption=res.get("caption", ""),
             )
             if (updated_job and updated_job["status"] == "completed") or (updated_job is None and mp4_ok):
-                _auto_push_rendered_to_drive(
-                    out_path or vid_fname,
-                    video_type="reup_douyin",
-                    title=res.get("title") or vtitle,
-                    vault="reup",
-                    profile_slug=pslug,
-                    profile_name=pname,
-                    creator_name=cname,
-                )
                 _mirror_studio_job(job_id, {
                     "status": "done",
                     "step": "done",
@@ -21588,6 +21630,15 @@ def api_creator_reup_run_selected():
                     "creator_name": cname,
                     "error": "",
                 })
+                _push_creator_drive_and_mirror(
+                    job_id,
+                    out_path or vid_fname,
+                    title=res.get("title") or vtitle,
+                    profile_slug=pslug,
+                    profile_name=pname,
+                    creator_name=cname,
+                    log_cb=_append_sj_log,
+                )
             else:
                 err_msg = (updated_job or {}).get("error_message") or (f"MP4 output verification failed: {mp4_err}" if not mp4_ok else "MP4 output verification failed")
                 _append_sj_log(f"❌ Lỗi xuất MP4: {err_msg}", step_msg=err_msg)
