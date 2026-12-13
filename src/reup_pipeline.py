@@ -2069,6 +2069,12 @@ def regenerate_reup_metadata(
     mode_norm = reup_translation_profiles.normalize_mode_key(translation_mode)
     default_tags_by_tone = {
         "genz_viet": "#genz #xuhuong #hottrend #shorts #viral #cuon",
+        "cooking_home": "#nauan #congthuc #vaobep #comnha #xuhuong",
+        "cleaning_makeover": "#dondep #caitaonhacua #cleanwithme #nghiensach #xuhuong",
+        "science_explainer": "#khoahoc #nguyenly #giaithich #kienthuc #xuhuong",
+        "pet_drama": "#chomeo #phimai #drama #thucung #xuhuong",
+        "life_hacks": "#meovat #lifehack #meohay #giadinh #xuhuong",
+        "gaming_comedy": "#game #gamehai #gamethu #shorts #xuhuong",
         "review_phim": "#reviewphim #tomtatphim #phimhay #shorts #xuhuong",
         "viral": "#viral #xuhuong #shorts #plottwist #trending",
         "funny": "#haihuoc #giaitri #funny #cakhia #shorts",
@@ -2077,6 +2083,12 @@ def regenerate_reup_metadata(
     }
     cap_prefix = {
         "genz_viet": "Tới đoạn này là xỉu ngang luôn mấy bà ơi 😭 ",
+        "cooking_home": "Cả nhà lưu ngay công thức này để cuối tuần làm thử nha: ",
+        "cleaning_makeover": "Đoạn cuối sạch bong đã con mắt luôn mấy bà ơi: ",
+        "science_explainer": "Không phải phép màu đâu, đây mới là nguyên lý thật: ",
+        "pet_drama": "Diễn biến căng đét hôm nay: ",
+        "life_hacks": "Sống nửa đời mới biết mẹo hay này: ",
+        "gaming_comedy": "Pha này cười xỉu thật sự anh em ơi: ",
         "review_phim": "Diễn biến bất ngờ khiến ai xem cũng thót tim: ",
         "viral": "Đoạn kết quay xe không ai ngờ tới: ",
         "funny": "Xem tới cuối mới thấy hết cứu nổi pha này 😂 ",

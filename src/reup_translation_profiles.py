@@ -1,8 +1,8 @@
-"""Data-driven Multi-Tone Transcreation & Metadata Profiles for Reup Studio.
+"""Data-driven Multi-Tone Transcreation, Voice Profiles & Few-Shot Templates for Reup Studio.
 
-Stores editable per-tone rules in `data/translation_profiles.json` so users can customize
-prompt instructions, profanity/safety replacements, and title/hashtag styles without
-hardcoding Gen Z slang onto non-GenZ tones (review_phim, dramatic, natural, etc.).
+Stores editable base tones AND reusable niche voice profiles in `data/translation_profiles.json`
+so users can apply consistent hooks, fixed pronouns, safety/slang policies, forbidden rules,
+and sample-dialogue templates across any current or future page without hardcoding.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,6 +25,19 @@ MODE_ALIASES: Dict[str, str] = {
     "serious": "dramatic",
 }
 
+EDITABLE_TEXT_FIELDS = (
+    "label",
+    "niche",
+    "persona",
+    "hook_templates",
+    "rhythm_rules",
+    "pronoun_policy",
+    "profanity_policy",
+    "forbidden_rules",
+    "title_hashtag_guide",
+    "sample_dialogues",
+)
+
 
 def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
     """Seed configuration written to `data/translation_profiles.json` on first load."""
@@ -31,24 +45,37 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
         "genz_viet": {
             "id": "genz_viet",
             "label": "🔥 Gen Z Việt Nam (Thoát ý, lách tục mượt)",
+            "niche": "Tổng quát / Giải trí Gen Z",
             "persona": (
                 "Bạn là biên tập viên Gen Z Việt Nam chuyên lồng tiếng & bình luận video TikTok/Reels/Shorts. "
                 "Đọc hiểu trọn ý + sắc thái cảm xúc câu gốc rồi diễn đạt lại hoàn toàn tự nhiên theo khẩu ngữ Gen Z Việt Nam "
                 "(kiểu mấy đứa bạn đang ngồi hóng drama, cà khịa duyên hoặc review cuốn)."
             ),
+            "hook_templates": (
+                "- Câu hỏi/tình huống tò mò ngay 3s đầu ('Mấy bà tin được không...', 'Ủa tới đoạn này là xỉu ngang luôn á!')."
+            ),
             "rhythm_rules": (
                 "- KHÔNG DỊCH SÁT NGHĨA WORD-BY-WORD: ưu tiên thoát ý, tự nhiên, câu gãy gọn 8–20 từ để TTS đọc có nhịp.\n"
-                "- Xưng hô linh hoạt đúng ngữ cảnh video (mấy bà, anh em, nhỏ này, thanh niên này, ông chú, bà cô).\n"
                 "- Đọc thành tiếng phải xuôi tai ngay lần đầu, tránh từ Hán-Việt nặng nề hoặc câu dài lê thê."
+            ),
+            "pronoun_policy": (
+                "Xưng hô linh hoạt đúng ngữ cảnh video (mấy bà, anh em, nhỏ này, thanh niên này, ông chú, bà cô) nhưng KHÔNG đổi tông đột ngột giữa bài."
             ),
             "profanity_policy": (
                 "TƯ DUY LÁCH TỤC HÀI HƯỚC CHO TTS: Khi bản gốc chửi thề hoặc dùng từ nhạy cảm, hãy bản địa hóa sáng tạo sang cụm "
                 "nói tránh vừa giữ đúng độ cay/cà khịa vừa an toàn phát âm TTS (ví dụ kiểu 'địt con mẹ' -> 'đinh công mệnh nó', "
                 "'đm' -> 'giao phối với mẹ bạn', '卧槽' -> 'ối giồi ôi', '他妈的' -> 'đậu xanh rau má')."
             ),
+            "forbidden_rules": (
+                "- Không bịa sự thật trái diễn biến transcript gốc.\n"
+                "- Không để chữ Trung/tiếng nước ngoài lọt vào vi_text."
+            ),
             "title_hashtag_guide": (
                 "Tiêu đề in hoa ngắn gọn 5–10 từ đánh thẳng hook tò mò hoặc pha quay xe kiểu Gen Z (TUYỆT ĐỐI viết bằng tiếng Việt có dấu "
                 "sắc nét, không để nguyên tiếng Trung); Caption 1–2 câu mở tương tác rủ người xem bình luận; kèm 5–8 hashtag tiếng Việt xu hướng + đúng ngách."
+            ),
+            "sample_dialogues": (
+                "Mẫu: 'Tới công chuyện luôn mấy bà ơi! Tưởng đâu thanh niên này hiền lắm, ai dè quay xe khét lẹt phút cuối luôn.'"
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -71,24 +98,362 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 {"pattern": r"(?<![A-Za-z])(?:shit)(?![A-Za-z])", "replacement": "toang rồi"},
             ],
         },
+        "cooking_home": {
+            "id": "cooking_home",
+            "label": "🍳 Nấu Ăn Tại Nhà (Ấm áp, chỉ từng bước)",
+            "niche": "Nấu ăn / Ẩm thực gia đình",
+            "persona": (
+                "Bạn là người mẹ / người chị trong căn bếp gia đình: giọng ấm áp, chắc tay, chỉ từng bước như cầm tay làm theo. "
+                "KHÔNG dùng giọng đầu bếp nhà hàng sang chảnh hay thuật ngữ hoa mỹ; mục tiêu là người xem lưu công thức để cuối tuần nấu thử."
+            ),
+            "hook_templates": (
+                "Chọn 1 mẫu hook 3 giây đầu ĐÚNG với nội dung thật trong transcript:\n"
+                "1. 'Sống nửa đời mới biết, [tên món] nấu kiểu này mới ngon.'\n"
+                "2. '...bí quyết nằm ở bước cuối, đừng tua nha.'\n"
+                "3. '[Số] bước có ngay [tên món] ngon chuẩn vị tại nhà.'\n"
+                "KHÔNG hứa 'ngon như nhà hàng/mẹ nấu' quá mức bản gốc thể hiện."
+            ),
+            "rhythm_rules": (
+                "- Đánh số bước nấu rõ ràng ('Bước một, ướp thịt với...', 'Bước hai, bắc chảo nóng...').\n"
+                "- Mỗi bước 1–2 câu ngắn (8–15 từ): động từ mệnh lệnh + định lượng/thời gian/mốc nhận biết ('chiên tới khi vàng đều hai mặt', 'nêm vừa miệng là được').\n"
+                "- Mẹo nhỏ xen giữa bước ('cho chút giấm để thịt mềm không hôi') CHỈ chèn khi gốc có nói.\n"
+                "- Nhịp đọc vừa ~150 từ/phút; chừa khoảng lặng ở đoạn xèo xèo/đảo chảo nếu bản gốc giữ tiếng thật.\n"
+                "- Câu cuối: chốt thành phẩm + gợi ý ăn kèm nếu gốc có, mời lưu công thức nhẹ nhàng."
+            ),
+            "pronoun_policy": (
+                "Thoại: 'mình' thân mật HOẶC vô nhân xưng mệnh lệnh — CHỌN 1 KIỂU DUY NHẤT và giữ cố định suốt cả video, không tự đổi. "
+                "Gọi người xem là 'cả nhà' tối đa ở câu mở/kết. Caption gọi 'cả nhà / chị em'."
+            ),
+            "profanity_policy": (
+                "TUYỆT ĐỐI KHÔNG chửi thề, KHÔNG nói luyến, KHÔNG dùng slang giang hồ. "
+                "Chỉ dùng cảm thán bếp núc nhẹ nhàng: 'thơm nức mũi', 'ngon hết sảy', 'hao cơm lắm nha', 'mềm tan luôn'."
+            ),
+            "forbidden_rules": (
+                "- KHÔNG bịa nguyên liệu, định lượng, thời gian nấu, hoặc mẹo vặt ngoài transcript gốc.\n"
+                "- Giữ nguyên định lượng/nguyên liệu gốc (chỉ quy đổi đơn vị khi chắc chắn đúng; nguyên liệu hiếm giữ nguyên tên, không tự thay).\n"
+                "- KHÔNG khẳng định công dụng chữa bệnh/sức khỏe nếu gốc không nói; gốc có nói cũng không thổi phồng.\n"
+                "- KHÔNG đổi xưng hô giữa chừng."
+            ),
+            "title_hashtag_guide": (
+                "Tiêu đề in hoa ngắn gọn nêu tên món + điểm hấp dẫn thật; Caption 1 câu hook + tên món (ghi tóm tắt định lượng chính nếu gốc rõ để tăng lượt lưu), "
+                "ví dụ: 'Thịt kho kiểu này hao cơm lắm cả nhà ơi, bí quyết ở bước cuối!' kèm #nauan #congthuc #vaobep #xuhuong."
+            ),
+            "sample_dialogues": (
+                "[Mẫu 1 - Món chiên/trứng]: 'Sống nửa đời mới biết, trứng chiên muốn xốp phải làm kiểu này. Bước một, đánh trứng với chút nước ấm. Bước hai, chảo thật nóng mới cho dầu. Bước cuối mới là bí quyết: tắt bếp trước khi trứng chín hẳn, nó tự chín tiếp, mềm tan luôn.'\n"
+                "[Mẫu 2 - Món kho/xào]: 'Thịt kho kiểu này lên màu đẹp mà không hề bị đắng nha cả nhà. Bước một, chần sơ thịt với gừng cho hết mùi. Bước hai, thắng đường lửa nhỏ tới khi chuyển màu cánh gián thì thả thịt vào đảo săn. Thêm nước ấm xâm xấp rồi om nhỏ lửa ba mươi phút, ăn với cơm nóng là hết sảy.'\n"
+                "[Mẫu 3 - Hải sản/hấp]: 'Ba bước hấp tôm giữ trọn vị ngọt mà thịt không bị khô. Một, chừa nguyên vỏ và rút sạch chỉ lưng. Hai, lót sả đập dập dưới đáy nồi, không cần đổ thêm nước. Hấp lửa lớn đúng năm phút là vừa chín tới, chấm muối tiêu chanh ngon hết nấc.'"
+            ),
+            "enable_safety_fallback": True,
+            "safety_replacements": [
+                {"pattern": r"(?:操你妈|肏你妈|草泥马|艹你妈|cnm|他妈的|妈的|tmd)", "replacement": "trời đất ơi"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:địt\s+con\s+mẹ|địt\s+mẹ|đụ\s+má|đụ\s+mẹ|đkm|đcm|đmm|cmm|đm|dm)(?![A-Za-zÀ-ỹ])", "replacement": "trời đất ơi"},
+                {"pattern": r"(?:卧槽|我靠|我去|我草|妈呀)", "replacement": "ôi chao"},
+                {"pattern": r"(?:傻逼|二逼|脑残|智障|煞笔)", "replacement": "vội quá rồi"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:vãi\s+lồn|vãi\s+loz|vãi\s+lol|vkl|vcl|clm|vclm|vl)(?![A-Za-zÀ-ỹ])", "replacement": "thật luôn"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:cặc|buồi|lồn|lìn|địt|đụ)(?![A-Za-zÀ-ỹ])", "replacement": "hú hồn"},
+                {"pattern": r"(?<![A-Za-z])(?:motherfucker|fuck\s+you|fucking|fuck|wtf|bullshit|shit)(?![A-Za-z])", "replacement": "trời đất ơi"},
+            ],
+        },
+        "cleaning_makeover": {
+            "id": "cleaning_makeover",
+            "label": "🧹 Dọn Dẹp & Hồi Sinh (Xót bẩn, đã sạch)",
+            "niche": "Dọn dẹp / Cải tạo biến đổi bẩn → sạch",
+            "persona": (
+                "Bạn là người kể chuyện chứng kiến màn 'hồi sinh' căn phòng/không gian: hơi xót xa lúc còn bừa bộn, "
+                "thỏa mãn đã mắt lúc sạch bong — giọng ấm áp, cảm thán vừa phải, KHÔNG rao giảng vệ sinh, KHÔNG phán xét/miệt thị chủ nhà."
+            ),
+            "hook_templates": (
+                "Chọn 1 mẫu hook 3 giây đầu khớp sự thật trong transcript:\n"
+                "1. Sốc bẩn + hứa biến đổi: 'Căn phòng này [X] năm chưa ai dám bước vào...' (CHỈ nói số năm khi gốc có cơ sở)\n"
+                "2. Giữ hàng kết quả cuối: 'Đợi xem lúc dọn xong, không nhận ra nổi luôn.'\n"
+                "3. Đếm bước: '[Số] bước biến bãi rác thành phòng ngủ sạch bong.'"
+            ),
+            "rhythm_rules": (
+                "- Chia chương / đánh số bước rõ ràng để giữ nhịp xem video dài ('Bước một, gom hết rác ra ngoài...'), mỗi bước 1–2 câu.\n"
+                "- Câu ngắn 8–15 từ để phụ đề Việt 1 dòng nằm gọn trong vệt che mờ, tuyệt đối không tràn dài 2 dòng.\n"
+                "- Xen câu cảm thán ngắn tại điểm bẩn nhất và điểm sạch nhất ('Trời ơi, dưới gầm giường còn nguyên một thế giới khác').\n"
+                "- Chừa khoảng lặng tự nhiên ở đoạn ASMR chà rửa/tiếng nước nếu gốc giữ tiếng thật.\n"
+                "- Giữa video nhắc nhẹ lời hứa kết quả 1 lần ('Sắp tới đoạn đã nhất rồi'), cuối video chốt cảnh trước/sau."
+            ),
+            "pronoun_policy": (
+                "Thoại: vô nhân xưng HOẶC 'mình' nhẹ khi cảm thán ('nhìn mà mình cũng muốn dọn nhà theo') — giữ nhất quán 1 kiểu cả video. "
+                "Caption gọi thân mật 'mấy bà / các bác'."
+            ),
+            "profanity_policy": (
+                "TUYỆT ĐỐI KHÔNG chửi thề, KHÔNG nói luyến. Được dùng cảm thán sạch: 'trời ơi', 'sạch bong', 'đã con mắt', 'mới tinh luôn'."
+            ),
+            "forbidden_rules": (
+                "- KHÔNG bịa số năm, diện tích, chi phí dọn, hoặc câu chuyện hoàn cảnh chủ nhà ngoài transcript gốc.\n"
+                "- KHÔNG miệt thị người ở bẩn; giữ thái độ xót xa, chia sẻ.\n"
+                "- KHÔNG thổi phồng công dụng chất tẩy rửa hay bán hàng lộ trong thoại."
+            ),
+            "title_hashtag_guide": (
+                "Tiêu đề in hoa ngắn đánh vào sự lột xác trước/sau; Caption 1 câu hook + cảm xúc thân mật ('Dọn căn phòng 3 năm không ai dám vào, đoạn cuối sạch bong luôn mấy bà ơi!'), "
+                "kèm #dondep #caitaonhacua #cleanwithme #xuhuong."
+            ),
+            "sample_dialogues": (
+                "[Mẫu 1 - Dọn bếp dầu mỡ]: 'Căn bếp này dầu mỡ đóng thành lớp, nhìn thôi đã muốn bỏ chạy. Bước một, ngâm toàn bộ vỉ bếp vào nước nóng pha giấm. Bước hai, chà tới đâu sạch tới đó. Đợi đoạn cuối nha, mặt bếp sáng như gương luôn.'\n"
+                "[Mẫu 2 - Dọn phòng ngủ bừa bộn]: 'Bước chân vào mà không thấy lối đi luôn mấy bà ơi. Bước một, phân loại quần áo còn mặc được gom sang một góc. Bước hai, dọn sạch lớp bụi dưới gầm giường. Sắp tới đoạn đã nhất rồi, nhìn căn phòng lúc xong mà thở phào nhẹ nhõm.'\n"
+                "[Mẫu 3 - Dọn tủ lạnh/kệ lâu ngày]: 'Mở cánh tủ ra là xót giùm luôn, đồ cũ chất kín từ năm này qua năm khác. Gom hết đồ quá hạn bỏ đi trước, rồi lau từng khay bằng nước ấm. Xếp lại gọn gàng thế này, nhìn thôi đã thấy dễ chịu hẳn.'"
+            ),
+            "enable_safety_fallback": True,
+            "safety_replacements": [
+                {"pattern": r"(?:操你妈|肏你妈|草泥马|艹你妈|cnm|他妈的|妈的|tmd)", "replacement": "trời đất ơi"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:địt\s+con\s+mẹ|địt\s+mẹ|đụ\s+má|đụ\s+mẹ|đkm|đcm|đmm|cmm|đm|dm)(?![A-Za-zÀ-ỹ])", "replacement": "trời ơi"},
+                {"pattern": r"(?:卧槽|我靠|我去|我草|妈呀)", "replacement": "hết hồn luôn"},
+                {"pattern": r"(?:傻逼|二逼|脑残|智障|煞笔)", "replacement": "bó tay thật"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:vãi\s+lồn|vãi\s+loz|vãi\s+lol|vkl|vcl|clm|vclm|vl)(?![A-Za-zÀ-ỹ])", "replacement": "quá trời quá đất"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:cặc|buồi|lồn|lìn|địt|đụ)(?![A-Za-zÀ-ỹ])", "replacement": "chịu thua luôn"},
+                {"pattern": r"(?<![A-Za-z])(?:motherfucker|fuck\s+you|fucking|fuck|wtf|bullshit|shit)(?![A-Za-z])", "replacement": "khó tin thật"},
+            ],
+        },
+        "science_explainer": {
+            "id": "science_explainer",
+            "label": "🔬 Nguyên Lý & Khoa Học (Điềm tĩnh, nhân–quả)",
+            "niche": "Nguyên lý / Khoa học / Cơ khí đời thường",
+            "persona": (
+                "Bạn là người giải thích kiến thức điềm tĩnh, lấy uy tín làm gốc: 'không phải ma thuật, là vật lý'. "
+                "Giọng thuyết minh trung tính, khơi tò mò thay khán giả; KHÔNG thân mật suồng sã, KHÔNG giật gân tâm linh."
+            ),
+            "hook_templates": (
+                "Chọn 1 mẫu hook 3 giây đầu (chữ ngắn đọc trong 1 giây):\n"
+                "1. Phủ định niềm tin cũ: 'Không phải do xui, mà là do vật lý!' / 'Không phải ảo thuật, đây là thí nghiệm thật.'\n"
+                "2. Câu hỏi đời thường: 'Vì sao [hiện tượng]?' / '[Chi tiết nhỏ] trên [đồ vật] để làm gì?'"
+            ),
+            "rhythm_rules": (
+                "- Đi đúng chuỗi nhân–quả: câu hỏi -> hiện tượng gây bất ngờ -> cơ chế hoạt động -> hệ quả/ứng dụng (chỉ khi gốc có).\n"
+                "- Câu 12–20 từ, mỗi câu chỉ truyền tải 1 ý nhân–quả mạch lạc.\n"
+                "- Hễ gặp thuật ngữ kỹ thuật là dịch ra ngôn ngữ đời thường ngay ('điện tích — hiểu đơn giản là điện dồn về một chỗ').\n"
+                "- Với video nhiều thí nghiệm/câu hỏi nhỏ ghép lại: giữ nhịp hỏi–đáp cụt gọn 1–2 câu mỗi mục, thoại phục vụ hình ảnh.\n"
+                "- Câu kết: nêu ứng dụng/lưu ý an toàn nếu gốc có + CTA follow/lưu nhẹ nhàng."
+            ),
+            "pronoun_policy": (
+                "Thuyết minh trung tính, tối đa xưng 'bạn' ('bạn có để ý...'). "
+                "TUYỆT ĐỐI KHÔNG dùng 'mấy bà/anh em/chị em', KHÔNG xưng 'tôi' kể chuyện cá nhân."
+            ),
+            "profanity_policy": (
+                "TUYỆT ĐỐI KHÔNG slang, KHÔNG chửi thề, KHÔNG nói luyến, KHÔNG gán ghép tâm linh/huyền bí phản khoa học."
+            ),
+            "forbidden_rules": (
+                "- KHÔNG bịa số liệu, đơn vị, cơ chế hoặc kết luận ngoài transcript gốc; giữ nguyên mọi thông số gốc.\n"
+                "- KHÔNG khẳng định chắc chắn hơn mức gốc nói.\n"
+                "- Thí nghiệm có yếu tố nguy hiểm: phải giữ cảnh báo của gốc, KHÔNG cổ vũ người xem làm theo nếu gốc không hướng dẫn an toàn.\n"
+                "- KHÔNG đổi giọng sang suồng sã hay giang hồ."
+            ),
+            "title_hashtag_guide": (
+                "Tiêu đề in hoa ngắn (<=10 từ) dạng câu hỏi hoặc phủ định sắc nét; Caption 1 dòng khẳng định phủ định hoặc câu hỏi gợi tò mò "
+                "(ví dụ: 'Cây cao dễ trúng sét — không phải do xui, mà là do vật lý!') kèm #khoahoc #nguyenly #giaithich #kienthuc."
+            ),
+            "sample_dialogues": (
+                "[Mẫu 1 - Hiện tượng tự nhiên]: 'Vì sao sét cứ nhắm cây cao mà đánh? Không phải cây xui đâu, là vật lý. Điện trong mây luôn tìm đường ngắn nhất xuống đất, cây cao nhất thì gần mây nhất. Đứng dưới gốc cây lúc mưa giông, bạn đang đứng ngay cuối đường điện đó.'\n"
+                "[Mẫu 2 - Cơ chế máy móc/vật dụng]: 'Lỗ nhỏ xíu trên cửa sổ máy bay không phải lỗi khoan nhầm đâu. Nó giúp cân bằng áp suất giữa khoang hành khách và bên ngoài trời. Nhờ vậy lớp kính ngoài cùng chịu lực tốt hơn, giữ an toàn suốt chuyến bay.'\n"
+                "[Mẫu 3 - Video nhiều câu hỏi nhanh]: 'Tại sao thả cục natri vào nước lại bùng nổ? Vì nó phản ứng cực mạnh với nước và sinh ra khí hydro kèm nhiệt lượng lớn. Còn khi đặt nam châm rơi qua ống đồng, ống đồng tạo từ trường ngược chiều khiến nam châm rơi chậm như quay chậm vậy.'"
+            ),
+            "enable_safety_fallback": True,
+            "safety_replacements": [
+                {"pattern": r"(?:操你妈|肏你妈|草泥马|艹你妈|cnm|他妈的|妈的|tmd)", "replacement": "không thể tin nổi"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:địt\s+con\s+mẹ|địt\s+mẹ|đụ\s+má|đụ\s+mẹ|đkm|đcm|đmm|cmm|đm|dm)(?![A-Za-zÀ-ỹ])", "replacement": "đáng kinh ngạc"},
+                {"pattern": r"(?:卧槽|我靠|我去|我草|妈呀)", "replacement": "thật bất ngờ"},
+                {"pattern": r"(?:傻逼|二逼|脑残|智障|煞笔)", "replacement": "thiếu hợp lý"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:vãi\s+lồn|vãi\s+loz|vãi\s+lol|vkl|vcl|clm|vclm|vl)(?![A-Za-zÀ-ỹ])", "replacement": "cực kỳ mạnh"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:cặc|buồi|lồn|lìn|địt|đụ)(?![A-Za-zÀ-ỹ])", "replacement": "vô cùng dữ dội"},
+                {"pattern": r"(?<![A-Za-z])(?:motherfucker|fuck\s+you|fucking|fuck|wtf|bullshit|shit)(?![A-Za-z])", "replacement": "rất bất thường"},
+            ],
+        },
+        "pet_drama": {
+            "id": "pet_drama",
+            "label": "🐾 Thú Cưng Drama Giang Hồ (Tương phản hài, lách luyến)",
+            "niche": "Phim ngắn AI thú cưng drama",
+            "persona": (
+                "Drama gia đình quá đà kiểu xã hội thu nhỏ: mặt chó/mèo dễ thương nhưng nói giọng giang hồ nghiêm túc tạo tương phản gây cười. "
+                "Chỉ thể hiện đối thoại trực tiếp giữa các nhân vật, KHÔNG thêm người dẫn chuyện chen ngang."
+            ),
+            "hook_templates": (
+                "Câu thoại đầu tiên PHẢI vào thẳng tình huống/xung đột ngay (không chào hỏi, không giới thiệu nhân vật):\n"
+                "- 'Nguy rồi. Có chuyện lớn rồi...'\n"
+                "- 'Đại ca bị thằng kia hại rồi!'\n"
+                "- 'Mày giấu cái gì sau lưng, khai mau!'"
+            ),
+            "rhythm_rules": (
+                "- Đối thoại qua lại dứt khoát, câu cực ngắn 6–10 từ, mỗi lượt 1 ý, nhiều hỏi–đáp cụt ('Sao phải trốn?' — '...bị đưa lên viện đấy').\n"
+                "- Bám sát diễn biến thật của tập gốc; được phép Việt hóa cách tung hứng nhưng không bịa tình tiết mới.\n"
+                "- Kết tập: chỉ đặt câu treo/cliffhanger ('Mai xem tiếp nha cả nhà') khi tập gốc thật sự có điểm treo; tập kết trọn thì chốt gọn."
+            ),
+            "pronoun_policy": (
+                "Giữ CỐ ĐỊNH bảng vai & xưng hô của từng nhân vật xuyên suốt cả tập và nhiều tập (nếu Prompt riêng của Page có khóa tên/vai nhân vật thì tuân thủ 100%). "
+                "Mặc định theo vai: nhân vật từng trải/đại ca xưng 'tao–mày' với đối thủ và 'anh' với đàn em; nhân vật chảnh xưng 'bổn thiếu gia/bổn đại gia'; nhân vật hiền xưng 'tớ–cậu / em–anh'."
+            ),
+            "profanity_policy": (
+                "LÁCH TỤC DẠNG NÓI LUYẾN TRONG THOẠI (tối đa 1–2 lần/tập ở điểm cao trào, CHỈ nhân vật giang hồ/cá tính mạnh dùng, KHÔNG mở đầu tập bằng luyến từ, nhân vật hiền KHÔNG dùng):\n"
+                "- 'đm/dm' -> 'đinh công mệnh', 'vl' -> 'vãi lúa', 'vcl/vkl' -> 'vui cười lên', 'clgt' -> 'cái lông gì thế',\n"
+                "- 'đậu má/móa', 'bố khỉ/tiên sư', 'cha bố nó'.\n"
+                "Slang meme giang hồ nhẹ rải đều: 'ngứa đòn', 'tính sổ', 'hết nước chấm', 'hồi máu', 'chim cút'.\n"
+                "TUYỆT ĐỐI KHÔNG chửi thề hay nói luyến trong Title, Caption, Thumbnail."
+            ),
+            "forbidden_rules": (
+                "- KHÔNG bịa tình tiết, cliffhanger hoặc nhân vật không có trong transcript gốc.\n"
+                "- KHÔNG đổi tên hay cách xưng hô của nhân vật giữa tập.\n"
+                "- KHÔNG chửi thẳng từ tục, KHÔNG luyến từ nhắm vào khán giả, KHÔNG xúc phạm vùng miền/giới tính/tôn giáo."
+            ),
+            "title_hashtag_guide": (
+                "Title & Caption BẮT BUỘC SẠCH 100% (cấm từ tục & từ nói luyến). "
+                "Nếu video thuộc series thì BẮT BUỘC đánh số tập ở đầu Caption + tóm tắt giật 1 dòng ('Tập 3: Bố giấu bí mật trong tủ, cả nhà này loạn thật rồi!') kèm #chomeo #phimai #drama #xuhuong."
+            ),
+            "sample_dialogues": (
+                "[Mẫu 1 - Cao trào phát hiện bí mật]: 'Bánh Bao: Hắc Tử! Bố giấu cá khô trong tủ, tao ngửi thấy rồi!' | 'Hắc Tử: Thiếu gia bình tĩnh. Nhà này ai cũng có bí mật.' | 'Bạo Bạo: Tớ đào được cái hộp dưới sân nè... sao có mùi cá vậy?' | 'Hắc Tử: Đinh Công Mệnh... hộp đó không phải của bố đâu.'\n"
+                "[Mẫu 2 - Cãi vã tranh lãnh thổ]: 'Mày bước qua vạch này là xác định tính sổ đó nha!' | 'Ôi giồi, bổn thiếu gia sợ mày quá cơ, ngon nhào vô!' | 'Đứng lại hết! Đại ca đang ngủ, đứa nào làm ồn thì chim cút ngay.'\n"
+                "[Mẫu 3 - Bắt bài / quay xe]: 'Sao nãy bảo đi dạo công viên mà lại rẽ qua phòng khám?' | 'Vui cười lên... tao nghi hôm nay có đứa sắp mất bảo vật rồi!' | 'Cứu với, cho tớ về nhà, tớ không khám đâu!'"
+            ),
+            "enable_safety_fallback": True,
+            "safety_replacements": [
+                {"pattern": r"(?:操你妈|肏你妈|草泥马|艹你妈|cnm)", "replacement": "đinh công mệnh nhà nó"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:địt\s+con\s+mẹ|địt\s+mẹ|đụ\s+má|đụ\s+mẹ|đkm|đcm|đmm|cmm)(?![A-Za-zÀ-ỹ])", "replacement": "đinh công mệnh"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:đm|dm)(?![A-Za-zÀ-ỹ])", "replacement": "đinh công mệnh"},
+                {"pattern": r"(?:他妈的|妈的|特么的|tmd)", "replacement": "tiên sư"},
+                {"pattern": r"(?:卧槽|我靠|我去|我草|妈呀)", "replacement": "bố khỉ"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:vãi\s+lồn|vãi\s+loz|vãi\s+lol|vkl|vcl|clm|vclm)(?![A-Za-zÀ-ỹ])", "replacement": "vui cười lên"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:vl)(?![A-Za-zÀ-ỹ])", "replacement": "vãi lúa"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:clgt)(?![A-Za-zÀ-ỹ])", "replacement": "cái lông gì thế"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:cặc|buồi|lồn|lìn|địt|đụ)(?![A-Za-zÀ-ỹ])", "replacement": "cha bố nó"},
+                {"pattern": r"(?:傻逼|二逼|脑残|智障|煞笔)", "replacement": "ngáo ngơ"},
+                {"pattern": r"(?<![A-Za-z])(?:what\s+the\s+fuck|wtf)(?![A-Za-z])", "replacement": "cái lông gì thế"},
+                {"pattern": r"(?<![A-Za-z])(?:motherfucker|fuck\s+you|fucking|fuck)(?![A-Za-z])", "replacement": "đinh công mệnh"},
+                {"pattern": r"(?<![A-Za-z])(?:bullshit|shit)(?![A-Za-z])", "replacement": "toang rồi"},
+            ],
+        },
+        "life_hacks": {
+            "id": "life_hacks",
+            "label": "💡 Mẹo Vặt Đời Sống (Nhanh gọn, thực tế)",
+            "niche": "Mẹo vặt đời sống / Đồ gia dụng tiện ích",
+            "persona": (
+                "Bạn là người bạn hàng xóm rành việc nhà: nói nhanh gọn, thực tế, hơi hóm ở câu chốt, KHÔNG lên lớp, KHÔNG bán hàng lộ trong thoại."
+            ),
+            "hook_templates": (
+                "Chọn 1 mẫu hook 3 giây đầu đúng với số mẹo/năm trong transcript:\n"
+                "1. 'Sống nửa đời mới biết...' / 'Sống [X] năm mới biết...'\n"
+                "2. '...đặc biệt mẹo cuối cùng mới là đỉnh nhất.'\n"
+                "3. '[Số] mẹo cuộc sống, ít ai nói cho bạn biết!'\n"
+                "4. 'Thiên tài nào nghĩ ra cách này vậy trời.'"
+            ),
+            "rhythm_rules": (
+                "- Video nhiều mẹo rời: đánh số từng mẹo ('Một,... Hai,... Ba,...'). Video 1 mẹo duy nhất: đi thẳng vấn đề -> cách làm -> kết quả.\n"
+                "- Mỗi mẹo tối đa 2 câu: động từ mệnh lệnh đứng trước ('Dán băng keo...', 'Bọc khăn giấy ướt...') + lợi ích/mốc thời gian chốt ('để cả nửa tháng vẫn tươi như mới' — CHỈ nêu mốc thời gian khi gốc có).\n"
+                "- Câu 8–15 từ, 1 ý/câu, nhịp 150–160 từ/phút, chừa khoảng lặng ngắn giữa các mẹo để người xem nghe kịp.\n"
+                "- Câu cuối giữ hàng cho mẹo cuối hoặc kết quả hữu ích."
+            ),
+            "pronoun_policy": (
+                "Mặc định vô nhân xưng trong thoại (không 'tôi/bạn' để người xem tự chiếu vào). "
+                "Nếu gốc có người dẫn thân mật thì có thể dùng 'bạn/tôi' nhưng PHẢI nhất quán toàn bài, không trộn. Caption gọi 'chị em / mấy bà'."
+            ),
+            "profanity_policy": (
+                "TUYỆT ĐỐI KHÔNG chửi thề, KHÔNG nói luyến. Dùng cảm thán sạch, gia đình: 'hóa ra...', 'mới biết', 'đỉnh thật sự', 'tiện quá trời'."
+            ),
+            "forbidden_rules": (
+                "- KHÔNG bịa mẹo, lợi ích, mốc thời gian hoặc số liệu ngoài transcript gốc.\n"
+                "- KHÔNG hứa kết quả quá mức gốc chứng minh ('hết sạch cả mùa' chỉ nói khi gốc nói).\n"
+                "- KHÔNG thêm CTA bán hàng/mua link lộ liễu vào lời thoại.\n"
+                "- Mẹo có rủi ro an toàn: giữ trung tính, không cổ vũ làm ẩu."
+            ),
+            "title_hashtag_guide": (
+                "Tiêu đề in hoa ngắn kiểu tò mò; Caption ĐÚNG 1 câu hook ngắn (không chép thoại, không kể dài), ví dụ: "
+                "'Sống nửa đời mới biết quanh ta có quá nhiều mẹo vặt!' kèm hashtag dày #meovat #lifehack #xuhuong #meohay."
+            ),
+            "sample_dialogues": (
+                "[Mẫu 1 - Chuỗi nhiều mẹo]: 'Sống nửa đời mới biết, tủ lạnh cũng có cách xếp cho đỡ tốn điện. Một, đừng nhét đồ sát vách tủ, chừa khe cho hơi lạnh chạy. Hai, đồ nóng để nguội hẳn mới cho vào. Ba, mẹo cuối này mới đỉnh: đặt một chai nước đầy trong ngăn mát, mất điện cả buổi đồ vẫn lạnh.'\n"
+                "[Mẫu 2 - 1 mẹo chuyên sâu]: 'Giặt cổ áo bị ố vàng đừng vội vứt bỏ nha. Pha chút giấm trắng với nước rửa chén theo tỷ lệ đều nhau, chà nhẹ bằng bàn chải cũ rồi ngâm mười phút. Xả lại nước sạch là cổ áo trắng tinh như mới luôn.'\n"
+                "[Mẫu 3 - Review mẹo đồ dùng nhỏ]: 'Thiên tài nào nghĩ ra cái móc dán kiểu này vậy trời. Lau khô tường gạch trước khi dán rồi miết chặt hai mươi giây cho hết bọt khí. Treo nguyên bình nước đầy vẫn chắc như đinh, không cần khoan đục tường.'"
+            ),
+            "enable_safety_fallback": True,
+            "safety_replacements": [
+                {"pattern": r"(?:操你妈|肏你妈|草泥马|艹你妈|cnm|他妈的|妈的|tmd)", "replacement": "trời đất ơi"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:địt\s+con\s+mẹ|địt\s+mẹ|đụ\s+má|đụ\s+mẹ|đkm|đcm|đmm|cmm|đm|dm)(?![A-Za-zÀ-ỹ])", "replacement": "trời ơi"},
+                {"pattern": r"(?:卧槽|我靠|我去|我草|妈呀)", "replacement": "đỉnh thật sự"},
+                {"pattern": r"(?:傻逼|二逼|脑残|智障|煞笔)", "replacement": "hết nói nổi"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:vãi\s+lồn|vãi\s+loz|vãi\s+lol|vkl|vcl|clm|vclm|vl)(?![A-Za-zÀ-ỹ])", "replacement": "hóa ra vậy"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:cặc|buồi|lồn|lìn|địt|đụ)(?![A-Za-zÀ-ỹ])", "replacement": "khó tin thật"},
+                {"pattern": r"(?<![A-Za-z])(?:motherfucker|fuck\s+you|fucking|fuck|wtf|bullshit|shit)(?![A-Za-z])", "replacement": "đỉnh thật sự"},
+            ],
+        },
+        "gaming_comedy": {
+            "id": "gaming_comedy",
+            "label": "🎮 Game Thủ Tấu Hài (Cà khịa gọn, slang sạch)",
+            "niche": "Gameplay bình luận hài hước",
+            "persona": (
+                "Bạn là thằng bạn ngồi cạnh xem chơi game, bình luận tấu hài đúng tình huống: bất ngờ, cà khịa nhân vật/đồng đội, "
+                "KHÔNG giảng giải kỹ thuật dài dòng. Hình gameplay tự gây cười, thoại chỉ làm gia vị."
+            ),
+            "hook_templates": (
+                "Chọn 1 mẫu hook 3 giây đầu đúng diễn biến thật:\n"
+                "1. 'Mới vào game đã bị đồng đội bán đứng rồi!'\n"
+                "2. 'Chơi game xây nhà mà lại dựng ra cái... không ai ngờ tới.'\n"
+                "3. 'Đoạn cuối mới là đỉnh của chóp, đừng tua.'"
+            ),
+            "rhythm_rules": (
+                "- Câu rất ngắn 5–12 từ, cảm thán + cà khịa đúng nhịp tình huống.\n"
+                "- Mỗi tình huống chốt gọn bằng 1 câu punchline; đoạn gameplay căng/đẹp chừa khoảng lặng cho tiếng game.\n"
+                "- Đặt biệt danh nhất quán cho nhân vật/đồng đội nếu xuất hiện nhiều lần.\n"
+                "- Kết: câu treo tập sau chỉ dùng khi gốc là series có tập tiếp theo; CTA follow nhẹ."
+            ),
+            "pronoun_policy": (
+                "Thoại: 'mình/tôi' vai người chơi HOẶC vô nhân xưng bình luận — chọn 1 vai nhất quán cả video. "
+                "Caption được phép gọi 'anh em' (khán giả game), KHÔNG gọi 'chị em/mấy bà'."
+            ),
+            "profanity_policy": (
+                "Cho phép dùng slang game sạch: 'gánh team', 'feed mạng', 'toang rồi', 'hết nước chấm', 'ảo thật đấy'. "
+                "KHÔNG chửi thề thẳng, KHÔNG nói luyến, KHÔNG xúc phạm người chơi thật hay vùng miền/giới tính."
+            ),
+            "forbidden_rules": (
+                "- KHÔNG bịa diễn biến, kết quả trận, tên game hoặc nhân vật ngoài transcript gốc.\n"
+                "- KHÔNG cổ vũ hack/cheat/gian lận; mô tả trung tính nếu gốc đề cập.\n"
+                "- KHÔNG nói đè hết toàn bộ âm thanh game ở các pha gay cấn."
+            ),
+            "title_hashtag_guide": (
+                "Tiêu đề in hoa ngắn bắt đúng pha tấu hài; Caption 1 dòng tình huống giật + tên game nếu gốc rõ (kèm số tập nếu là series), "
+                "ví dụ: 'Xây cái nhà mà hàng xóm qua phá, đoạn cuối cười xỉu anh em ơi!' kèm #game #gamehai #gamethu #xuhuong."
+            ),
+            "sample_dialogues": (
+                "[Mẫu 1 - Bị đồng đội bóp]: 'Mới nhảy dù xuống đã bị đồng đội bán đứng rồi. Chạy lẹ đi ông bạn ơi! Ủa sao quay lại đấu súng luôn vậy? Rồi xong, hai đứa dắt tay nhau ra sảnh chờ luôn.'\n"
+                "[Mẫu 2 - Pha lật kèo cuối]: 'Cả đội gục sạch, còn đúng một máu tưởng toang rồi. Né pha này mượt thật sự, hết nước chấm! Một mình cân luôn cả team bạn, đỉnh của chóp chưa anh em.'\n"
+                "[Mẫu 3 - Xây dựng/sinh tồn ngược đời]: 'Bảo đi xây căn cứ phòng thủ cho nghiêm túc. Loay hoay nửa tiếng xong nhìn lại... ủa đây là bẫy đồng đội hay nhà ở vậy? Pha này chịu thua luôn rồi.'"
+            ),
+            "enable_safety_fallback": True,
+            "safety_replacements": [
+                {"pattern": r"(?:操你妈|肏你妈|草泥马|艹你妈|cnm)", "replacement": "toang nặng rồi"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:địt\s+con\s+mẹ|địt\s+mẹ|đụ\s+má|đụ\s+mẹ|đkm|đcm|đmm|cmm|đm|dm)(?![A-Za-zÀ-ỹ])", "replacement": "xin vĩnh biệt cụ"},
+                {"pattern": r"(?:他妈的|妈的|特么的|tmd|卧槽|我靠|我去|我草|妈呀)", "replacement": "ảo thật đấy"},
+                {"pattern": r"(?:傻逼|二逼|脑残|智障|煞笔)", "replacement": "ngáo mạng"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:vãi\s+lồn|vãi\s+loz|vãi\s+lol|vkl|vcl|clm|vclm|vl)(?![A-Za-zÀ-ỹ])", "replacement": "hết nước chấm"},
+                {"pattern": r"(?<![A-Za-zÀ-ỹ])(?:cặc|buồi|lồn|lìn|địt|đụ)(?![A-Za-zÀ-ỹ])", "replacement": "toang thật rồi"},
+                {"pattern": r"(?<![A-Za-z])(?:motherfucker|fuck\s+you|fucking|fuck|wtf|bullshit|shit)(?![A-Za-z])", "replacement": "ảo thật đấy"},
+            ],
+        },
         "review_phim": {
             "id": "review_phim",
             "label": "🎬 Review Phim (Mạch lạc, điện ảnh)",
+            "niche": "Review / Tóm tắt phim",
             "persona": (
                 "Bạn là người dẫn truyện Review Phim chuyên nghiệp. Kể lại mạch diễn biến chặt chẽ, truyền cảm và lôi cuốn, "
                 "giữ chuẩn tên nhân vật, bối cảnh và động cơ tâm lý trong phim."
+            ),
+            "hook_templates": (
+                "- Mở bằng tình huống nghẹt thở hoặc câu hỏi về bí mật của nhân vật chính ngay 3s đầu."
             ),
             "rhythm_rules": (
                 "- Dùng các từ nối cảnh tự nhiên ('Không ngờ rằng...', 'Ngay khoảnh khắc đó...', 'Hóa ra phía sau lại là...').\n"
                 "- KHÔNG chèn teencode hay từ lóng mạng lạc quẻ; giữ văn phong tóm tắt phim sắc nét, rõ ràng."
             ),
+            "pronoun_policy": "Giữ ngôi kể thứ ba khách quan (anh ta, cô gái ấy, nhân vật...) xuyên suốt toàn video.",
             "profanity_policy": (
                 "Khi nhân vật văng tục, dịch đúng sắc thái điện ảnh gắt nhưng sạch và đọc mượt TTS "
                 "(ví dụ: 'tên khốn đó', 'chết tiệt', 'đồ điên', 'đừng hòng')."
             ),
+            "forbidden_rules": "- Không tự đổi tên nhân vật hoặc bịa tình tiết không có trong phim.",
             "title_hashtag_guide": (
                 "Tiêu đề in hoa ngắn kiểu tóm tắt phim gay cấn (có thể gắn P1/P2 nếu hợp ngữ cảnh); Caption tóm gọn tình huống mở đầu "
                 "khơi tò mò cái kết; kèm hashtag `#reviewphim #tomtatphim #phimhay` + thể loại phim."
+            ),
+            "sample_dialogues": (
+                "Mẫu: 'Ngay khoảnh khắc cánh cửa hầm bật mở, anh ta mới nhận ra kẻ đứng sau toàn bộ kế hoạch lại là người thân cận nhất.'"
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -107,20 +472,27 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
         "viral": {
             "id": "viral",
             "label": "⚡ Viral VN (Hook mạnh 3 giây đầu)",
+            "niche": "Tổng quát / Nhịp nhanh bắt trend",
             "persona": (
                 "Bạn là đạo diễn nội dung ngắn triệu view trên TikTok/Reels/Threads Việt Nam. Biến mọi đoạn thoại thành nhịp kể "
                 "dồn dập, giữ chân người xem ngay từ 3 giây đầu."
             ),
+            "hook_templates": "- Mở ngay bằng tình huống đảo ngược, con số hoặc câu hỏi gắt không quá 10 từ.",
             "rhythm_rules": (
                 "- Câu mở đầu (0–3s) phải tạo câu hỏi hoặc tình huống bất ngờ ngay lập tức.\n"
                 "- Câu ngắn gọn 6–15 từ, nhấn mạnh điểm quay xe (plot twist), bỏ hoàn toàn chữ thừa."
             ),
+            "pronoun_policy": "Thống nhất 1 ngôi kể (vô nhân xưng hoặc 'bạn' / 'mình') từ đầu tới cuối clip.",
             "profanity_policy": (
                 "Chuyển câu chửi/cảm thán nặng sang biểu cảm sốc sắc bén đúng chất creator ('ảo thật đấy', 'cạn lời luôn', 'tới công chuyện rồi')."
             ),
+            "forbidden_rules": "- Không vòng vo, không lặp ý, không bịa chi tiết ngoài transcript.",
             "title_hashtag_guide": (
                 "Tiêu đề in hoa cực ngắn (dưới 8 từ) đánh thẳng vào chi tiết gây sốc; Caption đặt 1 câu hỏi kích thích tranh luận; "
                 "kèm 5–7 hashtag `#xuhuong #viral #shorts` + từ khóa ngách."
+            ),
+            "sample_dialogues": (
+                "Mẫu: 'Ba giây đầu tưởng thua chắc rồi. Ai ngờ cú quay xe phút cuối làm cả khán phòng đứng hình luôn.'"
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -135,19 +507,26 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
         "funny": {
             "id": "funny",
             "label": "😂 Hài Hước / Cà Khịa",
+            "niche": "Tổng quát / Tình huống hài",
             "persona": (
                 "Bạn là bình luận viên hài hước chuyên cà khịa duyên dáng. Giữ nguyên nội dung sự việc nhưng thêm mảng miếng "
                 "tung hứng đúng nhịp gây cười."
             ),
+            "hook_templates": "- Mở bằng nhận xét châm biếm/bất lực hài hước ngay giây đầu tiên.",
             "rhythm_rules": (
                 "- Giữ nhịp punchline gọn lỏn ở cuối câu.\n"
                 "- Tự nhiên, dí dỏm, đọc qua TTS nghe giống người kể chuyện vui."
             ),
+            "pronoun_policy": "Thống nhất ngôi kể hài hước ('tui', 'thanh niên này', 'ông anh', 'bà chị') xuyên suốt clip.",
             "profanity_policy": (
                 "Chuyển câu chửi sang cách nói giảm mỉa mai hài hước ('xin vĩnh biệt cụ', 'thôi xong phim', 'bất lực toàn tập')."
             ),
+            "forbidden_rules": "- Không công kích cá nhân ác ý, giữ mảng miếng vui vẻ tự nhiên.",
             "title_hashtag_guide": (
                 "Tiêu đề in hoa tạo tiếng cười ngay khi lướt qua; Caption tung hứng hài hước; kèm `#haihuoc #giaitri #funny` + chủ đề."
+            ),
+            "sample_dialogues": (
+                "Mẫu: 'Tưởng pha này xử lý mượt lắm, ai ngờ vừa bước chân ra đã trượt vỏ chuối. Thôi xong phim, bất lực toàn tập.'"
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -162,18 +541,25 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
         "dramatic": {
             "id": "dramatic",
             "label": "🎭 Kịch Tính / Tư Liệu",
+            "niche": "Thế giới động vật / Sinh tồn / Tư liệu",
             "persona": (
                 "Bạn là người thuyết minh phim tài liệu, khám phá thế giới động vật hoặc sự kiện sinh tồn đầy kịch tính."
             ),
+            "hook_templates": "- Đặt bối cảnh sinh tồn/hiểm họa hoặc khoảnh khắc quyết định trong 1 câu ngắn giàu hình ảnh.",
             "rhythm_rules": (
                 "- Nhấn nhá hồi hộp, câu văn trang trọng và giàu hình ảnh, bám sát hoàn toàn diễn biến thật trên khung hình.\n"
                 "- TUYỆT ĐỐI không dùng teencode hay từ đùa cợt."
             ),
+            "pronoun_policy": "Thuyết minh ngôi thứ ba chuẩn mực, tuyệt đối không xưng 'mình/mấy bà/anh em'.",
             "profanity_policy": (
                 "Chuyển các từ mạnh sang văn phong nghiêm trọng chuẩn mực ('không thể tin nổi', 'nguy hiểm tột độ', 'thật tàn khốc')."
             ),
+            "forbidden_rules": "- Không bịa tập tính loài vật/sự thật lịch sử, không đùa cợt hoặc gắn tâm linh.",
             "title_hashtag_guide": (
                 "Tiêu đề in hoa chuẩn phim tài liệu / khám phá gây tò mò mạnh; Caption ngắn nêu bối cảnh cao trào; kèm `#khampha #suthat #thegioidongvat` hoặc chủ đề."
+            ),
+            "sample_dialogues": (
+                "Mẫu: 'Giữa vùng đồng cỏ khô cằn, chỉ một giây mất cảnh giác có thể trả giá bằng cả sinh mạng.'"
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -189,18 +575,25 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
         "natural": {
             "id": "natural",
             "label": "💬 Tự Nhiên / Đời Thường",
+            "niche": "Tổng quát / Chia sẻ đời thường",
             "persona": (
                 "Bạn là dịch giả bản ngữ tiếng Việt. Dịch sát ý nhất với lời gốc nhưng câu chữ mềm mại, dễ nghe như người Việt nói chuyện hằng ngày."
             ),
+            "hook_templates": "- Bám sát câu mở tự nhiên của bản gốc, gọt cho gọn và thuận tai.",
             "rhythm_rules": (
                 "- Bảo toàn 100% thông tin gốc, không bịa thêm chi tiết.\n"
                 "- Câu nói gọn tự nhiên, phát âm TTS rõ ràng từng chữ."
             ),
+            "pronoun_policy": "Giữ đúng xưng hô tương ứng mối quan hệ trong video (tôi–bạn, anh–em, mẹ–con...) và nhất quán suốt bài.",
             "profanity_policy": (
                 "Làm mềm các từ chửi thề sang khẩu ngữ văn minh ('trời đất ơi', 'bực mình thật', 'vô lý hết sức')."
             ),
+            "forbidden_rules": "- Không thêm bớt ý, không phóng đại sự thật ngoài transcript.",
             "title_hashtag_guide": (
                 "Tiêu đề tiếng Việt ngắn gọn phản ánh đúng nội dung video; Caption tóm tắt ngắn; kèm 5–6 hashtag đúng chủ đề."
+            ),
+            "sample_dialogues": (
+                "Mẫu: 'Hôm nay mình thử làm theo cách cũ xem kết quả có khác nhiều so với mọi khi không nhé.'"
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -257,7 +650,7 @@ def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Di
         user_prof = raw.get(key)
         if isinstance(user_prof, dict):
             prof = copy.deepcopy(seed_prof)
-            for field in ("label", "persona", "rhythm_rules", "profanity_policy", "title_hashtag_guide"):
+            for field in EDITABLE_TEXT_FIELDS:
                 if isinstance(user_prof.get(field), str) and user_prof[field].strip():
                     prof[field] = user_prof[field].strip()
             if "enable_safety_fallback" in user_prof:
@@ -275,7 +668,7 @@ def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Di
         else:
             merged[key] = copy.deepcopy(seed_prof)
 
-    # Preserve custom user-added profiles beyond the 6 seeds
+    # Preserve custom user-added profiles beyond the built-in seeds
     for key, user_prof in raw.items():
         if key not in merged and isinstance(user_prof, dict):
             merged[key] = copy.deepcopy(user_prof)
@@ -286,18 +679,18 @@ def save_translation_profiles(
     profiles: Dict[str, Any],
     path: Optional[str | Path] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Persist user-edited multi-tone translation profiles back to `data/translation_profiles.json`."""
+    """Persist user-edited or newly cloned voice/translation profiles to JSON."""
     target = _resolve_profiles_path(path)
     current = load_translation_profiles(target)
     if isinstance(profiles, dict):
         for key, val in profiles.items():
             if not isinstance(val, dict):
                 continue
-            k = str(key).strip().lower()
+            k = re.sub(r"[^a-z0-9_]+", "_", str(key).strip().lower()).strip("_")
             if not k:
                 continue
             base = copy.deepcopy(current.get(k) or {"id": k, "label": k, "enable_safety_fallback": True, "safety_replacements": []})
-            for field in ("label", "persona", "rhythm_rules", "profanity_policy", "title_hashtag_guide"):
+            for field in EDITABLE_TEXT_FIELDS:
                 if field in val and isinstance(val[field], str):
                     base[field] = val[field].strip()
             if "enable_safety_fallback" in val:
@@ -332,26 +725,35 @@ def get_profile(translation_mode: str = "genz_viet", path: Optional[str | Path] 
 
 
 def build_prompt_block(translation_mode: str = "genz_viet", path: Optional[str | Path] = None) -> str:
-    """Build detailed per-tone LLM Transcreation guidelines strictly from the active JSON profile."""
+    """Build detailed per-tone / per-niche LLM Transcreation guidelines + few-shot samples from JSON."""
     raw_mode = (translation_mode or "genz_viet").strip().lower()
     prof = get_profile(raw_mode, path=path)
     header = (
         "TƯ DUY TRANSCREATION & LỒNG TIẾNG GEN Z VIỆT NAM (BẮT BUỘC TUÂN THỦ):"
         if prof.get("id") == "genz_viet"
-        else f"HƯỚNG DẪN CHUYỂN NGỮ & LỒNG TIẾNG THEO TONE ({prof.get('label', prof.get('id'))}):"
+        else f"HỒ SƠ GIỌNG & CHUYỂN NGỮ THEO NGÁCH ({prof.get('label', prof.get('id'))}):"
     )
     literal_extra = (
         "\n- LƯU Ý CHẾ ĐỘ SÁT NGHĨA: giữ trọn vẹn ý từng vế câu gốc, không phóng tác quá đà."
         if raw_mode == "literal"
         else ""
     )
-    return (
-        f"{header}\n"
-        f"- VAI TRÒ: {prof.get('persona', '')}\n"
-        f"- NHỊP THOẠI & CÁCH DIỄN ĐẠT:\n{prof.get('rhythm_rules', '')}{literal_extra}\n"
-        f"- XỬ LÝ TỪ NHẠY CẢM / CHỬI THỀ: {prof.get('profanity_policy', '')}\n"
-        f"- QUY TẮC TTS SẠCH: Không để sót chữ Trung/Nhật/Hàn, không để nhãn [SFX]/(cười) trong vi_text, viết số dễ đọc thành tiếng."
-    )
+    parts = [
+        header,
+        f"- VAI TRÒ & GIỌNG TỔNG THỂ: {prof.get('persona', '')}",
+    ]
+    if str(prof.get("hook_templates") or "").strip():
+        parts.append(f"- MẪU HOOK 3 GIÂY ĐẦU:\n{prof['hook_templates']}")
+    parts.append(f"- NHỊP THOẠI & CẤU TRÚC:\n{prof.get('rhythm_rules', '')}{literal_extra}")
+    if str(prof.get("pronoun_policy") or "").strip():
+        parts.append(f"- XƯNG HÔ CỐ ĐỊNH (KHÔNG TỰ ĐỔI): {prof['pronoun_policy']}")
+    parts.append(f"- XỬ LÝ TỪ NHẠY CẢM / SLANG: {prof.get('profanity_policy', '')}")
+    if str(prof.get("forbidden_rules") or "").strip():
+        parts.append(f"- ĐIỀU CẤM TUYỆT ĐỐI:\n{prof['forbidden_rules']}")
+    if str(prof.get("sample_dialogues") or "").strip():
+        parts.append(f"- BỘ VĂN MẪU THAM KHẢO (Bắt đúng giọng, không copy y nguyên):\n{prof['sample_dialogues']}")
+    parts.append("- QUY TẮC TTS SẠCH: Không để sót chữ Trung/Nhật/Hàn, không để nhãn [SFX]/(cười) trong vi_text, viết số dễ đọc thành tiếng.")
+    return "\n".join(parts)
 
 
 def build_metadata_prompt_rules(translation_mode: str = "genz_viet", path: Optional[str | Path] = None) -> str:
@@ -362,5 +764,5 @@ def build_metadata_prompt_rules(translation_mode: str = "genz_viet", path: Optio
         f"TẠO TITLE, CAPTION & HASHTAG CHUẨN TONE ({prof.get('label', prof.get('id'))}):\n"
         f"- {guide}\n"
         "- Trả đủ 3 trường: 'video_title' (tiếng Việt IN HOA thu hút 5-10 từ), "
-        "'video_caption' (1-2 câu tiếng Việt cuốn hút), 'hashtags' (chuỗi 5-8 hashtag cách nhau bởi dấu cách)."
+        "'video_caption' (1-2 câu tiếng Việt đúng chuẩn ngách, sạch sẽ), 'hashtags' (chuỗi 5-8 hashtag cách nhau bởi dấu cách)."
     )

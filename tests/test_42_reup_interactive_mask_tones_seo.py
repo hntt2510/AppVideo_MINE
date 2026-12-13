@@ -302,3 +302,71 @@ def test_readable_vietnamese_naming_and_legacy_migration(tmp_path, monkeypatch):
     reg = video_lifecycle_store.load_lifecycle_registry(tmp_path / "lifecycle.json", sync_db=False)
     assert reg["items"]["rec_ugly"]["file_name"] == updated_job99["output_filename"]
 
+
+def test_niche_voice_profiles_few_shot_and_cloning(tmp_path, monkeypatch):
+    import app_ui
+    import reup_translation_profiles
+    import reup_tts_localizer
+
+    prof_file = tmp_path / "translation_profiles.json"
+    monkeypatch.setenv("REUP_TRANSLATION_PROFILES_PATH", str(prof_file))
+
+    profs = reup_translation_profiles.load_translation_profiles()
+    expected_niches = {
+        "cooking_home",
+        "cleaning_makeover",
+        "science_explainer",
+        "pet_drama",
+        "life_hacks",
+        "gaming_comedy",
+    }
+    assert expected_niches <= set(profs.keys())
+
+    # Prompt blocks include Hook 3s, Fixed Pronouns, Forbidden Rules, and Few-Shot Sample Dialogues
+    for nk in expected_niches:
+        prompt_blk = reup_translation_profiles.build_prompt_block(nk)
+        assert "MẪU HOOK 3 GIÂY ĐẦU:" in prompt_blk
+        assert "XƯNG HÔ CỐ ĐỊNH" in prompt_blk
+        assert "ĐIỀU CẤM TUYỆT ĐỐI:" in prompt_blk
+        assert "BỘ VĂN MẪU THAM KHẢO" in prompt_blk
+
+    # Pet drama uses the approved luyến-từ replacements while clean niches forbid them
+    sample = "Ối giồi đm cái gì vậy vl vcl clgt"
+    pet_clean = reup_tts_localizer.localize_text_for_reup_tts(sample, translation_mode="pet_drama")
+    cook_clean = reup_tts_localizer.localize_text_for_reup_tts(sample, translation_mode="cooking_home")
+    sci_clean = reup_tts_localizer.localize_text_for_reup_tts(sample, translation_mode="science_explainer")
+
+    assert "đinh công mệnh" in pet_clean.lower()
+    assert "vãi lúa" in pet_clean.lower()
+    assert "vui cười lên" in pet_clean.lower()
+    assert "cái lông gì thế" in pet_clean.lower()
+
+    for clean_txt in (cook_clean, sci_clean):
+        assert "đinh công mệnh" not in clean_txt.lower()
+        assert "vãi lúa" not in clean_txt.lower()
+        assert "cái lông" not in clean_txt.lower()
+
+    # Cloning a custom niche voice profile via API persists cleanly for future pages
+    client = app_ui.app.test_client()
+    all_profs = client.get("/api/reup/translation_profiles").get_json()["profiles"]
+    all_profs["beauty_review"] = {
+        "id": "beauty_review",
+        "label": "💄 Beauty & Skincare (Chị đẹp tư vấn)",
+        "niche": "Mỹ phẩm / Chăm sóc da",
+        "persona": "Chị gái hiểu thành phần mỹ phẩm, nói thẳng ưu nhược điểm.",
+        "hook_templates": "1. 'Bôi sai bước này là mất tác dụng cả lọ serum!'",
+        "rhythm_rules": "- Ngắn gọn 8-14 từ/câu, nêu rõ chất da phù hợp.",
+        "pronoun_policy": "Xưng 'mình' - gọi 'mấy bà' nhất quán.",
+        "profanity_policy": "Không chửi thề, không luyến từ.",
+        "forbidden_rules": "- Không hứa trị dứt điểm bệnh da liễu.",
+        "title_hashtag_guide": "Tiêu đề ngắn nêu loại da + công dụng thật #skincare #review.",
+        "sample_dialogues": "[Mẫu]: 'Da dầu mụn đừng ham chồng nhiều lớp quá, tối giản ba bước thôi.'",
+    }
+    r_save = client.post("/api/reup/translation_profiles", json={"profiles": all_profs})
+    assert r_save.status_code == 200
+    assert "beauty_review" in r_save.get_json()["profiles"]
+    beauty_block = reup_translation_profiles.build_prompt_block("beauty_review")
+    assert "Chị gái hiểu thành phần mỹ phẩm" in beauty_block
+    assert "Da dầu mụn đừng ham chồng nhiều lớp quá" in beauty_block
+
+

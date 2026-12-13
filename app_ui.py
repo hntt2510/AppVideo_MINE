@@ -2002,14 +2002,25 @@ HTML_TEMPLATE = """
                 <input v-model="reupSettings.rate" type="text" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
               <div>
-                <label class="block opacity-70 mb-1">Tone dịch AI</label>
+                <label class="block opacity-70 mb-1">Tone &amp; Hồ sơ giọng AI</label>
                 <select v-model="reup.translationMode" class="w-full glass-input rounded-lg px-2 py-1.5">
-                  <option value="genz_viet">🔥 Gen Z Việt Nam (Thoát ý, lách tục mượt)</option>
-                  <option value="review_phim">🎬 Review Phim</option>
-                  <option value="viral">⚡ Viral VN</option>
-                  <option value="funny">😂 Hài Hước</option>
-                  <option value="dramatic">🎭 Kịch Tính</option>
-                  <option value="natural">💬 Tự Nhiên</option>
+                  <template v-if="Object.keys(translationProfiles || {}).length">
+                    <option v-for="(prof, pKey) in translationProfiles" :key="'tm-' + pKey" :value="pKey">{{ prof.label || pKey }}</option>
+                  </template>
+                  <template v-else>
+                    <option value="genz_viet">🔥 Gen Z Việt Nam (Thoát ý, lách tục mượt)</option>
+                    <option value="cooking_home">🍳 Nấu Ăn Tại Nhà (Ấm áp, chỉ từng bước)</option>
+                    <option value="cleaning_makeover">🧹 Dọn Dẹp &amp; Hồi Sinh (Xót bẩn, đã sạch)</option>
+                    <option value="science_explainer">🔬 Nguyên Lý &amp; Khoa Học (Điềm tĩnh, nhân–quả)</option>
+                    <option value="pet_drama">🐾 Thú Cưng Drama Giang Hồ (Tương phản hài, lách luyến)</option>
+                    <option value="life_hacks">💡 Mẹo Vặt Đời Sống (Nhanh gọn, thực tế)</option>
+                    <option value="gaming_comedy">🎮 Game Thủ Tấu Hài (Cà khịa gọn, slang sạch)</option>
+                    <option value="review_phim">🎬 Review Phim</option>
+                    <option value="viral">⚡ Viral VN</option>
+                    <option value="funny">😂 Hài Hước</option>
+                    <option value="dramatic">🎭 Kịch Tính</option>
+                    <option value="natural">💬 Tự Nhiên</option>
+                  </template>
                 </select>
               </div>
               <label class="col-span-2 flex items-center gap-2 cursor-pointer">
@@ -2018,35 +2029,64 @@ HTML_TEMPLATE = """
               </label>
               <div class="col-span-2">
                 <label class="block opacity-70 mb-1">Ghi chú / Prompt hướng dẫn AI riêng cho Profile này (tùy chọn)</label>
-                <textarea v-model="reupSettings.custom_prompt_default" rows="2" placeholder="VD: Luôn gọi tên kênh là Gấu Review Động Vật, văn phong hồi hộp kịch tính..." class="w-full glass-input rounded-lg px-2.5 py-1.5 text-xs"></textarea>
+                <textarea v-model="reupSettings.custom_prompt_default" rows="2" placeholder="VD: Bảng tên nhân vật cố định hoặc lưu ý xưng hô riêng cho page này..." class="w-full glass-input rounded-lg px-2.5 py-1.5 text-xs"></textarea>
               </div>
               <div class="col-span-2 pt-2 border-t border-slate-500/20">
                 <button type="button" @click="showTranslationProfilesEditor = !showTranslationProfilesEditor; if (showTranslationProfilesEditor) loadTranslationProfiles();"
                   class="text-[11px] font-semibold text-emerald-400 hover:underline cursor-pointer">
-                  {{ showTranslationProfilesEditor ? '▾ Ẩn Trình chỉnh sửa Hồ sơ & Từ điển Dịch Đa Tone' : '▸ 📝 Tùy chỉnh Hồ sơ & Từ điển Dịch Đa Tone (JSON — Không Hardcode)' }}
+                  {{ showTranslationProfilesEditor ? '▾ Ẩn Trình chỉnh sửa Hồ sơ & Từ điển Dịch Đa Tone' : '▸ 📝 Tùy chỉnh Hồ sơ & Từ điển Dịch Đa Tone (Văn Mẫu &amp; Ngách)' }}
                 </button>
                 <div v-if="showTranslationProfilesEditor && activeEditingTranslationProfile" class="mt-2.5 p-3 rounded-lg border border-slate-500/30 bg-slate-500/5 space-y-2.5">
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <select v-model="editingTranslationTone" class="glass-input rounded-lg px-2.5 py-1 text-xs font-semibold">
+                    <select v-model="editingTranslationTone" class="glass-input rounded-lg px-2.5 py-1 text-xs font-semibold max-w-[280px]">
                       <option v-for="(prof, pKey) in translationProfiles" :key="'tp-' + pKey" :value="pKey">{{ prof.label || pKey }}</option>
                     </select>
-                    <button type="button" @click="saveTranslationProfiles()" class="px-3 py-1 rounded-lg datta-btn-teal text-[11px] cursor-pointer">💾 Lưu Quy tắc Dịch</button>
+                    <div class="flex items-center gap-1.5">
+                      <button type="button" @click="cloneTranslationProfile()" class="px-2.5 py-1 rounded-lg border border-emerald-500/40 text-emerald-300 text-[11px] hover:bg-emerald-500/15 cursor-pointer">+ Nhân bản Bộ Giọng Mới</button>
+                      <button type="button" @click="saveTranslationProfiles()" class="px-3 py-1 rounded-lg datta-btn-teal text-[11px] cursor-pointer">💾 Lưu Bộ Giọng</button>
+                    </div>
+                  </div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <div>
+                      <label class="block opacity-70 mb-0.5">Tên hiển thị</label>
+                      <input v-model="activeEditingTranslationProfile.label" type="text" class="w-full glass-input rounded px-2 py-1 text-xs">
+                    </div>
+                    <div>
+                      <label class="block opacity-70 mb-0.5">Nhóm ngách áp dụng</label>
+                      <input v-model="activeEditingTranslationProfile.niche" type="text" class="w-full glass-input rounded px-2 py-1 text-xs">
+                    </div>
                   </div>
                   <div>
                     <label class="block opacity-70 mb-0.5">Vai trò &amp; Văn phong AI (Persona)</label>
                     <textarea v-model="activeEditingTranslationProfile.persona" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
                   </div>
                   <div>
-                    <label class="block opacity-70 mb-0.5">Nhịp thoại &amp; Cách diễn đạt</label>
-                    <textarea v-model="activeEditingTranslationProfile.rhythm_rules" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                    <label class="block opacity-70 mb-0.5">Mẫu Hook 3 giây đầu (Nhiều lựa chọn)</label>
+                    <textarea v-model="activeEditingTranslationProfile.hook_templates" rows="3" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
                   </div>
                   <div>
-                    <label class="block opacity-70 mb-0.5">Chính sách xử lý chửi thề / từ nhạy cảm</label>
+                    <label class="block opacity-70 mb-0.5">Nhịp thoại &amp; Cấu trúc</label>
+                    <textarea v-model="activeEditingTranslationProfile.rhythm_rules" rows="3" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                  </div>
+                  <div>
+                    <label class="block opacity-70 mb-0.5">Xưng hô cố định (Thoại &amp; Caption)</label>
+                    <textarea v-model="activeEditingTranslationProfile.pronoun_policy" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                  </div>
+                  <div>
+                    <label class="block opacity-70 mb-0.5">Chính sách từ nhạy cảm / nói luyến / slang</label>
                     <textarea v-model="activeEditingTranslationProfile.profanity_policy" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
                   </div>
                   <div>
-                    <label class="block opacity-70 mb-0.5">Phong cách Title &amp; Hashtags</label>
+                    <label class="block opacity-70 mb-0.5">Điều cấm tuyệt đối (Không bịa / Không lệch vai)</label>
+                    <textarea v-model="activeEditingTranslationProfile.forbidden_rules" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                  </div>
+                  <div>
+                    <label class="block opacity-70 mb-0.5">Phong cách Title, Caption &amp; Hashtags</label>
                     <textarea v-model="activeEditingTranslationProfile.title_hashtag_guide" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                  </div>
+                  <div>
+                    <label class="block opacity-70 mb-0.5">Bộ Văn Mẫu Few-Shot (Để AI bắt đúng giọng)</label>
+                    <textarea v-model="activeEditingTranslationProfile.sample_dialogues" rows="4" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
                   </div>
                 </div>
               </div>
@@ -10442,6 +10482,7 @@ HTML_TEMPLATE = """
         if (!this.isStudioStandalone || (this.studioConn && this.studioConn.apiUrl)) {
           this.loadStudioBootstrapAll();
           this.loadStudioSecurityStatus();
+          this.loadTranslationProfiles();
         }
         this.startStatusPolling();
         if (this.currentTab === 'market' && (!this.isStudioStandalone || (this.studioConn && this.studioConn.apiUrl))) {
@@ -14755,11 +14796,33 @@ HTML_TEMPLATE = """
             const data = await res.json();
             if (data.success) {
               if (data.profiles) this.translationProfiles = data.profiles;
-              this.notify('💾 Đã lưu Hồ sơ & Quy tắc Dịch Đa Tone!', 'success');
+              this.notify('💾 Đã lưu Hồ sơ Giọng & Bộ Văn Mẫu!', 'success');
             }
           } catch (e) {
             this.notify('Lỗi lưu hồ sơ dịch: ' + e, 'error');
           }
+        },
+        cloneTranslationProfile() {
+          const base = this.activeEditingTranslationProfile || Object.values(this.translationProfiles || {})[0];
+          const rawName = window.prompt('Nhập mã ID bộ giọng mới (chữ thường, gạch dưới, VD: beauty_review hoặc tam_su):', '');
+          if (!rawName) return;
+          const cleanId = String(rawName).trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+          if (!cleanId) return;
+          if (this.translationProfiles && this.translationProfiles[cleanId]) {
+            this.editingTranslationTone = cleanId;
+            this.notify('Mã bộ giọng này đã tồn tại — đã chuyển sang để bạn sửa.', 'info');
+            return;
+          }
+          const clone = JSON.parse(JSON.stringify(base || {
+            persona: '', hook_templates: '', rhythm_rules: '', pronoun_policy: '',
+            profanity_policy: '', forbidden_rules: '', title_hashtag_guide: '', sample_dialogues: '',
+            enable_safety_fallback: true, safety_replacements: []
+          }));
+          clone.id = cleanId;
+          clone.label = '✨ ' + cleanId + ' (Tùy chỉnh)';
+          this.translationProfiles = { ...(this.translationProfiles || {}), [cleanId]: clone };
+          this.editingTranslationTone = cleanId;
+          this.notify('✅ Đã nhân bản bộ giọng "' + cleanId + '". Hãy sửa nội dung rồi bấm 💾 Lưu Bộ Giọng.', 'success');
         },
         async detectSelectedJobOcr() {
           if (!this.selectedReupJob) return;
@@ -16414,7 +16477,10 @@ HTML_TEMPLATE = """
             const qs = targetProf !== '__global__' ? ('?profile_slug=' + encodeURIComponent(targetProf)) : '';
             const [sRes, mRes] = await Promise.all([
               fetch('/api/reup/settings' + qs),
-              fetch('/api/reup/memes')
+              fetch('/api/reup/memes'),
+              (!this.translationProfiles || !Object.keys(this.translationProfiles).length)
+                ? this.loadTranslationProfiles()
+                : Promise.resolve()
             ]);
             const sData = await sRes.json();
             if (sData.success && sData.settings) {
