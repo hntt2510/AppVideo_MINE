@@ -207,3 +207,94 @@ def test_qa_verify_accepts_gemini_vision_qa_exposed_box(tmp_path, monkeypatch):
     assert qa_res["healed"] is True
     assert qa_res["mask_y_percent"] is not None
     assert 0.74 <= qa_res["mask_y_percent"] <= 0.80
+
+
+def test_clean_video_without_chinese_sub_skips_heuristic_and_mask(tmp_path, monkeypatch):
+    import reup_translation_profiles
+    import subprocess
+    from PIL import ImageStat
+
+    fr = tmp_path / "clean_game.jpg"
+    Image.new("RGB", (640, 360), (20, 40, 80)).save(fr)
+    monkeypatch.setattr(subtitle_detector, "_extract_sample_frames", lambda *a, **k: [fr])
+    monkeypatch.setattr(subtitle_detector, "_annotate_single_frame", lambda src, dst: fr)
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_detect_with_gemini_vision",
+        lambda *a, **k: {"detected": False, "source": "gemini_vision_ocr", "mask_boxes": [], "confidence": 0.92},
+    )
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_detect_with_easyocr",
+        lambda *a, **k: {"detected": False, "source": "easyocr_none_found", "mask_boxes": []},
+    )
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_detect_with_opencv_heuristic",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("OpenCV heuristic must not run when Gemini+EasyOCR confirm no Chinese sub")),
+    )
+
+    det = subtitle_detector.detect_subtitle_band(
+        str(fr),
+        str(tmp_path / "det"),
+        ffmpeg_exe="ffmpeg",
+        tracking_mode="static_sub_only",
+        use_gemini=True,
+        use_easyocr=True,
+    )
+    assert det["detected"] is False
+    assert det["mask_boxes"] == []
+
+    # QA also clears accidental mask when source frame has no Chinese subtitle
+    monkeypatch.setattr(subtitle_detector, "_scan_masked_preview_for_leaked_subtitles", lambda *a, **k: [])
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_run_gemini_vision_qa",
+        lambda *a, **k: {
+            "passed": False,
+            "chinese_sub_visible": False,
+            "exposed_src_boxes": [],
+            "mask_wrong_position": True,
+            "vn_sub_aligned": True,
+            "reason": "Clean gameplay has no Chinese subtitle; remove mask",
+        },
+    )
+    qa_res = subtitle_detector.qa_verify_and_refine_subtitle_mask(
+        str(fr),
+        str(tmp_path / "qa"),
+        duration_sec=5.0,
+        src_w=640,
+        src_h=360,
+        mask_boxes=[{"x_percent": 0.04, "y_percent": 0.60, "width_percent": 0.92, "height_percent": 0.16, "region": "bottom_sub"}],
+        use_gemini=True,
+        use_easyocr=False,
+    )
+    assert qa_res["clear_all_masks"] is True
+    assert qa_res["mask_boxes"] == []
+
+    # render_reup_video with explicit mask_boxes=[] must leave pixels unmasked
+    ff = reup_pipeline.get_ffmpeg_exe()
+    src_mp4 = tmp_path / "clean_src.mp4"
+    wav = tmp_path / "clean.wav"
+    ass_p = tmp_path / "clean.ass"
+    out_mp4 = tmp_path / "clean_out.mp4"
+    subprocess.run([ff, "-y", "-f", "lavfi", "-i", "color=c=#102840:s=640x360:d=1.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_mp4)], check=True, capture_output=True)
+    subprocess.run([ff, "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=1.2", str(wav)], check=True, capture_output=True)
+    reup_pipeline.write_reup_ass_subtitles([{"start_ms": 0, "end_ms": 1100, "vi_text": "Pha này ảo thật sự"}], str(ass_p), subtitle_y_percent=0.80)
+    reup_pipeline.render_reup_video(
+        str(src_mp4), str(wav), str(ass_p), str(out_mp4),
+        frame_mode="blur_bg", mask_old_sub=True, subtitle_cover_mode="frosted_white", mask_boxes=[], duration_sec=1.2,
+    )
+    chk_png = tmp_path / "clean_frame.png"
+    subprocess.run([ff, "-y", "-ss", "0.4", "-i", str(out_mp4), "-frames:v", "1", str(chk_png)], check=True, capture_output=True)
+    im = Image.open(chk_png).convert("RGB")
+    w, h = im.size
+    fg_mid = sum(ImageStat.Stat(im.crop((w // 4, int(h * 0.44), 3 * w // 4, int(h * 0.48)))).mean) / 3.0
+    fg_low = sum(ImageStat.Stat(im.crop((w // 4, int(h * 0.56), 3 * w // 4, int(h * 0.62)))).mean) / 3.0
+    assert abs(fg_low - fg_mid) < 12.0, f"Clean landscape game frame should not have frosted blur bar: {fg_low} vs {fg_mid}"
+
+    # Verify gaming_comedy prompt profile has punchy humor / anti-cliche guidance
+    g_prof = reup_translation_profiles.get_profile("gaming_comedy")
+    assert "tui" in g_prof["pronoun_policy"]
+    assert "CẤM dịch word-by-word" in g_prof["forbidden_rules"]
+

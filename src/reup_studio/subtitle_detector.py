@@ -214,17 +214,17 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
     img_bytes = sheet_path.read_bytes()
     prompt = (
         "Inspect this SINGLE video frame (red ruler ticks on right edge mark Y=10%..90% height; cyan ticks on top mark X=20%,50%,80%).\n"
-        "Act as a precise OCR detector for ONLY horizontal burned-in spoken subtitles inside THIS SINGLE FRAME.\n"
+        "Act as a strict OCR detector for ONLY horizontal burned-in SPOKEN DIALOGUE SUBTITLES in Chinese (汉字) inside THIS SINGLE FRAME.\n"
         "IMPORTANT:\n"
-        "- Coordinates (x_percent, y_percent, width_percent, height_percent) MUST be tight around the glyph bounding box (0.0 to 1.0), typically height_percent=0.04..0.10 in lower half Y=58%..94%.\n"
-        "- Detect ONLY horizontal spoken subtitle lines (`bottom_sub`, wider than tall).\n"
-        "- STRICTLY IGNORE vertical stacked decorative text (characters arranged top-to-bottom along an object), floating product labels, stickers, and corner logos.\n"
-        "- Return TIGHT height around the subtitle line itself — NEVER expand upward into empty video background or the object.\n"
+        "- Coordinates (x_percent, y_percent, width_percent, height_percent) MUST be tight around the Chinese subtitle glyph bounding box (0.0 to 1.0), typically height_percent=0.04..0.10 in lower half Y=58%..94%.\n"
+        "- Detect ONLY horizontal burned-in Chinese spoken subtitle lines (`bottom_sub`, wider than tall, containing actual Chinese characters 汉字).\n"
+        "- STRICTLY IGNORE gameplay HUD counters (`Ping: 0`, `Score`, `FPS`, coins `0/0`, HP/mana bars), UI buttons, menus, vertical decorative text, floating product labels, stickers, and corner channel watermarks/logos.\n"
+        "- Return TIGHT height around the subtitle line itself — NEVER expand upward into gameplay objects or empty floor.\n"
         "Return STRICT JSON only:\n"
         '{"has_text": true, "regions": ['
-        '{"x_percent": 0.10, "y_percent": 0.78, "width_percent": 0.80, "height_percent": 0.08, "region": "bottom_sub", "sample_text": "...", "confidence": 0.92}'
+        '{"x_percent": 0.10, "y_percent": 0.78, "width_percent": 0.80, "height_percent": 0.08, "region": "bottom_sub", "sample_text": "中文台词", "confidence": 0.92}'
         '], "has_subtitle": true, "y_top_percent": 0.78, "y_bottom_percent": 0.86, "confidence": 0.92}\n'
-        "If there is NO horizontal spoken subtitle line in this frame, return {\"has_text\": false, \"has_subtitle\": false, \"regions\": [], \"confidence\": 0.8}."
+        "If there is NO burned-in Chinese spoken subtitle line in this frame (for example clean gameplay with only HUD/numbers/buttons), you MUST return {\"has_text\": false, \"has_subtitle\": false, \"regions\": [], \"confidence\": 0.9}."
     )
 
     try:
@@ -277,19 +277,27 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
             boxes: List[Dict[str, Any]] = []
             for r in (data.get("regions") or []):
                 if isinstance(r, dict):
+                    stxt = str(r.get("sample_text") or "").strip()
+                    # Reject false-positive non-Chinese HUD hits (e.g., "Ping: 0", "0/0", empty labels)
+                    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in stxt)
+                    if not has_cjk:
+                        continue
                     norm = _normalize_region_box(r)
                     if norm:
                         boxes.append(norm)
 
             if not boxes and data.get("has_subtitle"):
+                stxt_top = str(data.get("sample_text") or "").strip()
+                has_cjk_top = any("\u4e00" <= ch <= "\u9fff" for ch in stxt_top)
                 y_top = float(data.get("y_top_percent") or 0.0)
                 y_bot = float(data.get("y_bottom_percent") or 0.0)
-                if 0.05 <= y_top < y_bot <= 0.98:
+                if has_cjk_top and 0.05 <= y_top < y_bot <= 0.98:
                     norm = _normalize_region_box({
                         "x_percent": 0.04,
                         "y_top_percent": y_top,
                         "y_bottom_percent": y_bot,
                         "width_percent": 0.92,
+                        "sample_text": stxt_top,
                         "confidence": data.get("confidence", 0.85),
                     })
                     if norm:
@@ -299,9 +307,7 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
                 mark_gemini_pair_success(key, model_name)
 
             if not boxes:
-                if data.get("has_text") is False or data.get("has_subtitle") is False:
-                    return {"detected": False, "source": "gemini_vision_ocr", "mask_boxes": [], "confidence": float(data.get("confidence") or 0.7)}
-                continue
+                return {"detected": False, "source": "gemini_vision_ocr", "mask_boxes": [], "confidence": float(data.get("confidence") or 0.85)}
 
             return _summarize_boxes_result(boxes, "gemini_vision_ocr")
         except Exception as e:
@@ -354,7 +360,8 @@ def _detect_with_easyocr(frames: List[Path]) -> Optional[Dict[str, Any]]:
             results = reader.readtext(arr, detail=1, paragraph=False)
             for box, txt, conf in results:
                 c_val = float(conf or 0.0)
-                if c_val < 0.35 or not str(txt or "").strip():
+                txt_s = str(txt or "").strip()
+                if c_val < 0.35 or not txt_s:
                     continue
                 xs = [pt[0] for pt in box]
                 ys = [pt[1] for pt in box]
@@ -364,12 +371,16 @@ def _detect_with_easyocr(frames: List[Path]) -> Optional[Dict[str, Any]]:
                 y2 = min(1.0, max(ys) / float(h))
                 if (x2 - x1) < 0.04 or (y2 - y1) < 0.015:
                     continue
-                hits.append((f_idx, x1, y1, x2, y2, str(txt).strip(), c_val))
+                # In lower/middle video bands (where subtitles sit), require CJK so game HUD ("Ping: 0", "0/0") is ignored
+                yc = (y1 + y2) / 2.0
+                if yc >= 0.33 and not any("\u4e00" <= ch <= "\u9fff" for ch in txt_s):
+                    continue
+                hits.append((f_idx, x1, y1, x2, y2, txt_s, c_val))
         except Exception:
             continue
 
     if not hits:
-        return None
+        return {"detected": False, "source": "easyocr_none_found", "mask_boxes": []}
 
     # Cluster into vertical bands: separate small corner watermarks from top_title/mid_text/bottom_sub
     bands: Dict[str, List[Tuple[int, float, float, float, float, str, float]]] = {}
@@ -408,7 +419,7 @@ def _detect_with_easyocr(frames: List[Path]) -> Optional[Dict[str, Any]]:
             boxes.append(norm)
 
     if not boxes:
-        return None
+        return {"detected": False, "source": "easyocr_none_found", "mask_boxes": []}
     return _summarize_boxes_result(boxes, "easyocr")
 
 
@@ -859,6 +870,7 @@ def detect_subtitle_band(
         tmode = "static_sub_only"
 
     discovery: Optional[Dict[str, Any]] = None
+    gemini_saw_clean = False
     if eng == "easyocr" and use_easyocr:
         discovery = _detect_with_easyocr(frames)
 
@@ -883,14 +895,21 @@ def detect_subtitle_band(
                         and (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.54
                     ]
                     if not usable:
+                        gemini_saw_clean = True
                         continue
                 discovery = gem
                 break
-            elif gem is not None and not use_easyocr and p_idx == probe_indices[-1]:
-                discovery = gem
+            elif gem is not None:
+                gemini_saw_clean = True
 
     if discovery is None and eng != "easyocr" and use_easyocr:
-        discovery = _detect_with_easyocr(frames)
+        easy_res = _detect_with_easyocr(frames)
+        if easy_res is not None:
+            discovery = easy_res
+
+    # Do NOT fall back to blind OpenCV/Pillow pixel heuristics if Gemini Vision or EasyOCR already confirmed no Chinese subtitles
+    if discovery is None and gemini_saw_clean:
+        discovery = {"detected": False, "source": "no_chinese_sub_detected", "mask_boxes": []}
 
     if discovery is None:
         discovery = _detect_with_opencv_heuristic(frames)
@@ -1305,9 +1324,9 @@ def _scan_masked_preview_for_leaked_subtitles(
                 continue
             if ignore_watermarks and _is_corner_watermark(src_box):
                 continue
-            # Ignore narrow vertical corner stickers / tiny random edge specs without CJK
+            # Ignore non-CJK strings (e.g. game UI/Ping/Scorebars) when scanning for leaked Chinese subtitles
             has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
-            if not has_cjk and src_box["width_percent"] < 0.14:
+            if not has_cjk:
                 continue
             # Bottom dialogue subtitles sit in [0.60..0.92]; text higher up (e.g. chest apron tags at 0.55) is scene text
             if src_box["y_percent"] < 0.60:
@@ -1373,12 +1392,13 @@ def _run_gemini_vision_qa(
 
     prompt = (
         "You are a strict Visual QA inspector for a short-form Vietnamese video reup renderer.\n"
-        f"Look at the attached 9:16 preview frame(s). White/frosted blur boxes cover original subtitles (has_mask={has_mask}). "
+        f"Look at the attached 9:16 preview frame(s). White/frosted blur boxes cover original Chinese subtitles ONLY IF the source video actually has Chinese spoken subtitles (has_mask={has_mask}). "
         f"The cyan box at ~{int(sub_y_canvas_pct * 100)}% marks where the new Vietnamese subtitle will sit.\n"
         "Inspect carefully:\n"
-        "1. Is ANY burned-in spoken Chinese dialogue subtitle in the lower half (y >= 0.60) still visible/uncovered or peeking above/below the frosted box? "
-        "(Ignore small corner logos/watermarks, and IGNORE small printed text on product bottles, packaging labels, signs, or clothing close-ups — ONLY check large burned-in spoken dialogue subtitles). "
-        "2. Is the frosted mask missing when spoken subtitles exist, or wrongly placed mid-screen covering scene objects/aprons?\n"
+        "1. Does the source video have ANY burned-in spoken Chinese dialogue subtitle (汉字)? "
+        "(Strictly IGNORE gameplay HUD/Ping/Gold counters `0/0`, buttons, corner logos/watermarks, and small printed product labels).\n"
+        "   - If there are NO burned-in Chinese dialogue subtitles in the frame: set `chinese_sub_visible: false`, `exposed_sub_boxes: []`. If `has_mask=true` is needlessly blurring clean gameplay/empty floor, set `mask_wrong_position: true` and `passed: false`; if `has_mask=false`, set `passed: true` and `mask_wrong_position: false`.\n"
+        "2. If Chinese spoken subtitles ARE present, is ANY burned-in Chinese dialogue subtitle in the lower half (y >= 0.45) still visible/uncovered or peeking above/below the frosted box?\n"
         "3. Does the cyan VI SUB band overlap/replace the covered subtitle (for portrait) or sit cleanly in the blurred bottom margin (for landscape)?\n"
         "Return STRICT JSON ONLY:\n"
         "{\n"
@@ -1418,25 +1438,26 @@ def _run_gemini_vision_qa(
                 mark_gemini_pair_success(key, model_name)
 
             exposed_src: List[Dict[str, Any]] = []
-            for rb in (parsed.get("exposed_sub_boxes") or []):
-                if not isinstance(rb, dict):
-                    continue
-                try:
-                    xc = float(rb.get("x_percent") or 0.0)
-                    yc = float(rb.get("y_percent") or 0.0)
-                    wc = float(rb.get("width_percent") or 0.0)
-                    hc = float(rb.get("height_percent") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-                if max(xc, yc, wc, hc) > 1.5:
-                    xc, yc, wc, hc = xc / 100.0, yc / 100.0, wc / 100.0, hc / 100.0
-                sb = _canvas_to_source_box(
-                    xc, yc, wc, hc,
-                    fg_x0=fg_x0, fg_y0=fg_y0, fg_w=fg_w, fg_h=fg_h, pw=pw, ph=ph,
-                    crop_ratio=crop_ratio, mirror_video=mirror_video,
-                )
-                if sb and sb["y_percent"] >= 0.48 and not _is_corner_watermark(sb):
-                    exposed_src.append(sb)
+            if bool(parsed.get("chinese_sub_visible", False)):
+                for rb in (parsed.get("exposed_sub_boxes") or []):
+                    if not isinstance(rb, dict):
+                        continue
+                    try:
+                        xc = float(rb.get("x_percent") or 0.0)
+                        yc = float(rb.get("y_percent") or 0.0)
+                        wc = float(rb.get("width_percent") or 0.0)
+                        hc = float(rb.get("height_percent") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if max(xc, yc, wc, hc) > 1.5:
+                        xc, yc, wc, hc = xc / 100.0, yc / 100.0, wc / 100.0, hc / 100.0
+                    sb = _canvas_to_source_box(
+                        xc, yc, wc, hc,
+                        fg_x0=fg_x0, fg_y0=fg_y0, fg_w=fg_w, fg_h=fg_h, pw=pw, ph=ph,
+                        crop_ratio=crop_ratio, mirror_video=mirror_video,
+                    )
+                    if sb and sb["y_percent"] >= 0.45 and not _is_corner_watermark(sb):
+                        exposed_src.append(sb)
 
             return {
                 "passed": bool(parsed.get("passed", True)),
@@ -1556,10 +1577,27 @@ def qa_verify_and_refine_subtitle_mask(
         if gemini_res and gemini_res.get("reason"):
             reasons.append(gemini_res["reason"])
 
+        # Remove unnecessary mask if source video has ZERO Chinese subtitles and Gemini flagged misplaced mask
+        if (
+            gemini_res
+            and gemini_res.get("chinese_sub_visible") is False
+            and gemini_res.get("mask_wrong_position") is True
+            and not ocr_leaks
+            and (cur_boxes or cur_tracks)
+        ):
+            cur_boxes = []
+            cur_tracks = []
+            clear_dyn = True
+            healed = True
+            reasons.append("no_chinese_sub_removed_mask")
+            if log_cb:
+                log_cb("🧹 [AI QA] Video không có sub Trung gốc -> tự gỡ khung che thừa để giữ khung hình sạch.")
+            break
+
         if gemini_exposed:
             all_leaks = gemini_exposed
         elif gemini_res and gemini_res.get("passed") is True and not gemini_res.get("chinese_sub_visible") and not gemini_res.get("mask_wrong_position"):
-            # Gemini Visual QA confirmed clean; only keep tight offline OCR leaks if localized (not background clutter)
+            # Gemini Visual QA confirmed clean; only keep tight offline CJK leaks if localized
             if ocr_leaks:
                 ocr_span = max(l["y_percent"] + l["height_percent"] for l in ocr_leaks) - min(l["y_percent"] for l in ocr_leaks)
                 all_leaks = list(ocr_leaks) if (len(ocr_leaks) <= 4 and ocr_span <= 0.14) else []
@@ -1576,7 +1614,6 @@ def qa_verify_and_refine_subtitle_mask(
 
         if not needs_heal:
             if gemini_res and gemini_res.get("passed") is False and cur_boxes:
-                # Gemini disliked something subtle even though no exposed bottom box returned
                 reasons.append("qa_minor_flag")
             break
 
@@ -1636,6 +1673,7 @@ def qa_verify_and_refine_subtitle_mask(
         "healed": healed,
         "mask_boxes": cur_boxes,
         "clear_dynamic_tracks": clear_dyn,
+        "clear_all_masks": bool(healed and not cur_boxes),
         "mask_x_percent": float(top_box["x_percent"]) if top_box else None,
         "mask_y_percent": float(top_box["y_percent"]) if top_box else None,
         "mask_width_percent": float(top_box["width_percent"]) if top_box else None,

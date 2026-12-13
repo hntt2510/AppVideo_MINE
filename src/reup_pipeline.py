@@ -3532,13 +3532,17 @@ def render_reup_video(
             b for b in (mask_boxes or [])
             if isinstance(b, dict) and b.get("y_percent") is not None and b.get("height_percent") is not None
         ]
-        if not raw_boxes:
+        # Respect explicit empty list `mask_boxes=[]` (e.g. AI OCR confirmed NO Chinese subtitles -> leave clean frame)
+        if not raw_boxes and mask_boxes is None:
             raw_boxes = [{
                 "x_percent": 0.03,
                 "y_percent": mask_y_percent,
                 "width_percent": 0.94,
                 "height_percent": mask_height_percent,
             }]
+        if not raw_boxes:
+            mask_old_sub = False
+    if mask_old_sub and cover_mode != "none":
         if cover_mode == "solid_box":
             op = max(0.1, min(float(mask_bg_opacity or 0.75), 1.0))
             for idx_b, box in enumerate(raw_boxes):
@@ -4252,7 +4256,12 @@ def run_reup_pipeline(
                 use_easyocr=True,
                 log_cb=lambda m: _emit_log(m),
             )
-            if qa_res.get("healed") and qa_res.get("mask_boxes"):
+            if qa_res.get("healed") and qa_res.get("clear_all_masks"):
+                detected_boxes = []
+                dynamic_tracks = []
+                render_boxes = []
+                layout_boxes = []
+            elif qa_res.get("healed") and qa_res.get("mask_boxes"):
                 detected_boxes = list(qa_res["mask_boxes"])
                 if qa_res.get("clear_dynamic_tracks"):
                     dynamic_tracks = []
@@ -4322,8 +4331,12 @@ def run_reup_pipeline(
     out_mp4 = os.path.join(FINAL_DIR, output_filename)
     out_dir = os.path.dirname(out_mp4)
     os.makedirs(out_dir, exist_ok=True)
+    eff_mask_old_sub = bool(mask_old_sub and (mask_mode == "manual" or bool(render_boxes)))
     enc_used = detect_best_encoder(get_ffmpeg_exe())
-    _emit_log(f"🎞️ [FFmpeg • {enc_used}] Dựng MP4 ({len(render_boxes)} hộp che | sub Y={int(sub_layout['subtitle_y_percent']*100)}%): {output_filename}", progress=86)
+    if not eff_mask_old_sub and mask_old_sub:
+        _emit_log(f"🎞️ [FFmpeg • {enc_used}] Video không có sub Trung gốc -> giữ khung hình sạch (0 hộp che | sub Y={int(sub_layout['subtitle_y_percent']*100)}%): {output_filename}", progress=86)
+    else:
+        _emit_log(f"🎞️ [FFmpeg • {enc_used}] Dựng MP4 ({len(render_boxes)} hộp che | sub Y={int(sub_layout['subtitle_y_percent']*100)}%): {output_filename}", progress=86)
     import watermark_helper
     eff_profile_slug = str(profile_slug or cfg.get("default_profile_slug") or "default").strip() or "default"
     _eff_logo, _eff_wm_text = watermark_helper.resolve_effective_watermark(
@@ -4340,7 +4353,7 @@ def run_reup_pipeline(
         ass_path=ass_path,
         output_mp4=out_mp4,
         frame_mode=frame_mode,
-        mask_old_sub=mask_old_sub,
+        mask_old_sub=eff_mask_old_sub,
         anti_reup=anti_reup,
         mirror_video=mirror_video,
         duration_sec=dur_sec,
