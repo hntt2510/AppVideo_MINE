@@ -1307,162 +1307,119 @@ HTML_TEMPLATE = """
 
     <!-- VIEW: LUỒNG 2 — BIÊN TẬP & HÀNG ĐỢI REUP (reup-DAT Workspace) -->
     <main v-show="currentTab === 'reup_editor'" class="space-y-5">
-      <div class="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        <!-- Cột trái: Danh sách Job Reup -->
-        <div class="xl:col-span-4 datta-card p-4 space-y-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-2.5">
-            <div>
-              <h2 class="text-sm font-bold"><i class="fa-solid fa-list-check mr-1.5 text-emerald-500"></i>Hàng đợi Job Reup ({{ filteredReupJobs.length }})</h2>
-              <div class="text-[11px] opacity-75 mt-0.5">Luôn cho phép thêm video • {{ reupActiveQueuedCount }} đang chạy/chờ</div>
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <select v-model.number="reupSettings.max_workers" @change="saveReupQueueConfig()" class="glass-input rounded px-2 py-1 text-[11px] font-semibold" title="Số luồng render Reup song song">
-                <option :value="1">1 luồng</option>
-                <option :value="2">2 luồng</option>
-                <option :value="3">3 luồng</option>
-              </select>
-              <button type="button" @click="loadReupJobs(); loadVaultVideos();" class="px-2.5 py-1 rounded border text-xs cursor-pointer" title="Làm mới hàng đợi"><i class="fa-solid fa-rotate"></i></button>
-              <button type="button" @click="currentTab = 'reup'" class="px-2.5 py-1 rounded text-xs datta-btn-teal cursor-pointer">+ Tạo Job</button>
-            </div>
-          </div>
-          <div class="flex flex-wrap gap-1.5 text-[11px]">
-            <button v-for="flt in [{id:'all',lbl:'Tất cả'},{id:'running',lbl:'Đang chạy'},{id:'done',lbl:'Hoàn thành'},{id:'failed',lbl:'Lỗi'}]"
-              :key="flt.id" type="button" @click="reupJobStatusFilter = flt.id"
-              :class="['px-2.5 py-1 rounded-full font-semibold cursor-pointer border transition', reupJobStatusFilter === flt.id ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80 hover:opacity-100']">
-              {{ flt.lbl }}
-            </button>
-          </div>
-          <div v-if="filteredReupJobs.length > 0 || selectedReupJobsCount > 0"
-            class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-slate-500/25 bg-black/15 text-[11px]">
-            <button type="button" @click="toggleSelectAllFilteredReupJobs()"
-              class="inline-flex items-center gap-1.5 font-semibold opacity-85 hover:opacity-100 cursor-pointer">
-              <input type="checkbox" :checked="allFilteredReupJobsSelected" @click.stop="toggleSelectAllFilteredReupJobs()" class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer">
-              <span>{{ allFilteredReupJobsSelected ? 'Bỏ chọn' : 'Chọn tất cả' }} ({{ filteredReupJobs.length }})</span>
-            </button>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <button type="button" @click="bulkRetryReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
-                class="px-2 py-1 rounded-lg bg-amber-600/85 hover:bg-amber-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
-                🔄 Chạy lại ({{ selectedReupJobsCount }})
-              </button>
-              <button type="button" @click="bulkUploadSelectedReupJobsToDrive()" :disabled="!selectedQueueDriveUploadableCount || bulkDriveUpload.running"
-                class="px-2 py-1 rounded-lg bg-sky-600/85 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                title="Đẩy các Job đã chọn (đã render xong, chưa có Drive) lên Google Drive hàng loạt">
-                ☁️ Drive ({{ selectedQueueDriveUploadableCount }})
-              </button>
-              <button type="button" @click="bulkDeleteReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
-                class="px-2 py-1 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
-                🗑️ Xóa ({{ selectedReupJobsCount }})
-              </button>
-            </div>
-          </div>
-          <div v-if="filteredReupJobs.length === 0" class="text-xs opacity-70 py-8 text-center">Chưa có Job nào khớp bộ lọc.</div>
-          <div class="space-y-2 max-h-[680px] overflow-y-auto pr-1">
-            <div v-for="j in filteredReupJobs" :key="j.job_id" @click="selectReupJob(j.job_id)"
-              :class="['p-3 rounded-xl border cursor-pointer transition sage-card-interactive',
-                selectedReupJob && selectedReupJob.job_id === j.job_id ? 'border-[#789575] bg-[#789575]/15' :
-                ((selectedReupJobIds || []).includes(j.job_id) ? 'border-amber-500/60 bg-amber-500/10' : 'border-slate-500/25 hover:border-[#789575]/60')]">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <input type="checkbox" :value="j.job_id" v-model="selectedReupJobIds" @click.stop
-                    class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer shrink-0" title="Chọn Job này">
-                  <span class="text-[11px] font-bold px-2 py-0.5 rounded sage-badge">{{ j.platform }}</span>
-                  <span v-if="j.profile_name || j.profile_slug" class="text-[10px] px-1.5 py-0.5 rounded border border-[#789575]/40 truncate max-w-[110px]">👤 {{ j.profile_name || j.profile_slug }}</span>
-                </div>
-                <div class="flex items-center gap-1.5 shrink-0">
-                  <span v-if="j.status === 'done' && j.drive_url" class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 font-semibold" title="Đã lên Google Drive">☁️</span>
-                  <span v-else-if="j.status === 'done' && j.drive_status === 'failed'" class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 font-semibold" :title="j.drive_error || 'Lỗi đẩy Drive'">⚠️ Drive</span>
-                  <span v-else-if="j.status === 'done'" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-500/20 text-slate-300 border border-slate-500/30 font-semibold" title="Chưa đẩy lên Google Drive">💾</span>
-                  <span :class="['text-[11px] font-semibold inline-flex items-center gap-1',
-                    j.status === 'done' ? 'text-emerald-400' : (j.status === 'failed' || j.status === 'cancelled' ? 'text-rose-400' : 'text-sky-400')]">
-                    <i v-if="['queued','preparing','rendering'].includes(j.status)" class="fa-solid fa-spinner fa-spin text-[10px]"></i>
-                    {{ j.status === 'done' ? 'Hoàn thành' : (j.status === 'failed' ? 'Lỗi' : (j.status === 'cancelled' ? 'Đã hủy' : (j.status + ' (' + (j.progress || 0) + '%)'))) }}
-                  </span>
-                  <button v-if="['failed','cancelled'].includes(j.status)" type="button" @click.stop="retryReupJob(j)"
-                    class="px-1.5 py-0.5 rounded bg-amber-600/85 hover:bg-amber-500 text-white text-[10px] font-bold cursor-pointer"
-                    title="Chạy lại đúng Job này (không tạo bản trùng)">🔄</button>
-                  <button v-if="j.status === 'queued'" type="button" @click.stop="cancelReupJob(j.job_id)"
-                    class="px-1.5 py-0.5 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Hủy chờ</button>
-                </div>
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
+        <!-- Cột trái: Danh sách Job Reup (kéo dài song song hết chiều cao cột Biên tập bên phải) -->
+        <div class="xl:col-span-4 relative min-h-[640px]">
+          <div class="datta-card p-4 flex flex-col gap-3 xl:absolute xl:inset-0 h-full">
+            <div class="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-2.5">
+              <div>
+                <h2 class="text-sm font-bold"><i class="fa-solid fa-list-check mr-1.5 text-emerald-500"></i>Hàng đợi Job Reup ({{ filteredReupJobs.length }})</h2>
+                <div class="text-[11px] opacity-75 mt-0.5">Luôn cho phép thêm video • {{ reupActiveQueuedCount }} đang chạy/chờ</div>
               </div>
-              <div class="text-xs font-bold mt-1.5 truncate">{{ j.title || j.source_url }}</div>
-              <div class="text-[11px] opacity-75 mt-0.5 truncate">{{ j.message }}</div>
-              <div class="datta-progress-track mt-2"><div class="datta-progress-teal" :style="{ width: (j.progress || 0) + '%' }"></div></div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <select v-model.number="reupSettings.max_workers" @change="saveReupQueueConfig()" class="glass-input rounded px-2 py-1 text-[11px] font-semibold" title="Số luồng render Reup song song">
+                  <option :value="1">1 luồng</option>
+                  <option :value="2">2 luồng</option>
+                  <option :value="3">3 luồng</option>
+                </select>
+                <button type="button" @click="loadReupJobs(); loadVaultVideos();" class="px-2.5 py-1 rounded border text-xs cursor-pointer" title="Làm mới hàng đợi"><i class="fa-solid fa-rotate"></i></button>
+                <button type="button" @click="currentTab = 'reup'" class="px-2.5 py-1 rounded text-xs datta-btn-teal cursor-pointer">+ Tạo Job</button>
+              </div>
+            </div>
+            <div class="shrink-0 flex flex-wrap gap-1.5 text-[11px]">
+              <button v-for="flt in [{id:'all',lbl:'Tất cả'},{id:'running',lbl:'Đang chạy'},{id:'done',lbl:'Hoàn thành'},{id:'failed',lbl:'Lỗi'}]"
+                :key="flt.id" type="button" @click="reupJobStatusFilter = flt.id"
+                :class="['px-2.5 py-1 rounded-full font-semibold cursor-pointer border transition', reupJobStatusFilter === flt.id ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80 hover:opacity-100']">
+                {{ flt.lbl }}
+              </button>
+            </div>
+            <div v-if="filteredReupJobs.length > 0 || selectedReupJobsCount > 0"
+              class="shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-slate-500/25 bg-black/15 text-[11px]">
+              <button type="button" @click="toggleSelectAllFilteredReupJobs()"
+                class="inline-flex items-center gap-1.5 font-semibold opacity-85 hover:opacity-100 cursor-pointer">
+                <input type="checkbox" :checked="allFilteredReupJobsSelected" @click.stop="toggleSelectAllFilteredReupJobs()" class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer">
+                <span>{{ allFilteredReupJobsSelected ? 'Bỏ chọn' : 'Chọn tất cả' }} ({{ filteredReupJobs.length }})</span>
+              </button>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button" @click="bulkRetryReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
+                  class="px-2 py-1 rounded-lg bg-amber-600/85 hover:bg-amber-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+                  🔄 Chạy lại ({{ selectedReupJobsCount }})
+                </button>
+                <button type="button" @click="bulkUploadSelectedReupJobsToDrive()" :disabled="!selectedQueueDriveUploadableCount || bulkDriveUpload.running"
+                  class="px-2 py-1 rounded-lg bg-sky-600/85 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  title="Đẩy các Job đã chọn (đã render xong, chưa có Drive) lên Google Drive hàng loạt">
+                  ☁️ Drive ({{ selectedQueueDriveUploadableCount }})
+                </button>
+                <button type="button" @click="bulkDeleteReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
+                  class="px-2 py-1 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+                  🗑️ Xóa ({{ selectedReupJobsCount }})
+                </button>
+              </div>
+            </div>
+            <div v-if="filteredReupJobs.length === 0" class="text-xs opacity-70 py-8 text-center">Chưa có Job nào khớp bộ lọc.</div>
+            <div v-else class="space-y-2 flex-1 min-h-0 max-h-[680px] xl:max-h-none overflow-y-auto pr-1">
+              <div v-for="j in filteredReupJobs" :key="j.job_id" @click="selectReupJob(j.job_id)"
+                :class="['p-3 rounded-xl border cursor-pointer transition sage-card-interactive',
+                  selectedReupJob && selectedReupJob.job_id === j.job_id ? 'border-[#789575] bg-[#789575]/15' :
+                  ((selectedReupJobIds || []).includes(j.job_id) ? 'border-amber-500/60 bg-amber-500/10' : 'border-slate-500/25 hover:border-[#789575]/60')]">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <input type="checkbox" :value="j.job_id" v-model="selectedReupJobIds" @click.stop
+                      class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer shrink-0" title="Chọn Job này">
+                    <span class="text-[11px] font-bold px-2 py-0.5 rounded sage-badge">{{ j.platform }}</span>
+                    <span v-if="j.profile_name || j.profile_slug" class="text-[10px] px-1.5 py-0.5 rounded border border-[#789575]/40 truncate max-w-[110px]">👤 {{ j.profile_name || j.profile_slug }}</span>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <span v-if="j.status === 'done' && j.drive_url" class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 font-semibold" title="Đã lên Google Drive">☁️</span>
+                    <span v-else-if="j.status === 'done' && j.drive_status === 'failed'" class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 font-semibold" :title="j.drive_error || 'Lỗi đẩy Drive'">⚠️ Drive</span>
+                    <span v-else-if="j.status === 'done'" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-500/20 text-slate-300 border border-slate-500/30 font-semibold" title="Chưa đẩy lên Google Drive">💾</span>
+                    <span :class="['text-[11px] font-semibold inline-flex items-center gap-1',
+                      j.status === 'done' ? 'text-emerald-400' : (j.status === 'failed' || j.status === 'cancelled' ? 'text-rose-400' : 'text-sky-400')]">
+                      <i v-if="['queued','preparing','rendering'].includes(j.status)" class="fa-solid fa-spinner fa-spin text-[10px]"></i>
+                      {{ j.status === 'done' ? 'Hoàn thành' : (j.status === 'failed' ? 'Lỗi' : (j.status === 'cancelled' ? 'Đã hủy' : (j.status + ' (' + (j.progress || 0) + '%)'))) }}
+                    </span>
+                    <button v-if="['failed','cancelled'].includes(j.status)" type="button" @click.stop="retryReupJob(j)"
+                      class="px-1.5 py-0.5 rounded bg-amber-600/85 hover:bg-amber-500 text-white text-[10px] font-bold cursor-pointer"
+                      title="Chạy lại đúng Job này (không tạo bản trùng)">🔄</button>
+                    <button v-if="j.status === 'queued'" type="button" @click.stop="cancelReupJob(j.job_id)"
+                      class="px-1.5 py-0.5 rounded bg-rose-600/80 hover:bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Hủy chờ</button>
+                  </div>
+                </div>
+                <div class="text-xs font-bold mt-1.5 truncate">{{ j.title || j.source_url }}</div>
+                <div class="text-[11px] opacity-75 mt-0.5 truncate">{{ j.message }}</div>
+                <div class="datta-progress-track mt-2"><div class="datta-progress-teal" :style="{ width: (j.progress || 0) + '%' }"></div></div>
+              </div>
             </div>
           </div>
         </div>
 
         <!-- Cột phải: Biên tập chi tiết Job (Preview Frame + Segment Editor + Meme + Render từ TTS) -->
-        <div class="xl:col-span-8 datta-card p-5 space-y-4">
+        <div class="xl:col-span-8 datta-card p-5 space-y-4 min-h-[640px]">
           <div v-if="!selectedReupJob" class="py-16 text-center text-sm opacity-70">Chọn một Job Reup bên trái để xem frame gốc, sửa từng câu thoại, gắn meme và render MP4.</div>
           <template v-else>
             <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-500/20 pb-3">
-              <div class="min-w-0">
+              <div class="min-w-0 space-y-1">
                 <h2 class="text-base font-bold truncate">{{ selectedReupJob.title || selectedReupJob.job_id }}</h2>
-                <a v-if="selectedReupJob.source_url" :href="selectedReupJob.source_url" target="_blank" rel="noreferrer"
-                  class="text-xs opacity-75 hover:opacity-100 hover:text-[#789575] hover:underline inline-flex items-center gap-1 truncate max-w-full">
-                  🔗 {{ selectedReupJob.source_url }} ↗
-                </a>
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                  <span v-if="selectedReupJob.profile_name || selectedReupJob.profile_slug"
+                    class="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[11px] font-semibold">
+                    👤 {{ apFindVaultProfile('reup', selectedReupJob.profile_slug || 'default')?.name || selectedReupJob.profile_name || selectedReupJob.profile_slug }}
+                  </span>
+                  <a v-if="selectedReupJob.source_url" :href="selectedReupJob.source_url" target="_blank" rel="noreferrer"
+                    class="opacity-75 hover:opacity-100 hover:text-[#789575] hover:underline inline-flex items-center gap-1 truncate max-w-full">
+                    🔗 {{ selectedReupJob.source_url }} ↗
+                  </a>
+                </div>
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 <button v-if="['failed','cancelled'].includes(selectedReupJob.status)" type="button" @click="retryReupJob(selectedReupJob)" class="px-3 py-1.5 rounded-lg text-xs bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer">🔄 Thử Lại</button>
                 <button v-if="selectedReupJob.status === 'done'" type="button" @click="recreateReupJobFromScratch(selectedReupJob)"
                   class="px-3 py-1.5 rounded-lg text-xs border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 font-semibold cursor-pointer"
                   title="Tải, AI OCR, dịch thoại &amp; render lại toàn bộ từ đầu trên đúng Job này (dùng cài đặt mới nhất)">🔁 Tạo lại từ đầu</button>
-                <button type="button" @click="saveReupJobSegments()" class="px-3 py-1.5 rounded-lg text-xs datta-btn-purple cursor-pointer">💾 Lưu Kịch Bản</button>
                 <button type="button" @click="renderSelectedReupJob()" :disabled="['queued','preparing','rendering'].includes(selectedReupJob.status)"
-                  class="px-3.5 py-1.5 rounded-lg text-xs datta-btn-teal cursor-pointer disabled:opacity-50">🎬 Lưu &amp; Render Từ TTS</button>
-                <button type="button" @click="deleteReupJob(selectedReupJob.job_id)" class="px-2.5 py-1.5 rounded-lg text-xs bg-rose-600 text-white cursor-pointer">🗑️</button>
-              </div>
-            </div>
-
-            <!-- Chọn Page & Profile cần đăng ngay trên Job Reup -->
-            <div class="p-3 rounded-xl border border-[#789575]/40 bg-[#789575]/10 space-y-2 text-xs">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-bold">📢 Chọn Page cần đăng:</span>
-                  <select v-model="selectedReupJob.profile_slug" @change="onReupJobProfileChanged()" class="glass-input rounded-lg px-2.5 py-1 text-xs font-semibold">
-                    <option v-for="rp in (vaultProfiles.reup || [])" :key="'rjp-' + rp.slug" :value="rp.slug">👤 Profile: {{ rp.name }}</option>
-                  </select>
-                  <span class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold">
-                    Đã chọn {{ (selectedReupJob.target_account_ids || []).length }} Page
-                  </span>
-                </div>
-                <div class="flex items-center gap-1.5">
-                  <button type="button" @click="refreshAutopubAccountsForReup()" class="px-2.5 py-1 rounded-lg border border-slate-500/30 text-[11px] font-semibold cursor-pointer">🔄 Tải Page</button>
-                  <button type="button" @click="openProfileModal('reup', apFindVaultProfile('reup', selectedReupJob.profile_slug || 'default'))" class="px-2.5 py-1 rounded-lg border border-slate-500/30 text-[11px] font-semibold cursor-pointer">⚙️ Sửa Page Profile</button>
-                </div>
-              </div>
-              <template v-if="(autopub.accounts || []).length">
-                <!-- Phân loại All + 4 nền tảng -->
-                <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-500/20">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <button v-for="pf in [{id:'ALL',label:'🌐 Tất cả'},{id:'FACEBOOK',label:'FB Facebook'},{id:'THREADS',label:'@ Threads'},{id:'TIKTOK',label:'♪ TikTok'},{id:'YOUTUBE',label:'▶ YouTube'}]"
-                      :key="'rj-pf-' + pf.id" type="button" @click="reupTargetPlatformFilter = pf.id"
-                      :class="['px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition', (reupTargetPlatformFilter || 'ALL') === pf.id ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80 hover:opacity-100']">
-                      {{ pf.label }} ({{ apAccountCountByPlatform(pf.id) }})
-                    </button>
-                  </div>
-                  <div class="flex items-center gap-1.5 text-[11px]">
-                    <button type="button" @click="selectAllFilteredReupPages()" class="px-2 py-0.5 rounded border border-emerald-500/40 text-emerald-300 font-semibold cursor-pointer hover:bg-emerald-500/15">✓ Chọn hết mục lọc</button>
-                    <button type="button" @click="clearFilteredReupPages()" class="px-2 py-0.5 rounded border border-slate-500/30 opacity-80 cursor-pointer hover:opacity-100">✕ Bỏ chọn</button>
-                  </div>
-                </div>
-                <div v-if="apFilteredAccountsByPlatform(reupTargetPlatformFilter).length" class="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  <label v-for="acc in apFilteredAccountsByPlatform(reupTargetPlatformFilter)" :key="'jacc-' + acc.id"
-                    :class="['inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] cursor-pointer transition font-semibold',
-                      (selectedReupJob.target_account_ids || []).includes(acc.id) ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80 hover:opacity-100']">
-                    <input type="checkbox" :checked="(selectedReupJob.target_account_ids || []).includes(acc.id)" @change="toggleReupJobTargetPage(acc.id)" class="hidden">
-                    <span class="opacity-85">{{ apPlatformMeta(acc.platform).short }}:</span>
-                    <span>{{ apAccountDisplayName(acc) }}</span>
-                    <span v-if="(selectedReupJob.target_account_ids || []).includes(acc.id)" class="text-[10px]">✓</span>
-                  </label>
-                </div>
-                <div v-else class="text-[11px] opacity-75 pt-0.5">
-                  Chưa có Page nào kết nối thuộc nền tảng {{ reupTargetPlatformFilter }}. Chọn <strong>🌐 Tất cả</strong> hoặc vào <strong>Account Pool</strong> để kết nối thêm.
-                </div>
-              </template>
-              <div v-else class="text-[11px] opacity-75">
-                Chưa tải được danh sách Page (bấm <strong>🔄 Tải Page</strong> hoặc vào <strong>Account Pool</strong> nếu chưa đăng nhập). Khi đăng sẽ tự dùng Page mặc định của Profile.
+                  class="px-3.5 py-1.5 rounded-lg text-xs datta-btn-teal cursor-pointer disabled:opacity-50"
+                  title="Tự động lưu chỉnh sửa kịch bản, tiêu đề, khung che &amp; render lại từ bước TTS -> FFmpeg">🎬 Render lại</button>
+                <button type="button" @click="deleteReupJob(selectedReupJob.job_id)" class="px-2.5 py-1.5 rounded-lg text-xs bg-rose-600 text-white cursor-pointer" title="Xóa Job này">🗑️</button>
               </div>
             </div>
 
@@ -16409,7 +16366,7 @@ HTML_TEMPLATE = """
         },
         async renderSelectedReupJob() {
           if (!this.selectedReupJob) return;
-          if ((this.selectedReupJob.segments || []).length > 0) {
+          if ((this.selectedReupJob.segments || []).length > 0 || this.reupSegmentsDirty) {
             await this.saveReupJobSegments();
           }
           const res = await fetch('/api/reup/jobs/' + encodeURIComponent(this.selectedReupJob.job_id) + '/render', {

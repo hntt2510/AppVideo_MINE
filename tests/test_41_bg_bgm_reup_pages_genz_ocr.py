@@ -311,11 +311,12 @@ def test_reup_editor_target_pages_lazy_preview_ocr_and_html_contract(tmp_path, m
     assert j_ocr["mask_mode"] == "auto_ocr"
     assert len(j_ocr["mask_boxes"]) == 1
 
-    # 4. HTML contract check: Target Pages & AI OCR present, meme bar removed from Reup Editor
+    # 4. HTML contract check: AI OCR present, redundant meme bar & page picker removed from Reup Editor
     r_html = client.get("/")
     assert r_html.status_code == 200
     html = r_html.data.decode("utf-8", errors="ignore")
     assert "-- Chọn Meme gắn vào Job --" not in html
-    assert "Chọn Page cần đăng" in html
+    assert "Chọn Page cần đăng" not in html
+    assert "🎬 Render lại" in html
     assert "AI OCR" in html
     assert "+ Thêm / Sửa Page" in html
