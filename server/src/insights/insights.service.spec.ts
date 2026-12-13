@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
-import { Platform, TaskStatus } from '../common/enums';
+import { AccountStatus, Platform, TaskStatus } from '../common/enums';
 import { EncryptionService } from '../common/services/encryption.service';
 import { ProxyAgentService } from '../common/services/proxy-agent.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -420,5 +420,46 @@ describe('InsightsService', () => {
     expect(overview.recommendedSlots[0].hour).toBe(18);
     expect(overview.recommendedSlots[0].avgViews).toBe(9500);
     expect(overview.recommendedSlots[1].hour).toBe(9);
+  });
+
+  it('normalizes relative Meta reel/watch permalinks into full facebook.com URLs in getOverview', async () => {
+    const today = new Date();
+    prisma.socialAccount.findMany.mockResolvedValue([
+      {
+        id: 'acc-fb-rel',
+        platform: Platform.FACEBOOK,
+        platformAccountId: 'page_rel',
+        accountName: 'Hay Ho Moi Ngay',
+        status: AccountStatus.CONNECTED,
+        metadata: '{}',
+        updatedAt: today,
+      },
+    ]);
+    prisma.accountInsightSnapshot.findMany.mockResolvedValue([]);
+    prisma.postInsightSnapshot.findMany.mockResolvedValue([
+      {
+        id: 'p-rel',
+        socialAccountId: 'acc-fb-rel',
+        platform: Platform.FACEBOOK,
+        externalPostId: '1625912439576963',
+        externalPostUrl: '/reel/1625912439576963/',
+        mediaType: 'REEL',
+        title: 'Meo phoi do',
+        publishedAt: today,
+        viewsCount: 256,
+        reachCount: 0,
+        likesCount: 1,
+        commentsCount: 0,
+        sharesCount: 0,
+        repostsCount: 0,
+        quotesCount: 0,
+        avgWatchTimeMs: 0,
+        totalWatchTimeMs: 0,
+        engagementRate: 0.39,
+      },
+    ]);
+
+    const overview = await service.getOverview('user-1', { days: 28 });
+    expect(overview.topPosts[0].externalPostUrl).toBe('https://www.facebook.com/reel/1625912439576963/');
   });
 });

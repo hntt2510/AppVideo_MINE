@@ -161,3 +161,24 @@ def test_reup_queue_filters_synced_in_app_ui_and_web_index():
     for tok in required_tokens:
         assert tok in app_txt, f"Missing {tok} in app_ui.py"
         assert tok in web_txt, f"Missing {tok} in web/index.html"
+
+
+def test_autopub_proxy_and_insights_normalize_relative_reel_urls():
+    import json
+    import autopub_proxy
+
+    payload = json.dumps({
+        "topPosts": [
+            {"platform": "FACEBOOK", "externalPostId": "1625912439576963", "externalPostUrl": "/reel/1625912439576963/"},
+            {"platform": "THREADS", "externalPostId": "123", "externalPostUrl": "https://www.threads.com/@u/post/abc"},
+        ]
+    }).encode("utf-8")
+    out = autopub_proxy._normalize_autopub_response_urls(payload)
+    assert out is not None
+    parsed = json.loads(out.decode("utf-8"))
+    assert parsed["topPosts"][0]["externalPostUrl"] == "https://www.facebook.com/reel/1625912439576963/"
+    assert parsed["topPosts"][1]["externalPostUrl"] == "https://www.threads.com/@u/post/abc"
+
+    mixin_txt = (ROOT / "web" / "insights_mixin.js").read_text(encoding="utf-8")
+    assert "normalizeInsightPostUrl" in mixin_txt
+    assert "https://www.facebook.com" in mixin_txt

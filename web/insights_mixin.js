@@ -60,21 +60,45 @@
       insightsFilteredPosts() {
         const rows = (this.insights.overview && this.insights.overview.topPosts) || [];
         const q = String(this.insights.search || '').trim().toLowerCase();
-        return rows.filter((p) => {
-          if (this.insights.platform && this.insights.platform !== 'ALL') {
-            if (String(p.platform || '').toUpperCase() !== this.insights.platform) return false;
-          }
-          if (this.insights.accountId && p.socialAccountId !== this.insights.accountId) return false;
-          if (q) {
-            const hay = `${p.title || ''} ${p.accountName || ''} ${p.externalPostId || ''}`.toLowerCase();
-            if (!hay.includes(q)) return false;
-          }
-          return true;
-        });
+        return rows
+          .filter((p) => {
+            if (this.insights.platform && this.insights.platform !== 'ALL') {
+              if (String(p.platform || '').toUpperCase() !== this.insights.platform) return false;
+            }
+            if (this.insights.accountId && p.socialAccountId !== this.insights.accountId) return false;
+            if (q) {
+              const hay = `${p.title || ''} ${p.accountName || ''} ${p.externalPostId || ''}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          })
+          .map((p) => ({
+            ...p,
+            externalPostUrl: this.normalizeInsightPostUrl(p.externalPostUrl, p.platform, p.externalPostId)
+          }));
       }
     },
 
     methods: {
+      normalizeInsightPostUrl(rawUrl, platform, externalPostId) {
+        const u = String(rawUrl || '').trim();
+        const plat = String(platform || '').toUpperCase();
+        const base = plat === 'THREADS'
+          ? 'https://www.threads.com'
+          : plat === 'YOUTUBE'
+            ? 'https://www.youtube.com'
+            : 'https://www.facebook.com';
+        if (u) {
+          if (/^https?:\/\//i.test(u)) return u;
+          if (u.startsWith('//')) return `https:${u}`;
+          if (u.startsWith('/')) return `${base}${u}`;
+          if (/^[a-z0-9.-]+\.[a-z]{2,}\//i.test(u)) return `https://${u}`;
+        }
+        const pid = String(externalPostId || '').trim();
+        if (plat === 'FACEBOOK' && pid) return `https://www.facebook.com/${pid}`;
+        if (plat === 'YOUTUBE' && pid) return `https://www.youtube.com/watch?v=${pid}`;
+        return u;
+      },
       async loadInsightsOverview() {
         this.insights.loading = true;
         this.insights.error = '';

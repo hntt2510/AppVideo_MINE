@@ -54,6 +54,31 @@ function getRecentUtc7DateKeys(days: number): string[] {
   return keys;
 }
 
+function normalizeExternalPostUrl(
+  rawUrl?: string | null,
+  platform?: string | null,
+  externalPostId?: string | null,
+): string | null {
+  const u = String(rawUrl || '').trim();
+  const plat = String(platform || '').toUpperCase();
+  const baseByPlatform =
+    plat === 'THREADS'
+      ? 'https://www.threads.com'
+      : plat === 'YOUTUBE'
+        ? 'https://www.youtube.com'
+        : 'https://www.facebook.com';
+  if (u) {
+    if (/^https?:\/\//i.test(u)) return u;
+    if (u.startsWith('//')) return `https:${u}`;
+    if (u.startsWith('/')) return `${baseByPlatform}${u}`;
+    if (/^[a-z0-9.-]+\.[a-z]{2,}\//i.test(u)) return `https://${u}`;
+  }
+  const pid = String(externalPostId || '').trim();
+  if (plat === 'FACEBOOK' && pid) return `https://www.facebook.com/${pid}`;
+  if (plat === 'YOUTUBE' && pid) return `https://www.youtube.com/watch?v=${pid}`;
+  return u || null;
+}
+
 function toInt(value: unknown): number {
   const n = Number(value);
   return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
@@ -239,6 +264,11 @@ export class InsightsService {
       data.engagementRate !== undefined
         ? Number(data.engagementRate)
         : computeEngagementRate(viewsCount, reachCount, likesCount, commentsCount, sharesCount);
+    const normalizedUrl = normalizeExternalPostUrl(
+      data.externalPostUrl,
+      data.platform,
+      data.externalPostId,
+    );
 
     await this.prisma.postInsightSnapshot.upsert({
       where: {
@@ -252,7 +282,7 @@ export class InsightsService {
         publishingTaskId: data.publishingTaskId ?? null,
         platform: data.platform,
         externalPostId: data.externalPostId,
-        externalPostUrl: data.externalPostUrl ?? null,
+        externalPostUrl: normalizedUrl,
         mediaType: data.mediaType ?? null,
         title: data.title ?? null,
         publishedAt: data.publishedAt ?? null,
@@ -271,7 +301,7 @@ export class InsightsService {
       },
       update: {
         ...(data.publishingTaskId ? { publishingTaskId: data.publishingTaskId } : {}),
-        ...(data.externalPostUrl ? { externalPostUrl: data.externalPostUrl } : {}),
+        ...(normalizedUrl ? { externalPostUrl: normalizedUrl } : {}),
         ...(data.mediaType ? { mediaType: data.mediaType } : {}),
         ...(data.title ? { title: data.title } : {}),
         ...(data.publishedAt ? { publishedAt: data.publishedAt } : {}),
@@ -1267,7 +1297,7 @@ export class InsightsService {
         accountName: accNameMap.get(p.socialAccountId) || '',
         platform: p.platform,
         externalPostId: p.externalPostId,
-        externalPostUrl: p.externalPostUrl,
+        externalPostUrl: normalizeExternalPostUrl(p.externalPostUrl, p.platform, p.externalPostId),
         mediaType: p.mediaType || 'VIDEO',
         title: p.title || p.externalPostId,
         publishedAt: p.publishedAt ? p.publishedAt.toISOString() : null,

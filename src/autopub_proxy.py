@@ -60,6 +60,66 @@ def autopub_origin() -> str:
     return base
 
 
+def _normalize_external_post_url(raw_url: object, platform: object = None, external_post_id: object = None) -> str:
+    """Normalize relative Meta/social permalinks (e.g. '/reel/123/') into full https URLs."""
+    u = str(raw_url or "").strip()
+    plat = str(platform or "").strip().upper()
+    base_by_platform = {
+        "FACEBOOK": "https://www.facebook.com",
+        "THREADS": "https://www.threads.com",
+        "YOUTUBE": "https://www.youtube.com",
+    }
+    base = base_by_platform.get(plat, "https://www.facebook.com")
+    if u:
+        if u.lower().startswith(("http://", "https://")):
+            return u
+        if u.startswith("//"):
+            return f"https:{u}"
+        if u.startswith("/"):
+            return f"{base}{u}"
+        if "." in u.split("/", 1)[0] and "/" in u:
+            return f"https://{u}"
+    pid = str(external_post_id or "").strip()
+    if plat == "FACEBOOK" and pid:
+        return f"https://www.facebook.com/{pid}"
+    if plat == "YOUTUBE" and pid:
+        return f"https://www.youtube.com/watch?v={pid}"
+    return u
+
+
+def _normalize_autopub_response_urls(raw_bytes: bytes) -> bytes | None:
+    """Recursively upgrade relative `externalPostUrl` values in proxied JSON payloads."""
+    import json as _json
+
+    try:
+        data = _json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return None
+
+    changed = False
+
+    def _walk(node: object) -> None:
+        nonlocal changed
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+        elif isinstance(node, dict):
+            if "externalPostUrl" in node:
+                old_u = node.get("externalPostUrl")
+                new_u = _normalize_external_post_url(old_u, node.get("platform"), node.get("externalPostId"))
+                if new_u and new_u != old_u:
+                    node["externalPostUrl"] = new_u
+                    changed = True
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    _walk(val)
+
+    _walk(data)
+    if not changed:
+        return None
+    return _json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+
 def _forward_headers(include_content_type: bool = False) -> Dict[str, str]:
     headers: Dict[str, str] = {
         "x-user-id": (request.headers.get("x-user-id") or DEFAULT_USER_ID).strip(),
@@ -184,6 +244,10 @@ def api_autopub_proxy(subpath: str):
                 pass
 
         ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
+        if resp.status_code < 400 and resp.content and "json" in ct.lower():
+            normalized_bytes = _normalize_autopub_response_urls(resp.content)
+            if normalized_bytes is not None:
+                return Response(normalized_bytes, status=resp.status_code, content_type=ct)
         return Response(resp.content, status=resp.status_code, content_type=ct)
     except requests.exceptions.RequestException as exc:
         return jsonify({
@@ -353,6 +417,10 @@ def api_autopub_upload_studio_video_direct():
                 pass
 
         ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
+        if resp.status_code < 400 and resp.content and "json" in ct.lower():
+            normalized_bytes = _normalize_autopub_response_urls(resp.content)
+            if normalized_bytes is not None:
+                return Response(normalized_bytes, status=resp.status_code, content_type=ct)
         return Response(resp.content, status=resp.status_code, content_type=ct)
     except requests.RequestException as exc:
         return jsonify({"message": f"Không upload được lên AutoPub server: {exc}"}), 502
