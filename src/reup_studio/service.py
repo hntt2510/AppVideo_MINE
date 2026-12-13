@@ -765,7 +765,12 @@ def run_render_stage(
             summary_boxes = [b for b in (job.get("mask_boxes") or []) if isinstance(b, dict)]
             render_boxes = dyn_tracks or summary_boxes
             layout_boxes = summary_boxes or dyn_tracks
-            if not render_boxes and cfg.get("mask_old_sub", True) and cfg.get("auto_detect_sub_box", True) and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none":
+            already_checked_clean = (
+                isinstance(job.get("detected_subtitle_band"), dict)
+                and job["detected_subtitle_band"].get("detected") is False
+                and str(job["detected_subtitle_band"].get("source") or "") in ("no_chinese_sub_detected", "gemini_vision_ocr", "easyocr_none_found")
+            )
+            if not render_boxes and not already_checked_clean and cfg.get("mask_old_sub", True) and cfg.get("auto_detect_sub_box", True) and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none":
                 try:
                     from .subtitle_detector import detect_subtitle_band
                     det_r = detect_subtitle_band(
@@ -852,7 +857,7 @@ def run_render_stage(
                     mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.22)),
                     max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
                     ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
-                    segments=segs_in,
+                    segments=enriched_segs,
                     use_gemini=(str(cfg.get("ocr_engine") or "auto").lower() != "easyocr"),
                     use_easyocr=True,
                     log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
