@@ -795,6 +795,7 @@ class CreatorReupStore:
         reference_time: Any = None,
         allow_standalone_manual: bool = False,
         target_profile_slug: Optional[str] = None,
+        replace_existing: bool = False,
     ) -> Dict[str, Any]:
         """Parse, correlate strictly with request, evaluate filters, and dedup idempotently."""
         clean_target_profile = str(target_profile_slug or "").strip()
@@ -850,7 +851,7 @@ class CreatorReupStore:
                 raise CreatorRequestCorrelationError(f"{key} nhập tay không khớp JSON.")
 
         with self._lock:
-            if self.is_file_unchanged(
+            if not replace_existing and self.is_file_unchanged(
                 effective_file_id,
                 modified_time=modified_time,
                 md5_checksum=md5_checksum,
@@ -888,6 +889,12 @@ class CreatorReupStore:
 
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                cleared_previous_videos = 0
+                cleared_previous_files = 0
+                if replace_existing:
+                    # Replace warehouse video pool with newly imported JSON while keeping creator_reup_jobs dedup history intact
+                    cleared_previous_videos = int(conn.execute("DELETE FROM creator_videos").rowcount or 0)
+                    cleared_previous_files = int(conn.execute("DELETE FROM creator_raw_files").rowcount or 0)
                 try:
                     matched_req = self._find_matching_request(
                         conn,
@@ -951,6 +958,9 @@ class CreatorReupStore:
                         if filter_overrides is not None
                         else (bundle.get("filters_hint") or None)
                     )
+                if not eff_crawl_id and source_kind == "manual":
+                    eff_crawl_id = f"manual_{sha256[:12]}"
+                result_meta["crawl_id"] = eff_crawl_id
 
                 for c in bundle["creators"]:
                     conn.execute(
@@ -1309,6 +1319,9 @@ class CreatorReupStore:
                 "passed_count": passed_count,
                 "needs_verification_count": needs_verification_count,
                 "creators": bundle["creators"],
+                "replaced_existing": bool(replace_existing),
+                "cleared_previous_videos": cleared_previous_videos,
+                "cleared_previous_files": cleared_previous_files,
             }
 
     def reapply_filters(

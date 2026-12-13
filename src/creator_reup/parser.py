@@ -285,23 +285,20 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     strict_identity = schema_ver == CREATOR_SCHEMA_VERSION
     creator_meta = _normalize_creator_header(platform, payload.get("creator") or {}, strict_identity=strict_identity)
     crawl_meta = payload.get("crawl") if isinstance(payload.get("crawl"), dict) else {}
+    source_meta = payload.get("source") if isinstance(payload.get("source"), dict) else {}
     raw_items = payload.get("items")
     if not isinstance(raw_items, list):
         raise CreatorParseError("Thiếu mảng `items` trong Creator Crawl JSON v1.")
 
-    request_id = str(payload.get("request_id") or crawl_meta.get("request_id") or "").strip() or None
-    crawl_id = str(payload.get("crawl_id") or crawl_meta.get("crawl_id") or "").strip() or None
+    request_id = str(payload.get("request_id") or crawl_meta.get("request_id") or source_meta.get("request_id") or "").strip() or None
+    crawl_id = str(payload.get("crawl_id") or crawl_meta.get("crawl_id") or source_meta.get("crawl_id") or "").strip() or None
     for key in ("request_id", "crawl_id"):
         if payload.get(key) and crawl_meta.get(key) and str(payload[key]).strip() != str(crawl_meta[key]).strip():
             raise CreatorParseError(f"{key} trong root và crawl không khớp.")
-    if schema_ver == CREATOR_SCHEMA_VERSION and not all(
-        isinstance(payload.get(key), str) and payload[key].strip() for key in ("request_id", "crawl_id")
-    ):
-        raise CreatorParseError("Schema 1.1 cần request_id và crawl_id ở root.")
     drive_folder_id = str(
         payload.get("drive_folder_id") or crawl_meta.get("drive_folder_id") or ""
     ).strip() or None
-    crawled_at_default = crawl_meta.get("crawled_at") or payload.get("crawled_at")
+    crawled_at_default = crawl_meta.get("crawled_at") or payload.get("crawled_at") or source_meta.get("captured_at")
 
     valid_items: List[Dict[str, Any]] = []
     excluded_items: List[Dict[str, Any]] = []

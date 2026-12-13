@@ -496,3 +496,151 @@ def test_douyin_web_ui_render_order_series_floor_and_null_grid_fields(tmp_path):
 
 
 
+def test_schema_v11_without_root_ids_and_replace_existing_import(tmp_path):
+    from creator_reup.storage import CreatorReupStore
+    from creator_reup.sync_service import CreatorDriveSyncService
+
+    app_ui.reset_creator_reup_runtime_for_tests(data_dir=str(tmp_path / "cr"))
+    rt = app_ui.get_creator_reup_runtime()
+    client = app_ui.app.test_client()
+
+    cid_1 = "MS4wLjABAAAA_OLD_CREATOR_001"
+    p_old = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "creator": {
+            "creator_id": cid_1,
+            "creator_name": "Kênh Cũ",
+            "profile_url": f"https://www.douyin.com/user/{cid_1}",
+        },
+        "crawl": {
+            "crawled_at": "2026-12-12T10:00:00Z",
+            "method": "douyin_web_ui",
+            "stop_reason": "target_reached",
+        },
+        "stats": {"listed_count": 2, "qualified_count": 2, "target_count": 2, "stop_reason": "target_reached"},
+        "items": [
+            {
+                "video_id": "7700000000000000901",
+                "video_url": "https://www.douyin.com/video/7700000000000000901",
+                "creator_id": cid_1,
+                "content_type": "video",
+                "title": "Clip cũ 1 (đã reup)",
+                "likes": 20000,
+                "duration_seconds": 35,
+                "published_at": "2026-12-10T10:00:00Z",
+                "views": None,
+            },
+            {
+                "video_id": "7700000000000000902",
+                "video_url": "https://www.douyin.com/video/7700000000000000902",
+                "creator_id": cid_1,
+                "content_type": "video",
+                "title": "Clip cũ 2",
+                "likes": 22000,
+                "duration_seconds": 40,
+                "published_at": "2026-12-10T11:00:00Z",
+                "views": None,
+            },
+        ],
+    }
+
+    # 1. Schema 1.1 WITHOUT request_id/crawl_id at root imports cleanly
+    r1 = client.post(
+        "/api/creator_reup/import_json",
+        json={"payload": p_old, "target_profile_slug": "sao_no", "replace_existing": True},
+    )
+    assert r1.status_code == 200, r1.get_json()
+    d1 = r1.get_json()
+    assert d1["ok"] is True
+    assert d1["import_result"]["crawl_id"].startswith("manual_")
+    assert d1["summary"]["total_videos"] == 2
+
+    # Mark clip 901 as completed job with valid MP4 so anti-duplicate protection stays active across replace_existing
+    import subprocess
+    import reup_pipeline
+    dummy_mp4 = tmp_path / "done_901.mp4"
+    subprocess.run(
+        [
+            reup_pipeline.get_ffmpeg_exe(), "-y", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=360x640:d=1.0",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=1.0",
+            "-c:v", "libx264", "-t", "1.0", "-c:a", "aac", "-shortest",
+            str(dummy_mp4),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+    rt["store"].update_video_rights(["douyin:7700000000000000901"], rights_status="approved_for_reup")
+    jobs, _ = rt["store"].claim_and_create_reup_jobs(["douyin:7700000000000000901"])
+    done_job = rt["store"].update_reup_job_status(jobs[0]["job_id"], status="completed", output_path=str(dummy_mp4))
+    assert done_job and done_job["status"] == "completed"
+
+    # 2. Invalid JSON with replace_existing=True MUST NOT clear existing warehouse
+    r_bad = client.post(
+        "/api/creator_reup/import_json",
+        json={"json_text": "{not valid json", "replace_existing": True},
+    )
+    assert r_bad.status_code == 400
+    assert rt["store"].get_summary()["total_videos"] == 2
+
+    # 3. Importing new JSON with nested crawl.crawl_id + replace_existing=True clears old 902 and keeps only new items
+    cid_2 = "MS4wLjABAAAA_NEW_CREATOR_002"
+    p_new = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "creator": {
+            "creator_id": cid_2,
+            "creator_name": "Kênh Mới",
+            "profile_url": f"https://www.douyin.com/user/{cid_2}",
+        },
+        "crawl": {
+            "crawl_id": "ccr_nested_20261214_01",
+            "crawled_at": "2026-12-13T12:00:00Z",
+            "method": "douyin_web_ui",
+            "stop_reason": "profile_exhausted",
+        },
+        "stats": {"listed_count": 2, "qualified_count": 2, "target_count": 2, "stop_reason": "profile_exhausted"},
+        "items": [
+            {
+                "video_id": "7700000000000000901",  # already rendered earlier -> still flagged duplicate_processed!
+                "video_url": "https://www.douyin.com/video/7700000000000000901",
+                "creator_id": cid_2,
+                "content_type": "video",
+                "title": "Clip cũ 1 (đã reup)",
+                "likes": 20000,
+                "duration_seconds": 35,
+                "published_at": "2026-12-10T10:00:00Z",
+                "views": None,
+            },
+            {
+                "video_id": "7700000000000000999",
+                "video_url": "https://www.douyin.com/video/7700000000000000999",
+                "creator_id": cid_2,
+                "content_type": "video",
+                "title": "Clip mới 999",
+                "likes": 35000,
+                "duration_seconds": 28,
+                "published_at": "2026-12-13T10:00:00Z",
+                "views": None,
+            },
+        ],
+    }
+    r2 = client.post(
+        "/api/creator_reup/import_json",
+        json={"payload": p_new, "target_profile_slug": "sao_no", "replace_existing": True},
+    )
+    assert r2.status_code == 200, r2.get_json()
+    d2 = r2.get_json()
+    assert d2["import_result"]["replaced_existing"] is True
+    assert d2["import_result"]["cleared_previous_videos"] == 2
+    assert d2["import_result"]["crawl_id"] == "ccr_nested_20261214_01"
+    all_vids = {v["video_key"]: v for v in rt["store"].query_videos(dedup_status="all")}
+    assert set(all_vids.keys()) == {"douyin:7700000000000000901", "douyin:7700000000000000999"}
+    assert "douyin:7700000000000000902" not in all_vids
+    assert all_vids["douyin:7700000000000000901"]["dedup_status"] == "duplicate_processed"
+    assert all_vids["douyin:7700000000000000999"]["dedup_status"] == "new"
+    html = client.get("/").get_data(as_text=True)
+    assert "replaceOnImport: true" in html
+    assert "Thay thế kho video cũ" in html

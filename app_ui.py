@@ -8960,6 +8960,10 @@ HTML_TEMPLATE = """
               <span>Import JSON vào Page này</span>
               <input type="file" accept=".json,application/json" class="hidden" @change="importCreatorManualJson($event)">
             </label>
+            <label class="inline-flex items-center gap-1.5 text-[11px] font-semibold cursor-pointer select-none px-2 py-1 rounded border border-amber-500/30 bg-amber-500/10 text-amber-200" title="Tự động xóa hết video cũ trong kho khi nhập JSON mới (vẫn giữ chống trùng video đã Reup)">
+              <input type="checkbox" v-model="creatorCrawler.replaceOnImport" class="w-3.5 h-3.5 accent-[#789575]">
+              <span>Thay thế kho video cũ</span>
+            </label>
           </div>
           <span class="text-[11px] opacity-70">Toàn bộ video trong file JSON sẽ tự gắn vào Profile đã chọn (không đẻ thêm Profile rác).</span>
         </div>
@@ -9717,6 +9721,7 @@ HTML_TEMPLATE = """
           bgmPreviewUrl: '',
           creatorCrawler: {
             importTargetProfileSlug: (() => { try { return localStorage.getItem('app_video_import_target_profile') || 'default'; } catch (e) { return 'default'; } })(),
+            replaceOnImport: true,
             summary: {
               total_videos: 0,
               passed_count: 0,
@@ -13958,6 +13963,7 @@ HTML_TEMPLATE = """
             return;
           }
           const targetProf = String(this.creatorCrawler?.importTargetProfileSlug || 'default').trim() || 'default';
+          const replaceExisting = Boolean(this.creatorCrawler?.replaceOnImport ?? true);
           this.creatorCrawler.isImporting = true;
           try {
             const res = await fetch('/api/creator_reup/import_json', {
@@ -13968,6 +13974,7 @@ HTML_TEMPLATE = """
                 file_name: fileName,
                 request_id: this.creatorCrawler.manualImportRequestId || null,
                 target_profile_slug: targetProf,
+                replace_existing: replaceExisting,
                 filters: null
               })
             });
@@ -13975,10 +13982,13 @@ HTML_TEMPLATE = """
             if (data.ok) {
               const r = data.import_result || {};
               this.creatorCrawler.manualJsonText = '';
+              this.creatorCrawler.selectedKeys = [];
+              this.creatorCrawler.query.dedupStatus = 'new';
+              this.creatorCrawler.query.page = 1;
               this.creatorCrawler.query.platform = r.platform || 'all';
               this.creatorCrawler.query.creatorId = '';
               this.creatorCrawler.query.profileSlug = targetProf;
-              if (r.crawl_id) this.creatorCrawler.query.crawlId = r.crawl_id;
+              this.creatorCrawler.query.crawlId = r.crawl_id || 'all';
               this.selectedReupProfileSlug = targetProf;
               try { localStorage.setItem('app_video_reup_target_profile', targetProf); } catch (e) {}
               await this.loadCreatorCrawlerAll();
@@ -13986,7 +13996,8 @@ HTML_TEMPLATE = """
                 this.notify(`Đã kiểm tra mẫu ${r.platform}: ${r.valid_videos_count} video, ${r.passed_count} đạt lọc. Dữ liệu mẫu chỉ dùng nghiệm thu.`, 'success');
               } else {
                 const pname = this.apFindVaultProfile('reup', targetProf)?.name || targetProf;
-                this.notify(`📥 Đã nhập ${r.valid_videos_count || 0} video (mới: ${r.videos_inserted || 0}, đạt lọc: ${r.passed_count || 0}) vào Profile "${pname}".`, 'success');
+                const clearedNote = r.replaced_existing ? `Đã dọn ${r.cleared_previous_videos || 0} video cũ • ` : '';
+                this.notify(`📥 ${clearedNote}Đã nhập ${r.valid_videos_count || 0} video (mới: ${r.videos_inserted || 0}, đạt lọc: ${r.passed_count || 0}) vào Profile "${pname}".`, 'success');
               }
             } else {
               this.notify(data.error || 'Import JSON thất bại.', 'error');
@@ -20945,6 +20956,8 @@ def api_creator_reup_import_json():
     reference_time = None
     target_profile_slug = None
 
+    replace_existing = False
+
     if request.files and "file" in request.files:
         fobj = request.files["file"]
         file_name = fobj.filename or file_name
@@ -20952,6 +20965,7 @@ def api_creator_reup_import_json():
         request_id = str(request.form.get("request_id") or "").strip() or None
         crawl_id = str(request.form.get("crawl_id") or "").strip() or None
         target_profile_slug = str(request.form.get("target_profile_slug") or request.form.get("profile_slug") or "").strip() or None
+        replace_existing = str(request.form.get("replace_existing") or "").strip().lower() in ("1", "true", "yes", "on")
     else:
         body = request.get_json(silent=True) or {}
         if isinstance(body.get("payload"), dict):
@@ -20964,6 +20978,7 @@ def api_creator_reup_import_json():
         filters = body.get("filters") if isinstance(body.get("filters"), dict) else None
         reference_time = body.get("reference_time")
         target_profile_slug = str(body.get("target_profile_slug") or body.get("profile_slug") or "").strip() or None
+        replace_existing = bool(body.get("replace_existing", False))
 
     try:
         res = rt["sync_service"].import_json_text(
@@ -20975,6 +20990,7 @@ def api_creator_reup_import_json():
             reference_time=reference_time,
             allow_standalone_manual=(request_id is None),
             target_profile_slug=target_profile_slug,
+            replace_existing=replace_existing,
         )
         return jsonify({
             "ok": True,
