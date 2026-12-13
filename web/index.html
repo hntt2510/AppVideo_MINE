@@ -460,17 +460,17 @@
       </div>
 
       <div v-if="(insights.overview?.scopeWarnings || []).length"
-        class="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-2">
+        :class="['p-3.5 rounded-xl border text-xs space-y-2', uiDarkMode ? 'border-amber-400/50 bg-[#232012] text-slate-100' : 'border-amber-400 bg-amber-50 text-slate-900']">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="font-bold text-amber-300">
+          <div :class="['font-bold', uiDarkMode ? 'text-amber-300' : 'text-amber-800']">
             <i class="fa-solid fa-key mr-1.5"></i>Một số kênh chưa đủ quyền OAuth Insights chuyên sâu (`read_insights` / `threads_manage_insights`)
           </div>
           <button type="button" @click="insightsReconnectPlatform('Facebook / Threads')"
-            class="px-3 py-1 rounded-lg bg-amber-500 text-black font-bold text-[11px] cursor-pointer hover:bg-amber-400">
+            class="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer hover:bg-amber-300">
             🔑 Kết nối lại OAuth ở AutoPub
           </button>
         </div>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px] opacity-90">
+        <div :class="['grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px]', uiDarkMode ? 'text-slate-200' : 'text-slate-700']">
           <div v-for="w in insights.overview.scopeWarnings" :key="w.accountId" class="truncate">
             • <strong>[{{ w.platform }}] {{ w.accountName }}</strong>: {{ w.warning }}
           </div>
@@ -481,97 +481,100 @@
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="datta-card p-4 space-y-1.5">
           <div class="flex items-center justify-between text-xs">
-            <span class="font-semibold opacity-70">👁️ Tổng Views / Plays</span>
+            <span :class="['font-semibold', uiDarkMode ? 'text-slate-200' : 'text-slate-700']">👁️ Tổng Views / Plays</span>
             <span :class="['font-bold text-[11px]', (insights.overview?.summary?.viewsDeltaPct || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400']">
               {{ (insights.overview?.summary?.viewsDeltaPct || 0) >= 0 ? '+' : '' }}{{ insights.overview?.summary?.viewsDeltaPct || 0 }}%
             </span>
           </div>
           <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalViews) }}</div>
-          <div class="text-[11px] opacity-65">Trong {{ insights.days }} ngày gần nhất</div>
+          <div :class="['text-[11px]', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">Trong {{ insights.days }} ngày gần nhất</div>
         </div>
 
         <div class="datta-card p-4 space-y-1.5">
           <div class="flex items-center justify-between text-xs">
-            <span class="font-semibold opacity-70">📡 Tổng Reach (Tiếp cận)</span>
+            <span :class="['font-semibold', uiDarkMode ? 'text-slate-200' : 'text-slate-700']">📡 Tổng Reach (Tiếp cận)</span>
             <span :class="['font-bold text-[11px]', (insights.overview?.summary?.reachDeltaPct || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400']">
               {{ (insights.overview?.summary?.reachDeltaPct || 0) >= 0 ? '+' : '' }}{{ insights.overview?.summary?.reachDeltaPct || 0 }}%
             </span>
           </div>
           <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalReach) }}</div>
-          <div class="text-[11px] opacity-65">So sánh nửa kỳ trước</div>
+          <div :class="['text-[11px]', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">So sánh nửa kỳ trước</div>
         </div>
 
         <div class="datta-card p-4 space-y-1.5">
           <div class="flex items-center justify-between text-xs">
-            <span class="font-semibold opacity-70">💬 Tổng Tương tác</span>
+            <span :class="['font-semibold', uiDarkMode ? 'text-slate-200' : 'text-slate-700']">💬 Tổng Tương tác</span>
             <span class="font-bold text-[11px] text-sky-400">ER {{ insights.overview?.summary?.avgEngagementRate || 0 }}%</span>
           </div>
           <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalEngagement) }}</div>
-          <div class="text-[11px] opacity-65">Likes + Comments + Shares/Reposts</div>
+          <div :class="['text-[11px]', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">Likes + Comments + Shares/Reposts</div>
         </div>
 
         <div class="datta-card p-4 space-y-1.5">
           <div class="flex items-center justify-between text-xs">
-            <span class="font-semibold opacity-70">👥 Tổng Followers</span>
+            <span :class="['font-semibold', uiDarkMode ? 'text-slate-200' : 'text-slate-700']">👥 Tổng Followers</span>
             <span :class="['font-bold text-[11px]', (insights.overview?.summary?.followersDelta || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400']">
               {{ (insights.overview?.summary?.followersDelta || 0) >= 0 ? '+' : '' }}{{ formatInsightNum(insights.overview?.summary?.followersDelta) }}
             </span>
           </div>
           <div class="text-2xl font-extrabold">{{ formatInsightNum(insights.overview?.summary?.totalFollowers) }}</div>
-          <div class="text-[11px] opacity-65">{{ insights.overview?.summary?.publishedPostsTracked || 0 }} video/bài đang theo dõi</div>
+          <div :class="['text-[11px]', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">{{ insights.overview?.summary?.publishedPostsTracked || 0 }} video/bài đang theo dõi</div>
         </div>
       </div>
 
       <!-- Row 2: Daily Trend + Golden Hours (UTC+7) -->
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div class="lg:col-span-7 datta-card p-5 space-y-3">
-          <div class="flex items-center justify-between border-b border-slate-500/20 pb-2.5">
+          <div class="flex items-center justify-between border-b border-slate-500/25 pb-2.5">
             <h3 class="text-sm font-bold"><i class="fa-solid fa-chart-simple text-emerald-400 mr-1.5"></i>Xu hướng Views &amp; Reach theo ngày</h3>
-            <span class="text-[11px] opacity-70">{{ insights.days }} ngày (UTC+7)</span>
+            <span :class="['text-[11px] font-medium', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">{{ insights.days }} ngày (UTC+7)</span>
           </div>
-          <div v-if="!(insights.overview?.trend || []).length" class="text-xs opacity-65 py-10 text-center">
+          <div v-if="!(insights.overview?.trend || []).length" :class="['text-xs py-10 text-center', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">
             Chưa có dữ liệu chuỗi ngày. Bấm <strong>Đồng bộ Insights</strong> để kéo dữ liệu từ Meta/Threads/YouTube.
           </div>
           <div v-else class="flex items-end gap-1.5 h-44 pt-4 overflow-x-auto pb-1">
-            <div v-for="pt in insights.overview.trend" :key="pt.date"
+            <div v-for="(pt, tIdx) in insights.overview.trend" :key="pt.date"
               class="flex-1 min-w-[14px] flex flex-col items-center justify-end h-full group relative"
               :title="pt.date + ' • Views: ' + pt.views + ' • Reach: ' + pt.reach + ' • Tương tác: ' + pt.engagement">
               <div class="w-full flex items-end justify-center gap-0.5 h-36">
-                <div class="w-2/3 rounded-t bg-emerald-500/80 group-hover:bg-emerald-400 transition-all"
+                <div class="w-2/3 rounded-t bg-emerald-500/90 group-hover:bg-emerald-400 transition-all"
                   :style="{ height: Math.max(4, Math.round((Number(pt.views || 0) / insightsMaxTrendViews) * 100)) + '%' }"></div>
-                <div class="w-1/3 rounded-t bg-sky-500/75 group-hover:bg-sky-400 transition-all"
+                <div class="w-1/3 rounded-t bg-sky-500/85 group-hover:bg-sky-400 transition-all"
                   :style="{ height: Math.max(2, Math.round((Number(pt.reach || 0) / insightsMaxTrendViews) * 100)) + '%' }"></div>
               </div>
-              <div class="text-[9px] opacity-60 mt-1 whitespace-nowrap">{{ pt.date.slice(5) }}</div>
+              <div :class="['text-[10px] font-medium mt-1 whitespace-nowrap h-3.5', uiDarkMode ? 'text-slate-300' : 'text-slate-700']">
+                {{ (insights.overview.trend.length <= 14 || tIdx === 0 || tIdx === insights.overview.trend.length - 1 || tIdx % Math.ceil(insights.overview.trend.length / 7) === 0) ? pt.date.slice(5) : '' }}
+              </div>
             </div>
           </div>
-          <div class="flex items-center gap-4 text-[11px] opacity-75">
-            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500/80 inline-block"></span>Views / Plays</span>
-            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-sky-500/75 inline-block"></span>Reach</span>
+          <div :class="['flex items-center gap-4 text-[11px] font-medium', uiDarkMode ? 'text-slate-200' : 'text-slate-700']">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block"></span>Views / Plays</span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-sky-500 inline-block"></span>Reach</span>
           </div>
         </div>
 
         <div class="lg:col-span-5 datta-card p-5 space-y-3">
-          <div class="flex items-center justify-between border-b border-slate-500/20 pb-2.5">
+          <div class="flex items-center justify-between border-b border-slate-500/25 pb-2.5">
             <h3 class="text-sm font-bold"><i class="fa-solid fa-clock text-amber-400 mr-1.5"></i>Khung Giờ Vàng Đề Xuất (UTC+7)</h3>
-            <span class="text-[11px] opacity-70">Theo Views TB/bài</span>
+            <span :class="['text-[11px] font-medium', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">Theo Views TB/bài</span>
           </div>
           <div v-if="(insights.overview?.recommendedSlots || []).length" class="flex flex-wrap gap-2">
             <div v-for="(slot, idx) in insights.overview.recommendedSlots" :key="slot.hour"
-              class="px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs">
-              <span class="font-bold text-amber-300">#{{ idx + 1 }} {{ slot.label }}</span>
-              <span class="text-[11px] opacity-80 ml-1">• {{ formatInsightNum(slot.avgViews) }} views/bài ({{ slot.postsCount }} bài)</span>
+              :class="['inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs', uiDarkMode ? 'border-amber-400/55 bg-slate-900/90 text-slate-100' : 'border-amber-500/60 bg-amber-50 text-slate-900']">
+              <span class="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 font-extrabold text-[10px] leading-none shrink-0">#{{ idx + 1 }}</span>
+              <span :class="['font-bold tracking-tight', uiDarkMode ? 'text-amber-300' : 'text-amber-800']">{{ slot.label }}</span>
+              <span :class="['text-[11px] font-medium', uiDarkMode ? 'text-slate-200' : 'text-slate-700']">• {{ formatInsightNum(slot.avgViews) }} views/bài ({{ slot.postsCount }} bài)</span>
             </div>
           </div>
-          <div v-else class="text-[11px] opacity-70">Cần thêm bài đã đăng có `publishedAt` để xếp hạng khung giờ vàng.</div>
+          <div v-else :class="['text-[11px]', uiDarkMode ? 'text-slate-300' : 'text-slate-600']">Cần thêm bài đã đăng có `publishedAt` để xếp hạng khung giờ vàng.</div>
 
           <div class="grid grid-cols-6 gap-1.5 pt-1">
             <div v-for="h in (insights.overview?.bestHours || [])" :key="h.hour"
-              class="p-1.5 rounded-lg border border-slate-500/20 text-center transition"
-              :style="{ backgroundColor: h.postsCount > 0 ? 'rgba(16, 185, 129, ' + Math.max(0.12, Math.min(0.65, h.avgViews / insightsMaxHourViews * 0.65)).toFixed(2) + ')' : 'rgba(148, 163, 184, 0.06)' }"
+              :class="['p-1.5 rounded-lg border text-center transition', h.postsCount > 0 ? (uiDarkMode ? 'border-emerald-400/60' : 'border-emerald-600/60') : (uiDarkMode ? 'border-slate-600/45 bg-slate-900/60' : 'border-slate-300 bg-slate-100')]"
+              :style="h.postsCount > 0 ? { backgroundColor: uiDarkMode ? 'rgba(16, 185, 129, ' + Math.max(0.20, Math.min(0.46, h.avgViews / insightsMaxHourViews * 0.46)).toFixed(2) + ')' : 'rgba(16, 185, 129, ' + Math.max(0.16, Math.min(0.42, h.avgViews / insightsMaxHourViews * 0.42)).toFixed(2) + ')' } : {}"
               :title="h.label + ': ' + h.postsCount + ' bài • TB ' + h.avgViews + ' views • ER ' + h.avgEngagementRate + '%'">
-              <div class="text-[10px] font-bold">{{ h.label.slice(0, 2) }}h</div>
-              <div class="text-[9px] opacity-75">{{ h.postsCount ? formatInsightNum(h.avgViews) : '—' }}</div>
+              <div :class="['text-[11px] font-bold', h.postsCount > 0 ? (uiDarkMode ? 'text-white' : 'text-emerald-950') : (uiDarkMode ? 'text-slate-300' : 'text-slate-700')]">{{ h.label.slice(0, 2) }}h</div>
+              <div :class="['text-[10px] font-semibold', h.postsCount > 0 ? (uiDarkMode ? 'text-emerald-200' : 'text-emerald-900') : (uiDarkMode ? 'text-slate-400' : 'text-slate-500')]">{{ h.postsCount ? formatInsightNum(h.avgViews) : '—' }}</div>
             </div>
           </div>
         </div>
