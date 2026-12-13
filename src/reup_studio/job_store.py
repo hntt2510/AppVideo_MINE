@@ -416,6 +416,49 @@ def update_segments(
     if target_account_ids is not None:
         updates["target_account_ids"] = [str(a).strip() for a in target_account_ids if str(a).strip()]
 
+    old_segs = list(job.get("segments") or [])
+    work_dir = Path(str(job.get("work_dir") or _job_json_path(job_id, work_root).parent))
+    tts_dir = work_dir / "tts_segments"
+    if tts_dir.is_dir():
+        dirty_indices: List[int] = []
+        for idx, seg_out in enumerate(clean_segs, 1):
+            if idx > len(old_segs):
+                dirty_indices.append(idx)
+                continue
+            prev = old_segs[idx - 1] if isinstance(old_segs[idx - 1], dict) else {}
+            if (
+                str(prev.get("vi_text") or "").strip() != seg_out["vi_text"]
+                or str(prev.get("voice") or "").strip() != str(seg_out.get("voice") or "").strip()
+                or str(prev.get("voice_role") or "").strip() != str(seg_out.get("voice_role") or "").strip()
+            ):
+                dirty_indices.append(idx)
+        for idx in range(len(clean_segs) + 1, len(old_segs) + 1):
+            dirty_indices.append(idx)
+        if dirty_indices:
+            manifest_p = tts_dir / "tts_cache_manifest.json"
+            manifest_data: Optional[Dict[str, Any]] = None
+            if manifest_p.is_file():
+                try:
+                    loaded_m = json.loads(manifest_p.read_text(encoding="utf-8"))
+                    if isinstance(loaded_m, dict):
+                        manifest_data = loaded_m
+                except Exception:
+                    manifest_data = None
+            manifest_changed = False
+            for idx in dirty_indices:
+                for ext in (".mp3", ".wav"):
+                    f_p = tts_dir / f"seg_{idx:03d}{ext}"
+                    if f_p.exists():
+                        try:
+                            f_p.unlink()
+                        except OSError:
+                            pass
+                if manifest_data is not None and f"seg_{idx:03d}" in manifest_data:
+                    manifest_data.pop(f"seg_{idx:03d}", None)
+                    manifest_changed = True
+            if manifest_changed and manifest_data is not None:
+                _atomic_write_json(manifest_p, manifest_data)
+
     return update_job(job_id, updates, work_root=work_root)
 
 

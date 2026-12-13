@@ -2504,6 +2504,47 @@ def _trim_tts_silence(ffmpeg_exe: str, wav_path: str) -> bool:
     return False
 
 
+def compute_tts_segment_cache_key(
+    spoken_text: str,
+    voice: str,
+    rate: str = "+15%",
+) -> str:
+    """Return a stable fingerprint for raw synthesized TTS audio before trimming/fitting."""
+    payload = json.dumps(
+        {
+            "text": str(spoken_text or ""),
+            "voice": str(voice or ""),
+            "rate": str(rate or ""),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _load_tts_cache_manifest(manifest_path: str) -> Dict[str, Dict[str, Any]]:
+    if not manifest_path or not os.path.isfile(manifest_path):
+        return {}
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as mf:
+            data = json.load(mf)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_tts_cache_manifest(manifest_path: str, data: Dict[str, Dict[str, Any]]) -> None:
+    if not manifest_path:
+        return
+    try:
+        tmp = f"{manifest_path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as mf:
+            json.dump(data, mf, ensure_ascii=False, indent=2)
+        os.replace(tmp, manifest_path)
+    except Exception:
+        pass
+
+
 def synthesize_reup_tts(
     segments: List[Dict],
     work_dir: str,
@@ -2518,16 +2559,19 @@ def synthesize_reup_tts(
     voice_role_map: Optional[Dict[str, str]] = None,
     video_duration_ms: int = 0,
 ) -> List[Dict]:
-    """Tổng hợp giọng đọc (hỗ trợ đa vai TTS theo nhân vật + chống trễ nhịp) cho từng phân đoạn Reup."""
+    """Tổng hợp giọng đọc (hỗ trợ đa vai TTS theo nhân vật + chống trễ nhịp + cache từng câu) cho từng phân đoạn Reup."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     import reup_tts_localizer
 
     tts_mod = __import__("03_tts")
     tts_dir = os.path.join(work_dir, "tts_segments")
     os.makedirs(tts_dir, exist_ok=True)
+    manifest_path = os.path.join(tts_dir, "tts_cache_manifest.json")
+    manifest = _load_tts_cache_manifest(manifest_path)
+    manifest_lock = threading.Lock()
     ffmpeg_exe = get_ffmpeg_exe()
 
-    valid_items: List[Tuple[int, Dict, str, str, str, str]] = []
+    valid_items: List[Tuple[int, Dict, str, str, str, str, str, str]] = []
     for idx, seg in enumerate(segments, 1):
         raw_text = (seg.get("vi_text") or "").strip()
         text = reup_tts_localizer.localize_text_for_reup_tts(raw_text, translation_mode=translation_mode)
@@ -2539,29 +2583,46 @@ def synthesize_reup_tts(
             multi_voice_enabled=multi_voice_enabled,
             voice_role_map=voice_role_map,
         )
+        spoken_text = reup_tts_localizer.prepare_text_for_tts_engine(
+            text,
+            voice=seg_voice,
+            translation_mode=translation_mode,
+        )
+        cache_hash = compute_tts_segment_cache_key(spoken_text, seg_voice, rate)
         mp3_out = os.path.join(tts_dir, f"seg_{idx:03d}.mp3")
         wav_out = os.path.join(tts_dir, f"seg_{idx:03d}.wav")
-        valid_items.append((idx, seg, text, mp3_out, wav_out, seg_voice))
+        valid_items.append((idx, seg, text, spoken_text, cache_hash, mp3_out, wav_out, seg_voice))
 
     if not valid_items:
         return []
 
-    use_parallel = all(not str(it[5] or "").strip().lower().startswith("vieneu:") for it in valid_items)
+    cached_items: List[Tuple[int, Dict, str, str, str, str, str, str]] = []
+    synth_items: List[Tuple[int, Dict, str, str, str, str, str, str]] = []
+    for it in valid_items:
+        idx, _seg, _text, _spoken, cache_hash, mp3_out, _wav, _sv = it
+        seg_key = f"seg_{idx:03d}"
+        entry = manifest.get(seg_key)
+        if (
+            isinstance(entry, dict)
+            and entry.get("hash") == cache_hash
+            and os.path.isfile(mp3_out)
+            and os.path.getsize(mp3_out) >= 200
+        ):
+            cached_items.append(it)
+        else:
+            synth_items.append(it)
 
-    def _synth_one(item: Tuple[int, Dict, str, str, str, str]) -> Tuple[int, Dict, str, str, str, float, str]:
+    use_parallel = all(not str(it[7] or "").strip().lower().startswith("vieneu:") for it in synth_items)
+
+    def _synth_one(item: Tuple[int, Dict, str, str, str, str, str, str]) -> Tuple[int, Dict, str, str, str, float, str]:
         default_tracker.check_cancelled()
-        idx, seg, text, mp3_out, wav_out, seg_voice = item
+        idx, seg, text, spoken_text, cache_hash, mp3_out, wav_out, seg_voice = item
         if os.path.exists(mp3_out) and os.path.getsize(mp3_out) < 200:
             try:
                 os.remove(mp3_out)
             except OSError:
                 pass
         t0 = time.monotonic()
-        spoken_text = reup_tts_localizer.prepare_text_for_tts_engine(
-            text,
-            voice=seg_voice,
-            translation_mode=translation_mode,
-        )
         tts_mod.text_to_speech(
             text=spoken_text,
             output_path=mp3_out,
@@ -2569,6 +2630,13 @@ def synthesize_reup_tts(
             rate=rate,
             expand_single_char_teencode=False,
         )
+        if os.path.isfile(mp3_out) and os.path.getsize(mp3_out) >= 200:
+            with manifest_lock:
+                manifest[f"seg_{idx:03d}"] = {
+                    "hash": cache_hash,
+                    "voice": seg_voice,
+                    "rate": str(rate),
+                }
         return idx, seg, text, mp3_out, wav_out, max(0.0, time.monotonic() - t0), seg_voice
 
     def _emit_tts_log(done_cnt: int, total: int, seg_idx: int, seg: Dict, text: str, elapsed: float, seg_voice: str) -> None:
@@ -2583,8 +2651,8 @@ def synthesize_reup_tts(
             except Exception:
                 pass
 
-    def _emit_tts_warn(msg: str) -> None:
-        default_tracker.log(msg, level="WARN")
+    def _emit_tts_info(msg: str, level: str = "INFO") -> None:
+        default_tracker.log(msg, level=level)
         if on_log:
             try:
                 on_log(msg)
@@ -2592,14 +2660,30 @@ def synthesize_reup_tts(
                 pass
 
     total = len(valid_items)
-    done_cnt = 0
-    failed_items: List[Tuple[int, Dict, str, str, str, str]] = []
-    if use_parallel and len(valid_items) > 1:
-        max_w = min(2, len(valid_items))
+    done_cnt = len(cached_items)
+    if cached_items:
+        if not synth_items:
+            _emit_tts_info(
+                f"⚡ [TTS Cache] Dùng lại trọn bộ {done_cnt}/{total} câu thoại đã lồng tiếng sẵn — bỏ qua đọc lại, vào thẳng bước trộn audio & render!"
+            )
+            default_tracker.update_progress(64, f"Đã dùng lại {total}/{total} câu TTS sẵn...")
+            if on_segment_done:
+                try:
+                    on_segment_done(total, total, total, "Dùng lại toàn bộ TTS sẵn", 0.0)
+                except Exception:
+                    pass
+        else:
+            _emit_tts_info(
+                f"⚡ [TTS Cache] Dùng lại {done_cnt}/{total} câu không đổi, chỉ tổng hợp lại {len(synth_items)} câu mới/đã sửa..."
+            )
+
+    failed_items: List[Tuple[int, Dict, str, str, str, str, str, str]] = []
+    if use_parallel and len(synth_items) > 1:
+        max_w = min(2, len(synth_items))
         completed_ids = set()
         ex = ThreadPoolExecutor(max_workers=max_w)
         try:
-            future_map = {ex.submit(_synth_one, it): it for it in valid_items}
+            future_map = {ex.submit(_synth_one, it): it for it in synth_items}
             try:
                 for fut in as_completed(future_map, timeout=max(90.0, total * 8.0)):
                     it = future_map[fut]
@@ -2611,7 +2695,7 @@ def synthesize_reup_tts(
                     except Exception as exc:
                         if "PipelineCancelledError" in type(exc).__name__:
                             raise
-                        _emit_tts_warn(f"⚠️ [TTS] Câu #{it[0]} tạm lỗi ({str(exc)[:80]}), chuyển sang lượt phục hồi...")
+                        _emit_tts_info(f"⚠️ [TTS] Câu #{it[0]} tạm lỗi ({str(exc)[:80]}), chuyển sang lượt phục hồi...", level="WARN")
                         completed_ids.add(it[0])
                         failed_items.append(it)
             except TimeoutError:
@@ -2622,11 +2706,11 @@ def synthesize_reup_tts(
                         failed_items.append(it)
                         pending_cnt += 1
                 if pending_cnt:
-                    _emit_tts_warn(f"⚠️ [TTS] Pool đọc bị quá thời gian chờ ở {pending_cnt} câu cuối, chuyển sang lượt phục hồi tuần tự...")
+                    _emit_tts_info(f"⚠️ [TTS] Pool đọc bị quá thời gian chờ ở {pending_cnt} câu cuối, chuyển sang lượt phục hồi tuần tự...", level="WARN")
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
     else:
-        for it in valid_items:
+        for it in synth_items:
             try:
                 seg_idx, _seg, text, _mp3, _wav, elapsed, seg_voice = _synth_one(it)
                 done_cnt += 1
@@ -2634,26 +2718,30 @@ def synthesize_reup_tts(
             except Exception as exc:
                 if "PipelineCancelledError" in type(exc).__name__:
                     raise
-                _emit_tts_warn(f"⚠️ [TTS] Câu #{it[0]} tạm lỗi ({str(exc)[:80]}), chuyển sang lượt phục hồi...")
+                _emit_tts_info(f"⚠️ [TTS] Câu #{it[0]} tạm lỗi ({str(exc)[:80]}), chuyển sang lượt phục hồi...", level="WARN")
                 failed_items.append(it)
 
     if failed_items:
-        _emit_tts_warn(f"⚠️ {len(failed_items)} câu TTS bị nghẽn tạm thời, đang chạy lượt phục hồi tuần tự...")
+        _emit_tts_info(f"⚠️ {len(failed_items)} câu TTS bị nghẽn tạm thời, đang chạy lượt phục hồi tuần tự...", level="WARN")
         time.sleep(1.5)
         for it in failed_items:
             default_tracker.check_cancelled()
             try:
                 seg_idx, _seg, text, _mp3, _wav, elapsed, seg_voice = _synth_one(it)
             except Exception as retry_exc:
-                _emit_tts_warn(f"❌ [TTS] Câu #{it[0]} vẫn lỗi ở lượt phục hồi: {retry_exc}")
+                _emit_tts_info(f"❌ [TTS] Câu #{it[0]} vẫn lỗi ở lượt phục hồi: {retry_exc}", level="WARN")
                 raise
             done_cnt += 1
             _emit_tts_log(done_cnt, total, seg_idx, _seg, text, elapsed, seg_voice)
             time.sleep(0.25)
 
+    if synth_items:
+        with manifest_lock:
+            _save_tts_cache_manifest(manifest_path, manifest)
+
     cursor_ms = 0
     enriched = []
-    for pos, (idx, seg, text, mp3_out, wav_out, seg_voice) in enumerate(valid_items):
+    for pos, (idx, seg, text, _spoken, _chash, mp3_out, wav_out, seg_voice) in enumerate(valid_items):
         default_tracker.check_cancelled()
         orig_start = int(seg.get("start_ms") or 0)
         start_ms = max(cursor_ms, orig_start)

@@ -574,6 +574,75 @@ def run_prepare_stage(
         raise
 
 
+def _seed_legacy_tts_manifest_if_needed(job: Optional[Dict[str, Any]]) -> None:
+    """Seed `tts_cache_manifest.json` for completed legacy jobs rendered before per-segment TTS caching existed."""
+    if not isinstance(job, dict):
+        return
+    work_dir = str(job.get("work_dir") or "").strip()
+    if not work_dir:
+        return
+    tts_dir = os.path.join(work_dir, "tts_segments")
+    manifest_path = os.path.join(tts_dir, "tts_cache_manifest.json")
+    if not os.path.isdir(tts_dir) or os.path.exists(manifest_path):
+        return
+    mixed_wav = os.path.join(work_dir, "mixed_reup.wav")
+    if not (job.get("output_filename") or os.path.isfile(mixed_wav)):
+        return
+    snap = job.get("settings_snapshot")
+    if not isinstance(snap, dict) or not str(snap.get("voice") or "").strip():
+        return
+
+    try:
+        import reup_pipeline
+        import reup_tts_localizer
+    except Exception:
+        return
+
+    old_voice = str(snap.get("voice") or "").strip()
+    old_rate = str(snap.get("rate") or "+15%")
+    old_mode = str(snap.get("translation_mode") or "genz_viet")
+    old_mv = bool(snap.get("multi_voice_enabled", False))
+    old_vrm = snap.get("voice_role_map") if isinstance(snap.get("voice_role_map"), dict) else None
+
+    segs = list(job.get("segments") or [])
+    if snap.get("enable_voice_cta") and snap.get("voice_cta_text"):
+        last_end = max((int(s.get("end_ms") or 0) for s in segs), default=0)
+        segs.append({
+            "start_ms": last_end + 300,
+            "end_ms": last_end + 4000,
+            "vi_text": str(snap["voice_cta_text"]).strip(),
+            "original_text": "[CTA]",
+        })
+
+    seeded: Dict[str, Dict[str, Any]] = {}
+    for idx, seg in enumerate(segs, 1):
+        mp3_out = os.path.join(tts_dir, f"seg_{idx:03d}.mp3")
+        if not (os.path.isfile(mp3_out) and os.path.getsize(mp3_out) >= 200):
+            continue
+        raw_text = (seg.get("vi_text") or "").strip()
+        text = reup_tts_localizer.localize_text_for_reup_tts(raw_text, translation_mode=old_mode)
+        if not text:
+            continue
+        seg_voice = reup_pipeline.resolve_segment_voice(
+            seg,
+            default_voice=old_voice,
+            multi_voice_enabled=old_mv,
+            voice_role_map=old_vrm,
+        )
+        spoken_text = reup_tts_localizer.prepare_text_for_tts_engine(
+            text,
+            voice=seg_voice,
+            translation_mode=old_mode,
+        )
+        seeded[f"seg_{idx:03d}"] = {
+            "hash": reup_pipeline.compute_tts_segment_cache_key(spoken_text, seg_voice, old_rate),
+            "voice": seg_voice,
+            "rate": old_rate,
+        }
+    if seeded:
+        reup_pipeline._save_tts_cache_manifest(manifest_path, seeded)
+
+
 def run_render_stage(
     job_id: str,
     *,
@@ -587,6 +656,8 @@ def run_render_stage(
     job = job_store.get_job(job_id, work_root=work_root)
     if not job:
         raise RuntimeError(f"Reup job not found: {job_id}")
+
+    _seed_legacy_tts_manifest_if_needed(job)
 
     source_video = job.get("source_video") or reup_pipeline._find_valid_cached_source(job["work_dir"])
     if not source_video or not os.path.exists(source_video):
@@ -668,41 +739,52 @@ def run_render_stage(
         bgm_file_override: Optional[str] = None
         bgm_choice_val = str(cfg.get("bgm_choice") or "auto_ai")
         if bgm_choice_val.strip().lower() != "none" and float(cfg.get("bgm_volume") or 0.0) > 0:
-            try:
-                import bgm_drive_sync
-                recent_bgm_files: List[str] = []
-                cur_prof = str(job.get("profile_slug") or "default").strip()
-                try:
-                    for oj in job_store.list_jobs(work_root=work_root):
-                        if oj.get("job_id") == job_id or str(oj.get("profile_slug") or "") != cur_prof:
-                            continue
-                        sb = oj.get("selected_bgm")
-                        if isinstance(sb, dict) and sb.get("filename"):
-                            recent_bgm_files.append(str(sb["filename"]))
-                except Exception:
-                    recent_bgm_files = []
-                bgm_sel = bgm_drive_sync.select_bgm_for_script(
-                    bgm_choice=bgm_choice_val,
-                    title=str(job.get("title") or ""),
-                    caption=str(job.get("caption") or ""),
-                    story_context=str(job.get("story_context") or ""),
-                    segments=enriched_segs,
-                    translation_mode=str(cfg.get("translation_mode") or "genz_viet"),
-                    profile_slug=cur_prof,
-                    script_bgm_mood=job.get("bgm_mood"),
-                    script_bgm_reason=str(job.get("bgm_reason") or ""),
-                    recent_filenames=recent_bgm_files[:3],
+            prev_bgm = job.get("selected_bgm") if isinstance(job.get("selected_bgm"), dict) else None
+            prev_bgm_path = str(prev_bgm.get("path") or "").strip() if prev_bgm else ""
+            if bgm_choice_val.strip().lower() == "auto_ai" and prev_bgm_path and os.path.isfile(prev_bgm_path):
+                bgm_sel = dict(prev_bgm)
+                bgm_file_override = prev_bgm_path
+                job_store.append_log(
+                    job_id,
+                    f"🎵 [AI BGM] Dùng lại nhạc nền đã chọn: {bgm_sel.get('display_name') or bgm_sel.get('filename') or os.path.basename(prev_bgm_path)}",
+                    work_root=work_root,
                 )
-                if bgm_sel and bgm_sel.get("path"):
-                    bgm_file_override = bgm_sel["path"]
-                    cat_lbl = bgm_drive_sync.BGM_CATEGORY_LABELS.get(bgm_sel.get("category") or "", bgm_sel.get("category") or "bgm")
-                    job_store.append_log(
-                        job_id,
-                        f"🎵 [AI BGM] Mood={bgm_sel.get('mood_tags')} ({bgm_sel.get('reason')}) → Chọn: [{cat_lbl}] {bgm_sel.get('display_name')}",
-                        work_root=work_root,
+            else:
+                try:
+                    import bgm_drive_sync
+                    recent_bgm_files: List[str] = []
+                    cur_prof = str(job.get("profile_slug") or "default").strip()
+                    try:
+                        for oj in job_store.list_jobs(work_root=work_root):
+                            if oj.get("job_id") == job_id or str(oj.get("profile_slug") or "") != cur_prof:
+                                continue
+                            sb = oj.get("selected_bgm")
+                            if isinstance(sb, dict) and sb.get("filename"):
+                                recent_bgm_files.append(str(sb["filename"]))
+                    except Exception:
+                        recent_bgm_files = []
+                    bgm_sel = bgm_drive_sync.select_bgm_for_script(
+                        bgm_choice=bgm_choice_val,
+                        title=str(job.get("title") or ""),
+                        caption=str(job.get("caption") or ""),
+                        story_context=str(job.get("story_context") or ""),
+                        segments=enriched_segs,
+                        translation_mode=str(cfg.get("translation_mode") or "genz_viet"),
+                        profile_slug=cur_prof,
+                        script_bgm_mood=job.get("bgm_mood"),
+                        script_bgm_reason=str(job.get("bgm_reason") or ""),
+                        recent_filenames=recent_bgm_files[:3],
                     )
-            except Exception as bgm_exc:
-                job_store.append_log(job_id, f"⚠️ [AI BGM] Lỗi chọn nhạc ({bgm_exc}), dùng fallback.", work_root=work_root)
+                    if bgm_sel and bgm_sel.get("path"):
+                        bgm_file_override = bgm_sel["path"]
+                        cat_lbl = bgm_drive_sync.BGM_CATEGORY_LABELS.get(bgm_sel.get("category") or "", bgm_sel.get("category") or "bgm")
+                        job_store.append_log(
+                            job_id,
+                            f"🎵 [AI BGM] Mood={bgm_sel.get('mood_tags')} ({bgm_sel.get('reason')}) → Chọn: [{cat_lbl}] {bgm_sel.get('display_name')}",
+                            work_root=work_root,
+                        )
+                except Exception as bgm_exc:
+                    job_store.append_log(job_id, f"⚠️ [AI BGM] Lỗi chọn nhạc ({bgm_exc}), dùng fallback.", work_root=work_root)
 
         job_store.update_job(
             job_id,
@@ -1155,6 +1237,8 @@ def retry_job(
         merged_snap = reup_settings.merge_with_defaults({**fresh_snap, **override_settings})
 
     can_render_directly = (not force_prepare) and has_ready_source_for_render(job)
+    if can_render_directly:
+        _seed_legacy_tts_manifest_if_needed(job)
     eff_auto_render = bool(job.get("auto_render", True)) if auto_render is None else bool(auto_render)
 
     updates: Dict[str, Any] = {
@@ -1448,335 +1532,3 @@ def start_render_async(
             pass
 
     _get_executor().submit(_worker)
-
-
-def has_ready_source_for_render(job: Optional[Dict[str, Any]]) -> bool:
-    """Return True if an existing job already has a valid downloaded video and segments."""
-    if not isinstance(job, dict):
-        return False
-    segs = job.get("segments") or []
-    if not isinstance(segs, list) or len(segs) == 0:
-        return False
-    src_vid = str(job.get("source_video") or "").strip()
-    if src_vid and os.path.isfile(src_vid):
-        return True
-    work_dir = str(job.get("work_dir") or "").strip()
-    if work_dir:
-        try:
-            import reup_pipeline
-
-            cached = reup_pipeline._find_valid_cached_source(work_dir)
-            if cached and os.path.isfile(cached):
-                return True
-        except Exception:
-            pass
-    return False
-
-
-def retry_job(
-    job_id: str,
-    *,
-    custom_cookies: str = "",
-    force_prepare: bool = False,
-    override_settings: Optional[Dict[str, Any]] = None,
-    auto_render: Optional[bool] = None,
-    work_root: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Retry or re-render an existing Reup job strictly in-place (reusing exact job_id)."""
-    import reup_settings
-
-    job = job_store.get_job(job_id, work_root=work_root)
-    if not job:
-        return {"ok": False, "job_id": job_id, "error": "not_found"}
-
-    cur_status = str(job.get("status") or "").strip().lower()
-    if cur_status in ("queued", "preparing", "rendering"):
-        return {
-            "ok": False,
-            "skipped": True,
-            "reason": "already_active",
-            "job_id": job_id,
-            "job": job,
-        }
-
-    pslug = str(job.get("profile_slug") or "default").strip() or "default"
-    fresh_snap = reup_settings.load_profile_reup_settings(pslug)
-    merged_snap = dict(fresh_snap)
-    if isinstance(override_settings, dict) and override_settings:
-        merged_snap = reup_settings.merge_with_defaults({**fresh_snap, **override_settings})
-
-    can_render_directly = (not force_prepare) and has_ready_source_for_render(job)
-    eff_auto_render = bool(job.get("auto_render", True)) if auto_render is None else bool(auto_render)
-
-    updates: Dict[str, Any] = {
-        "status": "queued",
-        "step": "queued",
-        "progress": 2,
-        "error": "",
-        "drive_status": "",
-        "drive_error": "",
-        "drive_url": "",
-        "drive_file_id": "",
-        "drive_folder_id": "",
-        "drive_folder_url": "",
-        "drive_bundle_files": [],
-        "auto_render": eff_auto_render,
-        "settings_snapshot": merged_snap,
-        "message": (
-            "Đang xếp hàng render lại từ TTS..."
-            if can_render_directly
-            else "Đang xếp hàng tải & xử lý lại từ đầu..."
-        ),
-    }
-    if custom_cookies and custom_cookies.strip():
-        updates["has_custom_cookies"] = True
-
-    job_store.append_log(
-        job_id,
-        "🔄 Chạy lại Job tại chỗ (tái sử dụng đúng job_id, không tạo bản trùng)...",
-        work_root=work_root,
-    )
-    updated_job = job_store.update_job(job_id, updates, work_root=work_root) or job
-
-    if can_render_directly:
-        start_render_async(job_id, override_settings=override_settings, work_root=work_root)
-        mode = "render"
-    else:
-        start_job_async(
-            job_id,
-            custom_cookies=custom_cookies,
-            auto_render=eff_auto_render,
-            work_root=work_root,
-        )
-        mode = "prepare_and_render" if eff_auto_render else "prepare"
-
-    return {
-        "ok": True,
-        "job_id": job_id,
-        "mode": mode,
-        "job": updated_job,
-    }
-
-
-def recover_orphaned_jobs(*, work_root: Optional[str] = None) -> Dict[str, Any]:
-    """Mark any queued/preparing/rendering jobs left over from a previous server process as failed."""
-    recovered_ids: List[str] = []
-    unlock_vks: List[str] = []
-    cr_job_ids: List[str] = []
-    for job in job_store.list_jobs(limit=500, work_root=work_root):
-        st = str(job.get("status") or "").strip().lower()
-        jid = str(job.get("job_id") or "").strip()
-        if not jid:
-            continue
-        if st == "done" and str(job.get("drive_status") or "").strip().lower() == "uploading":
-            job_store.update_job(
-                jid,
-                {
-                    "drive_status": "failed",
-                    "drive_error": "Upload Google Drive bị ngắt do khởi động lại server (bấm ☁️ Drive để đẩy lại).",
-                },
-                work_root=work_root,
-            )
-            job_store.append_log(
-                jid,
-                "⚠️ [Startup Recovery] Tiến trình tự đẩy Drive bị ngắt khi khởi động lại server — bấm ☁️ Drive hoặc Đẩy hàng loạt để đẩy lại.",
-                work_root=work_root,
-            )
-            continue
-        if st not in ("queued", "preparing", "rendering"):
-            continue
-        job_store.update_job(
-            jid,
-            {
-                "status": "failed",
-                "step": "interrupted_restart",
-                "error": "Tiến trình bị ngắt do khởi động lại server (bấm 🔄 để chạy lại).",
-                "message": "⚠️ Bị ngắt khi khởi động lại app — bấm 🔄 để chạy lại.",
-            },
-            work_root=work_root,
-        )
-        job_store.append_log(
-            jid,
-            "⚠️ [Startup Recovery] Job bị ngắt ngang khi server khởi động lại — bấm 🔄 (hoặc Chọn tất cả → Chạy lại) để tiếp tục.",
-            work_root=work_root,
-        )
-        recovered_ids.append(jid)
-        cvk = str(job.get("creator_video_key") or "").strip()
-        if cvk:
-            unlock_vks.append(cvk)
-        if jid.startswith("reup_crjob_"):
-            cr_job_ids.append(jid[len("reup_"):])
-    return {
-        "recovered_count": len(recovered_ids),
-        "recovered_ids": recovered_ids,
-        "unlock_video_keys": list(dict.fromkeys(unlock_vks)),
-        "cr_job_ids": list(dict.fromkeys(cr_job_ids)),
-    }
-
-
-def _dedupe_ids(job_ids: List[str]) -> List[str]:
-    seen = set()
-    out: List[str] = []
-    for raw in job_ids or []:
-        jid = str(raw or "").strip()
-        if jid and jid not in seen:
-            seen.add(jid)
-            out.append(jid)
-    return out
-
-
-def bulk_retry_jobs(
-    job_ids: List[str],
-    *,
-    custom_cookies: str = "",
-    force_prepare: bool = False,
-    override_settings: Optional[Dict[str, Any]] = None,
-    auto_render: Optional[bool] = None,
-    work_root: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Retry multiple Reup jobs in-place without spawning duplicate jobs."""
-    retried_ids: List[str] = []
-    skipped_ids: List[str] = []
-    failed_ids: List[str] = []
-    results: List[Dict[str, Any]] = []
-
-    for jid in _dedupe_ids(job_ids):
-        res = retry_job(
-            jid,
-            custom_cookies=custom_cookies,
-            force_prepare=force_prepare,
-            override_settings=override_settings,
-            auto_render=auto_render,
-            work_root=work_root,
-        )
-        results.append(res)
-        if res.get("ok"):
-            retried_ids.append(jid)
-        elif res.get("skipped"):
-            skipped_ids.append(jid)
-        else:
-            failed_ids.append(jid)
-
-    return {
-        "ok": True,
-        "retried_ids": retried_ids,
-        "retried_count": len(retried_ids),
-        "skipped_ids": skipped_ids,
-        "skipped_count": len(skipped_ids),
-        "failed_ids": failed_ids,
-        "results": results,
-    }
-
-
-def bulk_delete_jobs(
-    job_ids: List[str],
-    *,
-    work_root: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Cancel queued/running jobs if needed, delete selected Reup jobs, and report unlockable creator keys."""
-    deleted_ids: List[str] = []
-    not_found_ids: List[str] = []
-    unlock_video_keys: List[str] = []
-
-    for jid in _dedupe_ids(job_ids):
-        job = job_store.get_job(jid, work_root=work_root)
-        if not job:
-            not_found_ids.append(jid)
-            continue
-        st = str(job.get("status") or "").strip().lower()
-        cvk = str(job.get("creator_video_key") or "").strip()
-        if st in ("queued", "preparing", "rendering"):
-            cancel_job(jid, work_root=work_root)
-        if job_store.delete_job(jid, work_root=work_root):
-            deleted_ids.append(jid)
-            if cvk and st != "done" and cvk not in unlock_video_keys:
-                unlock_video_keys.append(cvk)
-        else:
-            not_found_ids.append(jid)
-
-    return {
-        "ok": True,
-        "deleted_ids": deleted_ids,
-        "deleted_count": len(deleted_ids),
-        "not_found_ids": not_found_ids,
-        "unlock_video_keys": unlock_video_keys,
-    }
-
-
-def upload_job_to_drive(
-    job_id: str,
-    *,
-    auth_token: str = "",
-    api_base: Optional[str] = None,
-    final_dir: Optional[str] = None,
-    work_root: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Manually upload/retry uploading a finished Reup job's MP4 to Google Drive."""
-    from pathlib import Path
-    import gdrive_uploader
-    import reup_pipeline
-
-    job = job_store.get_job(job_id, work_root=work_root)
-    if not job:
-        return {"ok": False, "job_id": job_id, "error": "Không tìm thấy Job Reup.", "status_code": 404}
-
-    out_name = str(job.get("output_filename") or "").strip().replace("\\", "/")
-    if not out_name:
-        return {"ok": False, "job_id": job_id, "error": "Job này chưa có file MP4 hoàn chỉnh để đẩy lên Drive.", "status_code": 400}
-
-    resolved_final = Path(final_dir or reup_pipeline.FINAL_DIR).resolve()
-    eff_api_base = str(
-        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideomine-production.up.railway.app/api")
-    ).strip()
-
-    job_store.update_job(job_id, {"drive_status": "uploading", "drive_error": ""}, work_root=work_root)
-    job_store.append_log(job_id, f"☁️ Đang đẩy thủ công {out_name} lên Google Drive...", work_root=work_root)
-
-    try:
-        auth_headers = gdrive_uploader.build_drive_auth_headers(resolved_final, auth_token=auth_token)
-        res = gdrive_uploader.upload_studio_video_to_drive(
-            file_name=out_name,
-            final_dir=resolved_final,
-            registry_path=resolved_final.parent / "published_registry.json",
-            api_base=eff_api_base,
-            auth_headers=auth_headers,
-            delete_local=False,
-        )
-        fid = str(res.get("driveFileId") or "").strip()
-        durl = str(res.get("driveUrl") or "").strip()
-        dfid = str(res.get("driveVideoFolderId") or "").strip()
-        dfurl = str(res.get("driveFolderUrl") or "").strip()
-        bfiles = list(res.get("bundleFiles") or [])
-        updated = job_store.update_job(
-            job_id,
-            {
-                "drive_status": "uploaded",
-                "drive_file_id": fid,
-                "drive_url": durl,
-                "drive_folder_id": dfid,
-                "drive_folder_url": dfurl,
-                "drive_bundle_files": bfiles,
-                "drive_error": "",
-            },
-            work_root=work_root,
-        )
-        job_store.append_log(job_id, f"☁️ Đẩy lên Google Drive thành công ({len(bfiles) or 1} file): {fid}", work_root=work_root)
-        return {
-            "ok": True,
-            "job_id": job_id,
-            "drive_file_id": fid,
-            "drive_url": durl,
-            "drive_folder_id": dfid,
-            "drive_folder_url": dfurl,
-            "bundle_files": bfiles,
-            "job": updated,
-        }
-    except Exception as exc:
-        err_msg = str(exc)
-        updated = job_store.update_job(
-            job_id,
-            {"drive_status": "failed", "drive_error": err_msg},
-            work_root=work_root,
-        )
-        job_store.append_log(job_id, f"⚠️ Lỗi đẩy Google Drive: {err_msg}", work_root=work_root)
-        return {"ok": False, "job_id": job_id, "error": err_msg, "job": updated, "status_code": 502}

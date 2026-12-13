@@ -185,3 +185,139 @@ def test_creator_reup_run_selected_mirrors_drive_result_and_logs(tmp_path, monke
     assert job["drive_url"] == "https://drive.google.com/file/d/drv_123/view"
     assert job["drive_folder_url"] == "https://drive.google.com/drive/folders/fld_456"
     assert any("Google Drive" in ln for ln in (job.get("logs") or []))
+
+
+def _write_tiny_mp3(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_exe = reup_pipeline.get_ffmpeg_exe()
+    subprocess.run(
+        [
+            ffmpeg_exe, "-y", "-nostdin",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+            "-c:a", "libmp3lame", "-q:a", "9",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+
+
+def test_synthesize_reup_tts_reuses_cached_segments_unless_text_or_voice_changes(tmp_path, monkeypatch):
+    work_dir = tmp_path / "tts_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    synth_calls: list[tuple[str, str, str]] = []
+
+    tts_mod = __import__("03_tts")
+
+    def _fake_tts(*, text, output_path, voice, rate="+15%", expand_single_char_teencode=False):
+        synth_calls.append((text, voice, rate))
+        _write_tiny_mp3(Path(output_path))
+        return output_path
+
+    monkeypatch.setattr(tts_mod, "text_to_speech", _fake_tts)
+
+    segs = [
+        {"id": 1, "start_ms": 0, "end_ms": 1200, "vi_text": "Câu một giữ nguyên"},
+        {"id": 2, "start_ms": 1300, "end_ms": 2600, "vi_text": "Câu hai ban đầu"},
+    ]
+    out1 = reup_pipeline.synthesize_reup_tts(segs, str(work_dir), voice="capcut:BV074_streaming", rate="+15%")
+    assert len(out1) == 2
+    assert len(synth_calls) == 2
+
+    # Re-render with same text/voice/rate (e.g. only moved subtitle box) -> 0 TTS calls
+    synth_calls.clear()
+    logs_seen: list[str] = []
+    out2 = reup_pipeline.synthesize_reup_tts(
+        segs,
+        str(work_dir),
+        voice="capcut:BV074_streaming",
+        rate="+15%",
+        on_log=logs_seen.append,
+    )
+    assert len(out2) == 2
+    assert synth_calls == []
+    assert any("[TTS Cache]" in ln for ln in logs_seen)
+
+    # Edit only sentence #2 -> only sentence #2 is re-synthesized
+    segs_edited = [
+        dict(segs[0]),
+        {"id": 2, "start_ms": 1300, "end_ms": 2600, "vi_text": "Câu hai đã sửa nội dung"},
+    ]
+    out3 = reup_pipeline.synthesize_reup_tts(segs_edited, str(work_dir), voice="capcut:BV074_streaming", rate="+15%")
+    assert len(out3) == 2
+    assert len(synth_calls) == 1
+    assert "đã sửa nội dung" in synth_calls[0][0]
+
+
+def test_update_segments_invalidates_only_edited_segment_cache(tmp_path):
+    work_root = tmp_path / "reup_work"
+    job = reup_studio.create_job(
+        "https://www.douyin.com/video/7692046487273881111",
+        title="Cache invalidation",
+        work_root=work_root,
+    )
+    tts_dir = Path(job["work_dir"]) / "tts_segments"
+    tts_dir.mkdir(parents=True, exist_ok=True)
+    mp3_1 = tts_dir / "seg_001.mp3"
+    mp3_2 = tts_dir / "seg_002.mp3"
+    mp3_1.write_bytes(b"a" * 400)
+    mp3_2.write_bytes(b"b" * 400)
+    manifest_p = tts_dir / "tts_cache_manifest.json"
+    manifest_p.write_text(
+        json.dumps({"seg_001": {"hash": "h1"}, "seg_002": {"hash": "h2"}}),
+        encoding="utf-8",
+    )
+
+    reup_studio.job_store.update_job(
+        job["job_id"],
+        {
+            "segments": [
+                {"id": 1, "start_ms": 0, "end_ms": 1000, "original_text": "a", "vi_text": "Giữ nguyên"},
+                {"id": 2, "start_ms": 1100, "end_ms": 2000, "original_text": "b", "vi_text": "Cũ"},
+            ]
+        },
+        work_root=work_root,
+    )
+
+    reup_studio.update_segments(
+        job["job_id"],
+        [
+            {"id": 1, "start_ms": 0, "end_ms": 1000, "original_text": "a", "vi_text": "Giữ nguyên"},
+            {"id": 2, "start_ms": 1100, "end_ms": 2000, "original_text": "b", "vi_text": "Mới"},
+        ],
+        work_root=work_root,
+    )
+
+    assert mp3_1.is_file()
+    assert not mp3_2.exists()
+    manifest_after = json.loads(manifest_p.read_text(encoding="utf-8"))
+    assert "seg_001" in manifest_after and "seg_002" not in manifest_after
+
+
+def test_seed_legacy_tts_manifest_enables_zero_tts_retry(tmp_path, monkeypatch):
+    work_root = tmp_path / "reup_work"
+    job = reup_studio.create_job(
+        "https://www.douyin.com/video/7692046487273882222",
+        title="Legacy seed",
+        settings_snapshot={"voice": "capcut:BV074_streaming", "rate": "+15%", "translation_mode": "genz_viet"},
+        work_root=work_root,
+    )
+    tts_dir = Path(job["work_dir"]) / "tts_segments"
+    _write_tiny_mp3(tts_dir / "seg_001.mp3")
+    segs = [{"id": 1, "start_ms": 0, "end_ms": 1000, "original_text": "hi", "vi_text": "Xin chào cả nhà"}]
+    reup_studio.job_store.update_job(
+        job["job_id"],
+        {"status": "done", "output_filename": "reup/default/clip/clip.mp4", "segments": segs},
+        work_root=work_root,
+    )
+    loaded = reup_studio.get_job(job["job_id"], work_root=work_root)
+    reup_studio.service._seed_legacy_tts_manifest_if_needed(loaded)
+
+    manifest_p = tts_dir / "tts_cache_manifest.json"
+    assert manifest_p.is_file()
+
+    tts_mod = __import__("03_tts")
+    monkeypatch.setattr(tts_mod, "text_to_speech", lambda **_kw: (_ for _ in ()).throw(AssertionError("TTS must not be called")))
+    out = reup_pipeline.synthesize_reup_tts(segs, job["work_dir"], voice="capcut:BV074_streaming", rate="+15%")
+    assert len(out) == 1
