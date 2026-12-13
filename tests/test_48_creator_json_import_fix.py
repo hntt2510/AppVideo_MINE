@@ -8,6 +8,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT_DIR / "src"
 for p in (str(SRC_DIR), str(ROOT_DIR)):
@@ -15,6 +17,7 @@ for p in (str(SRC_DIR), str(ROOT_DIR)):
         sys.path.insert(0, p)
 
 import app_ui
+from creator_reup.parser import parse_creator_crawl_payload
 from creator_reup.storage import CreatorReupStore
 from creator_reup.sync_service import CreatorDriveSyncService
 
@@ -278,5 +281,218 @@ def test_schema_v11_missing_or_zero_target_count_fallbacks_and_negative_rejectio
     p4_raw = {**base, "stats": {"target_count": -5, "stop_reason": "target_reached"}}
     with pytest.raises(CreatorParseError):
         parse_creator_crawl_payload(p4_raw)
+
+
+def test_douyin_web_ui_render_order_series_floor_and_null_grid_fields(tmp_path):
+    """Verify Muse v1.1 douyin_web_ui grid exports:
+    1) Default ordering uses render_order ascending rather than likes descending.
+    2) Standalone items keep episode_number/episode_label/pair_id/series_id as None.
+    3) below_floor_kept_for_series=True is kept as passed even below min_likes.
+    4) likes/views/duration_seconds/published_at=None on douyin_web_ui grid crawls pass cleanly using likes_approx/likes_display.
+    """
+    creator_id = "MS4wLjABAAAAlXlp3bP-fLCp93JT_Hji8Rq7JYZnJnhkN1j2gDNdhYZRYQOxBCSfdfdoyj2ElX9U"
+    payload = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "request_id": "creq_20261213_manual_gamethu",
+        "crawl_id": "ccr_20261213_0647_douyin_yln8yvzp",
+        "creator": {
+            "creator_id": creator_id,
+            "creator_handle": "Zxianzhe",
+            "creator_name": "Z贤者",
+            "profile_url": f"https://www.douyin.com/user/{creator_id}",
+            "followers_display": "2871.5K",
+        },
+        "crawl": {
+            "crawled_at": "2026-12-13T06:47:00Z",
+            "method": "douyin_web_ui",
+            "stop_reason": "profile_exhausted",
+            "filters": {
+                "min_likes": 10000,
+                "min_views": None,
+                "max_duration_seconds": None,
+                "published_within_days": None,
+                "target_count": None,
+            },
+        },
+        "render_policy": {
+            "order": "render_order ascending",
+            "basis": "standalone: likes desc | series: episode ascending",
+        },
+        "stats": {
+            "listed_count": 4,
+            "enriched_count": 4,
+            "qualified_count": 4,
+            "stop_reason": "profile_exhausted",
+            "target_count": None,
+        },
+        "items": [
+            # Intentionally place render_order=11 before 10 and 2 before 1 to test sorting
+            {
+                "video_id": "7700000000000000011",
+                "video_url": "https://www.douyin.com/video/7700000000000000011",
+                "creator_id": creator_id,
+                "content_type": "video",
+                "title": "第2集 | dưới sàn 10K nhưng giữ mạch series",
+                "grid_index": 52,
+                "render_order": 11,
+                "series_id": "fen_shou_bie_tou_mao",
+                "pair_id": None,
+                "episode_number": 2,
+                "episode_label": None,
+                "below_floor_kept_for_series": True,
+                "likes": None,
+                "likes_approx": 6500,
+                "likes_display": "6.5K",
+                "metrics_precision": "display_rounded",
+                "views": None,
+                "views_approx": None,
+                "views_display": None,
+                "duration_seconds": None,
+                "published_at": None,
+            },
+            {
+                "video_id": "7700000000000000010",
+                "video_url": "https://www.douyin.com/video/7700000000000000010",
+                "creator_id": creator_id,
+                "content_type": "video",
+                "title": "分手可以，别偷我猫（上）",
+                "grid_index": 6,
+                "render_order": 10,
+                "series_id": "fen_shou_bie_tou_mao",
+                "pair_id": "fen_shou_bie_tou_mao",
+                "episode_number": None,
+                "episode_label": "上",
+                "below_floor_kept_for_series": False,
+                "likes": None,
+                "likes_approx": 116200,
+                "likes_display": "116.2K",
+                "metrics_precision": "display_rounded",
+                "views": None,
+                "views_approx": None,
+                "views_display": None,
+                "duration_seconds": None,
+                "published_at": None,
+            },
+            {
+                "video_id": "7700000000000000002",
+                "video_url": "https://www.douyin.com/video/7700000000000000002",
+                "creator_id": creator_id,
+                "content_type": "video",
+                "title": "Video độc lập gần ngưỡng 10.5K",
+                "grid_index": 3,
+                "render_order": 2,
+                "series_id": None,
+                "pair_id": None,
+                "episode_number": None,
+                "episode_label": None,
+                "below_floor_kept_for_series": False,
+                "likes": None,
+                "likes_approx": 10500,
+                "likes_display": "10.5K",
+                "metrics_precision": "display_rounded",
+                "views": None,
+                "views_approx": None,
+                "views_display": None,
+                "duration_seconds": None,
+                "published_at": None,
+            },
+            {
+                "video_id": "7574702223058583540",
+                "video_url": "https://www.douyin.com/video/7574702223058583540",
+                "creator_id": creator_id,
+                "content_type": "video",
+                "title": "男生女生向前冲我又来了",
+                "grid_index": 1,
+                "render_order": 1,
+                "series_id": None,
+                "pair_id": None,
+                "episode_number": None,
+                "episode_label": None,
+                "below_floor_kept_for_series": False,
+                "likes": None,
+                "likes_approx": 3329700,
+                "likes_display": "3329.7K",
+                "metrics_precision": "display_rounded",
+                "views": None,
+                "views_approx": None,
+                "views_display": None,
+                "duration_seconds": None,
+                "published_at": None,
+            },
+        ],
+    }
+
+    parsed = parse_creator_crawl_payload(payload)
+    assert [it["render_order"] for it in parsed["items"]] == [1, 2, 10, 11]
+    assert parsed["render_policy"]["order"] == "render_order ascending"
+
+    # Standalone keeps null episode/pair/series fields
+    item1 = parsed["items"][0]
+    assert item1["episode_number"] is None
+    assert item1["episode_label"] is None
+    assert item1["pair_id"] is None
+    assert item1["series_id"] is None
+    assert item1["likes"] is None
+    assert item1["effective_likes"] == 3329700
+
+    # Store ingest, filtering, default query sorting, and job ordering
+    store = CreatorReupStore(data_dir=str(tmp_path / "grid_db"))
+    res = store.ingest_creator_json(
+        raw_payload=payload,
+        file_name="grid.json",
+        allow_standalone_manual=True,
+        target_profile_slug="game_thu",
+    )
+    assert res["videos_inserted"] == 4
+    assert res["passed_count"] == 4
+
+    videos = store.query_videos(crawl_id="ccr_20261213_0647_douyin_yln8yvzp")
+    # Order MUST follow render_order [1, 2, 10, 11], NOT likes descending [1, 10, 2, 11]!
+    assert [v["render_order"] for v in videos] == [1, 2, 10, 11]
+    assert [v["filter_status"] for v in videos] == ["passed", "passed", "passed", "passed"]
+
+    # Check nullable vs populated fields on DB-hydrated rows
+    v1, v2, v10, v11 = videos
+    assert v1["series_id"] is None and v1["pair_id"] is None and v1["episode_number"] is None and v1["episode_label"] is None
+    assert v10["episode_label"] == "上" and v10["episode_number"] is None and v10["pair_id"] == "fen_shou_bie_tou_mao"
+    assert v11["below_floor_kept_for_series"] is True and v11["episode_number"] == 2 and v11["effective_likes"] == 6500
+
+    # Filtering by min_likes=10000 retains below_floor_kept_for_series item
+    filtered_10k = store.query_videos(crawl_id="ccr_20261213_0647_douyin_yln8yvzp", min_likes=10000)
+    assert [v["render_order"] for v in filtered_10k] == [1, 2, 10, 11]
+
+    # Reapply filters preserves passed status on grid items + series floor exception
+    re_res = store.reapply_filters(filter_overrides={"min_likes": 10000})
+    assert re_res["passed"] == 4
+
+    # Job creation preserves render_order ascending even if selected out of order
+    keys_rev = [v11["video_key"], v10["video_key"], v2["video_key"], v1["video_key"]]
+    store.update_video_rights(keys_rev, rights_status="approved_for_reup")
+    jobs, blocked = store.claim_and_create_reup_jobs(keys_rev, config={"target_profile_slug": "game_thu"})
+    assert blocked == []
+    assert [j["source_video_id"] for j in jobs] == [
+        "7574702223058583540",
+        "7700000000000000002",
+        "7700000000000000010",
+        "7700000000000000011",
+    ]
+
+    # Flask GET /api/creator_reup/videos defaults to render_order ascending & HTML defaults to render_order_asc
+    sync_svc = CreatorDriveSyncService(store, object())
+    old_rt = app_ui.get_creator_reup_runtime
+    try:
+        app_ui.get_creator_reup_runtime = lambda: {"store": store, "sync_service": sync_svc}
+        client = app_ui.app.test_client()
+        resp = client.get("/api/creator_reup/videos?crawl_id=ccr_20261213_0647_douyin_yln8yvzp&dedup_status=all")
+        data = resp.get_json()
+        assert data["ok"] is True
+        assert [v["render_order"] for v in data["videos"]] == [1, 2, 10, 11]
+        html = client.get("/").get_data(as_text=True)
+        assert "sortBy: 'render_order_asc'" in html
+        assert '<option value="render_order_asc">' in html
+    finally:
+        app_ui.get_creator_reup_runtime = old_rt
+
 
 

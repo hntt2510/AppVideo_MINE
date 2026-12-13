@@ -16,6 +16,7 @@ from .models import (
     RIGHTS_STATUSES,
     SUPPORTED_PLATFORMS,
     canonicalize_video_url,
+    coerce_exact_int,
     normalize_platform,
     sanitize_job_config,
     utc_now_iso,
@@ -366,6 +367,14 @@ class CreatorReupStore:
                 """
             )
             self._ensure_column(conn, "creator_videos", "secondary_video_key", "TEXT")
+            self._ensure_column(conn, "creator_videos", "crawl_method", "TEXT")
+            self._ensure_column(conn, "creator_videos", "render_order", "INTEGER")
+            self._ensure_column(conn, "creator_videos", "grid_index", "INTEGER")
+            self._ensure_column(conn, "creator_videos", "series_id", "TEXT")
+            self._ensure_column(conn, "creator_videos", "pair_id", "TEXT")
+            self._ensure_column(conn, "creator_videos", "episode_number", "INTEGER")
+            self._ensure_column(conn, "creator_videos", "episode_label", "TEXT")
+            self._ensure_column(conn, "creator_videos", "below_floor_kept_for_series", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "creator_reup_jobs", "secondary_video_key", "TEXT")
             self._ensure_column(conn, "creator_reup_jobs", "job_stage", "TEXT")
             self._ensure_column(conn, "creator_reup_jobs", "work_dir", "TEXT")
@@ -1066,6 +1075,14 @@ class CreatorReupStore:
                                 dedup_status = ?,
                                 matched_job_id = COALESCE(?, matched_job_id),
                                 last_seen_at = ?,
+                                crawl_method = COALESCE(?, crawl_method),
+                                render_order = ?,
+                                grid_index = ?,
+                                series_id = ?,
+                                pair_id = ?,
+                                episode_number = ?,
+                                episode_label = ?,
+                                below_floor_kept_for_series = ?,
                                 raw_json = ?,
                                 target_profile_slug = CASE WHEN ? != '' THEN ? ELSE COALESCE(target_profile_slug, '') END
                             WHERE video_key = ?
@@ -1103,6 +1120,14 @@ class CreatorReupStore:
                                 dedup_status,
                                 matched_job_id,
                                 now,
+                                evaluated.get("crawl_method"),
+                                evaluated.get("render_order"),
+                                evaluated.get("grid_index"),
+                                evaluated.get("series_id"),
+                                evaluated.get("pair_id"),
+                                evaluated.get("episode_number"),
+                                evaluated.get("episode_label"),
+                                1 if evaluated.get("below_floor_kept_for_series") else 0,
                                 raw_item_json,
                                 clean_target_profile,
                                 clean_target_profile,
@@ -1123,12 +1148,17 @@ class CreatorReupStore:
                                 filter_status, passed_filter, age_exception_applied,
                                 exclusion_reasons_json, needs_verification, verification_reasons_json,
                                 applied_filters_json, rights_status, rights_note, rights_updated_at,
-                                dedup_status, matched_job_id, first_seen_at, last_seen_at, raw_json, target_profile_slug
+                                dedup_status, matched_job_id, first_seen_at, last_seen_at,
+                                crawl_method, render_order, grid_index, series_id, pair_id,
+                                episode_number, episode_label, below_floor_kept_for_series,
+                                raw_json, target_profile_slug
                             ) VALUES (
                                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'video', ?, ?,
                                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                                 ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', NULL,
-                                ?, ?, ?, ?, ?, ?
+                                ?, ?, ?, ?,
+                                ?, ?, ?, ?, ?, ?, ?, ?,
+                                ?, ?
                             )
                             """,
                             (
@@ -1172,6 +1202,14 @@ class CreatorReupStore:
                                 matched_job_id,
                                 now,
                                 now,
+                                evaluated.get("crawl_method"),
+                                evaluated.get("render_order"),
+                                evaluated.get("grid_index"),
+                                evaluated.get("series_id"),
+                                evaluated.get("pair_id"),
+                                evaluated.get("episode_number"),
+                                evaluated.get("episode_label"),
+                                1 if evaluated.get("below_floor_kept_for_series") else 0,
                                 raw_item_json,
                                 clean_target_profile,
                             ),
@@ -1355,6 +1393,18 @@ class CreatorReupStore:
                 d[key] = value
         for key in ("metrics_source", "crawled_at"):
             d[key] = raw_item.get(key)
+
+        for int_key in ("render_order", "grid_index", "episode_number"):
+            if d.get(int_key) is None:
+                d[int_key] = coerce_exact_int(raw_item.get(int_key))
+        for txt_key in ("episode_label", "pair_id", "series_id", "crawl_method"):
+            if not d.get(txt_key):
+                raw_txt = raw_item.get(txt_key)
+                clean_txt = str(raw_txt).strip() if raw_txt is not None else ""
+                d[txt_key] = clean_txt.lower() if (clean_txt and txt_key == "crawl_method") else (clean_txt or None)
+        d["below_floor_kept_for_series"] = bool(
+            d.get("below_floor_kept_for_series") or raw_item.get("below_floor_kept_for_series") is True
+        )
         return d
 
     def query_videos(
@@ -1371,7 +1421,7 @@ class CreatorReupStore:
         rights_status: Optional[str] = None,
         dedup_status: Optional[str] = None,
         search: Optional[str] = None,
-        sort_by: str = "likes_desc",
+        sort_by: str = "render_order_asc",
         limit: int = 200,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
@@ -1405,7 +1455,7 @@ class CreatorReupStore:
             except (TypeError, ValueError):
                 ml_val = 0
             if ml_val > 0:
-                clauses.append("COALESCE(effective_likes, likes, 0) >= ?")
+                clauses.append("(COALESCE(effective_likes, likes, 0) >= ? OR COALESCE(below_floor_kept_for_series, 0) = 1)")
                 params.append(ml_val)
         dbuck = str(duration_bucket or "").strip().lower()
         if dbuck == "short":
@@ -1453,7 +1503,7 @@ class CreatorReupStore:
         rights_status: Optional[str] = None,
         dedup_status: Optional[str] = None,
         search: Optional[str] = None,
-        sort_by: str = "likes_desc",
+        sort_by: str = "render_order_asc",
         page: int = 1,
         page_size: int = 24,
     ) -> Dict[str, Any]:
@@ -1812,6 +1862,14 @@ class CreatorReupStore:
                 if blocked:
                     conn.execute("ROLLBACK;")
                     return [], blocked
+
+                if any(vid.get("render_order") is not None for vid in ready_videos):
+                    ready_videos.sort(
+                        key=lambda vid: (
+                            1 if vid.get("render_order") is None else 0,
+                            int(vid["render_order"]) if vid.get("render_order") is not None else 0,
+                        )
+                    )
 
                 created_jobs: List[Dict[str, Any]] = []
                 for vid in ready_videos:

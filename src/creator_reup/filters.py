@@ -90,6 +90,14 @@ def evaluate_video_filters(
     likes_is_rounded = item.get("likes") is None and effective_likes is not None
     views_is_rounded = item.get("views") is None and effective_views is not None
 
+    raw_item = item.get("raw_item") if isinstance(item.get("raw_item"), dict) else {}
+    crawl_method = str(item.get("crawl_method") or raw_item.get("crawl_method") or "").strip().lower()
+    is_douyin_web_grid = (plat == "douyin" and crawl_method == "douyin_web_ui")
+    below_floor_kept_for_series = bool(
+        item.get("below_floor_kept_for_series") is True
+        or raw_item.get("below_floor_kept_for_series") is True
+    )
+
     exclusion_reasons: List[str] = []
     verification_reasons: List[str] = []
 
@@ -111,15 +119,21 @@ def evaluate_video_filters(
         exclusion_reasons.append("missing_likes")
         verification_reasons.append("missing_likes")
     else:
-        if effective_likes < min_likes:
+        if effective_likes < min_likes and not below_floor_kept_for_series:
             exclusion_reasons.append(f"likes_below_min:{effective_likes}<{min_likes}")
-        if likes_is_rounded and _is_near_threshold(effective_likes, min_likes):
+        if (
+            likes_is_rounded
+            and not below_floor_kept_for_series
+            and not is_douyin_web_grid
+            and _is_near_threshold(effective_likes, min_likes)
+        ):
             verification_reasons.append("rounded_likes_near_threshold")
 
     if plat == "douyin" and min_views > 0:
         if effective_views is None:
-            exclusion_reasons.append("missing_views")
-            verification_reasons.append("missing_views")
+            if not is_douyin_web_grid:
+                exclusion_reasons.append("missing_views")
+                verification_reasons.append("missing_views")
         else:
             if effective_views < min_views:
                 exclusion_reasons.append(f"views_below_min:{effective_views}<{min_views}")
@@ -129,8 +143,9 @@ def evaluate_video_filters(
     # 2. Duration strictly < max_duration_seconds (default 300s)
     max_dur = int(cfg.get("max_duration_seconds") or 300)
     if duration_seconds is None:
-        exclusion_reasons.append("missing_duration")
-        verification_reasons.append("missing_duration")
+        if not is_douyin_web_grid:
+            exclusion_reasons.append("missing_duration")
+            verification_reasons.append("missing_duration")
     else:
         if duration_seconds == 0:
             verification_reasons.append("zero_duration_check")
@@ -142,8 +157,9 @@ def evaluate_video_filters(
     max_age_days = int(cfg.get("max_age_days") or 365)
     age_exception_applied = False
     if not published_at:
-        exclusion_reasons.append("missing_published_at")
-        verification_reasons.append("missing_published_at")
+        if not is_douyin_web_grid:
+            exclusion_reasons.append("missing_published_at")
+            verification_reasons.append("missing_published_at")
     else:
         try:
             pub_dt = datetime.fromisoformat(str(published_at).replace("Z", "+00:00"))
@@ -211,6 +227,7 @@ def evaluate_video_filters(
             "filter_status": filter_status,
             "passed_filter": passed_filter,
             "age_exception_applied": age_exception_applied,
+            "series_floor_kept": below_floor_kept_for_series,
             "exclusion_reasons": exclusion_reasons,
             "needs_verification": needs_verification,
             "verification_reasons": verification_reasons,
@@ -223,10 +240,10 @@ def evaluate_video_filters(
 def sort_and_filter_videos(
     items: Iterable[Dict[str, Any]],
     *,
-    sort_by: str = "likes_desc",
+    sort_by: str = "render_order_asc",
     filter_status: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Filter evaluated items by status and sort by likes, views, duration, or recency."""
+    """Filter evaluated items by status and sort by render_order, likes, views, duration, or recency."""
     list_items = list(items)
     if filter_status and filter_status != "all":
         list_items = [it for it in list_items if it.get("filter_status") == filter_status]
@@ -255,8 +272,29 @@ def sort_and_filter_videos(
         except (TypeError, ValueError):
             return default
 
-    key = str(sort_by or "likes_desc").strip().lower()
-    if key == "views_desc":
+    def _render_order(it: Dict[str, Any]) -> Optional[int]:
+        val = it.get("render_order")
+        if val is None and isinstance(it.get("raw_item"), dict):
+            val = it["raw_item"].get("render_order")
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    key = str(sort_by or "render_order_asc").strip().lower()
+    if key in ("render_order_asc", "render_order", "default"):
+        list_items.sort(
+            key=lambda it: (
+                1 if _render_order(it) is None else 0,
+                _render_order(it) if _render_order(it) is not None else 0,
+                -_likes(it),
+                -int(it.get("effective_views") if it.get("effective_views") is not None else (it.get("views") or -1)),
+                -_pub_ts(it),
+            )
+        )
+    elif key == "views_desc":
         list_items.sort(
             key=lambda it: (
                 int(it.get("effective_views") if it.get("effective_views") is not None else (it.get("views") or -1)),

@@ -110,6 +110,13 @@ def _validate_item_identity(
     return True, "", canonical, final_vid
 
 
+def _clean_optional_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    s = str(value).strip()
+    return s or None
+
+
 def _build_normalized_item(
     *,
     platform: str,
@@ -118,6 +125,7 @@ def _build_normalized_item(
     request_id: Optional[str],
     crawl_id: Optional[str],
     crawled_at_default: Optional[str],
+    crawl_method: Optional[str] = None,
     strict_identity: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Normalize a single item, returning `(valid_video_or_none, excluded_entry_or_none)`."""
@@ -174,6 +182,18 @@ def _build_normalized_item(
         platform=platform,
     )
 
+    norm_crawl_method = _clean_optional_text(crawl_method or raw_item.get("crawl_method"))
+    if norm_crawl_method:
+        norm_crawl_method = norm_crawl_method.lower()
+
+    render_order = coerce_exact_int(raw_item.get("render_order"))
+    grid_index = coerce_exact_int(raw_item.get("grid_index"))
+    episode_number = coerce_exact_int(raw_item.get("episode_number"))
+    episode_label = _clean_optional_text(raw_item.get("episode_label"))
+    pair_id = _clean_optional_text(raw_item.get("pair_id"))
+    series_id = _clean_optional_text(raw_item.get("series_id"))
+    below_floor_kept_for_series = bool(raw_item.get("below_floor_kept_for_series") is True)
+
     normalized = {
         "video_key": f"{platform}:{final_vid}",
         "source_platform": platform,
@@ -186,6 +206,7 @@ def _build_normalized_item(
         "profile_url": creator_meta.get("profile_url"),
         "request_id": request_id,
         "crawl_id": crawl_id,
+        "crawl_method": norm_crawl_method,
         "video_url": canonical_url,
         "raw_video_url": str(raw_item.get("video_url") or raw_item.get("url") or canonical_url).strip(),
         "content_type": "video",
@@ -196,6 +217,13 @@ def _build_normalized_item(
         "duration_seconds": duration_seconds,
         "published_at": published_at,
         "published_at_display": published_at_display,
+        "render_order": render_order,
+        "grid_index": grid_index,
+        "episode_number": episode_number,
+        "episode_label": episode_label,
+        "pair_id": pair_id,
+        "series_id": series_id,
+        "below_floor_kept_for_series": below_floor_kept_for_series,
         "metrics_source": str(raw_item.get("metrics_source") or "").strip() or None,
         "registry_status": str(raw_item.get("registry_status") or "unknown").strip().lower(),
         "crawled_at": crawled_at_val or utc_now_iso(),
@@ -296,6 +324,7 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             request_id=request_id,
             crawl_id=crawl_id,
             crawled_at_default=crawled_at_default,
+            crawl_method=str(crawl_meta.get("method") or "").strip() or None,
             strict_identity=strict_identity,
         )
         if norm is not None:
@@ -357,6 +386,16 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         len(raw_items),
         fallback=(1 if schema_ver == CREATOR_SCHEMA_VERSION else count("target_count")),
     )
+    if any(it.get("render_order") is not None for it in valid_items):
+        valid_items.sort(
+            key=lambda it: (
+                1 if it.get("render_order") is None else 0,
+                int(it["render_order"]) if it.get("render_order") is not None else 0,
+            )
+        )
+
+    render_policy = payload.get("render_policy") if isinstance(payload.get("render_policy"), dict) else {}
+
     return {
         "schema_version": schema_ver,
         "source_format": "muse_v1",
@@ -366,6 +405,7 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         "drive_folder_id": drive_folder_id,
         "stop_reason": stop_reason,
         "crawl": crawl_meta,
+        "render_policy": render_policy,
         "reference_time": (crawled_at_default if strict_identity else crawl_meta.get("crawled_at")) or payload.get("measured_at"),
         "filters_hint": crawl_meta.get("filters") if isinstance(crawl_meta.get("filters"), dict) else {},
         "creators": [creator_meta],

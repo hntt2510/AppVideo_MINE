@@ -9057,6 +9057,7 @@ HTML_TEMPLATE = """
                 title="Xóa toàn bộ video chưa chạy của lượt này">🗑️</button>
             </div>
             <select v-model="creatorCrawler.query.sortBy" @change="creatorCrawler.query.page = 1; loadCreatorCrawlerVideos();" class="glass-input rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="render_order_asc">🔢 Thứ tự render (Mặc định)</option>
               <option value="likes_desc">❤️ Tim: Cao → Thấp</option>
               <option value="likes_asc">❤️ Tim: Thấp → Cao</option>
               <option value="recent_desc">🕒 Mới đăng nhất</option>
@@ -9121,10 +9122,13 @@ HTML_TEMPLATE = """
                 <div v-else class="font-bold line-clamp-2">{{ v.title || '(Thiếu tiêu đề)' }}</div>
                 <div class="text-[11px] opacity-80 truncate">👤 {{ v.creator_name || v.creator_id || 'Creator' }} • {{ v.platform || v.source_platform }}</div>
                 <div class="flex flex-wrap items-center gap-1 text-[10px]">
+                  <span v-if="v.render_order != null" class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono font-bold" :title="v.grid_index != null ? ('Lưới #' + v.grid_index) : 'Thứ tự render'">#{{ v.render_order }}</span>
                   <span v-if="v.target_profile_slug" class="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">📄 {{ apFindVaultProfile('reup', v.target_profile_slug)?.name || v.target_profile_slug }}</span>
+                  <span v-if="v.series_id || v.pair_id || v.episode_number != null || v.episode_label" class="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold" :title="v.series_id ? ('Series: ' + v.series_id) : (v.pair_id || '')">🎬 {{ v.episode_number != null ? ('Tập ' + v.episode_number) : (v.episode_label ? ('Phần ' + v.episode_label) : (v.series_id || v.pair_id)) }}</span>
+                  <span v-if="v.below_floor_kept_for_series" class="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 border border-purple-500/30 font-semibold" title="Video dưới sàn 10K nhưng được giữ lại để đủ mạch series">🔗 Giữ mạch Series</span>
                   <span class="px-1.5 py-0.5 rounded bg-slate-500/15 font-mono">{{ v.crawl_id || v.request_id || 'legacy' }}</span>
                   <span>{{ v.duration_seconds ? (v.duration_seconds + 's') : '--' }}</span>
-                  <span v-if="v.likes_display || v.likes_approx || v.likes" class="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 font-semibold">❤️ {{ v.likes_display || formatCreatorCount(v.likes_approx ?? v.likes) }}</span>
+                  <span v-if="v.likes_display || v.likes_approx != null || v.likes != null" class="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 font-semibold">❤️ {{ v.likes_display || formatCreatorCount(v.likes_approx ?? v.likes) }}</span>
                   <span v-if="v.filter_status && v.filter_status !== 'passed'" class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-semibold" :title="(v.exclusion_reasons || []).join(', ')">⚠️ Chưa đạt lọc</span>
                   <span class="px-1.5 py-0.5 rounded font-semibold"
                     :class="v.rights_status === 'approved_for_reup' ? 'bg-emerald-500/15 text-emerald-700' : (v.rights_status === 'rejected' ? 'bg-rose-500/15 text-rose-500' : 'bg-amber-500/15 text-amber-700')">
@@ -9728,7 +9732,7 @@ HTML_TEMPLATE = """
               filterStatus: 'all',
               rightsStatus: 'all',
               dedupStatus: 'new',
-              sortBy: 'likes_desc',
+              sortBy: 'render_order_asc',
               search: '',
               page: 1,
               pageSize: 24
@@ -13537,7 +13541,7 @@ HTML_TEMPLATE = """
               filter_status: q.filterStatus || 'all',
               rights_status: q.rightsStatus || 'all',
               dedup_status: q.dedupStatus || 'new',
-              sort_by: q.sortBy || 'likes_desc',
+              sort_by: q.sortBy || 'render_order_asc',
               search: q.search || '',
               page: String(q.page || 1),
               page_size: String(q.pageSize || 24)
@@ -13773,7 +13777,7 @@ HTML_TEMPLATE = """
           q.durationBucket = 'all';
           q.filterStatus = 'all';
           q.rightsStatus = 'all';
-          q.sortBy = 'likes_desc';
+          q.sortBy = 'render_order_asc';
           q.search = '';
           q.page = 1;
           this.loadCreatorCrawlerVideos();
@@ -20888,7 +20892,7 @@ def api_creator_reup_videos():
         rights_status=request.args.get("rights_status"),
         dedup_status=request.args.get("dedup_status"),
         search=request.args.get("search"),
-        sort_by=request.args.get("sort_by") or "likes_desc",
+        sort_by=request.args.get("sort_by") or "render_order_asc",
         page=page,
         page_size=page_size,
     )
