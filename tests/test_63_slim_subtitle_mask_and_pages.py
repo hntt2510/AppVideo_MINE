@@ -298,3 +298,38 @@ def test_clean_video_without_chinese_sub_skips_heuristic_and_mask(tmp_path, monk
     assert "tui" in g_prof["pronoun_policy"]
     assert "CẤM dịch word-by-word" in g_prof["forbidden_rules"]
 
+    # Verify pet_drama forbids inventing "Tập 1:" / "Phần 1:" on standalone clips
+    p_prof = reup_translation_profiles.get_profile("pet_drama")
+    assert "KHÔNG tự bịa 'Tập 1:'" in p_prof["title_hashtag_guide"]
+
+
+def test_detect_split_black_outro_handles_split_and_normal_videos(tmp_path):
+    import subprocess
+    ff = reup_pipeline.get_ffmpeg_exe()
+    split_src = tmp_path / "split_outro.mp4"
+    normal_src = tmp_path / "normal.mp4"
+
+    # 12s landscape video: first 6s bright everywhere, last 6s bright left + black right (Douyin outro style)
+    subprocess.run(
+        [
+            ff, "-y", "-f", "lavfi",
+            "-i", "color=c=#909090:s=640x360:d=12,format=rgb24",
+            "-vf", "drawbox=x=320:y=0:w=320:h=360:color=black@1.0:t=fill:enable='gte(t,6)'",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(split_src),
+        ],
+        check=True, capture_output=True,
+    )
+    box = subtitle_detector.detect_split_black_outro(str(split_src), duration_sec=12.0, ffmpeg_exe=ff)
+    assert box is not None
+    assert box["region"] == "split_outro"
+    assert box["x_percent"] >= 0.45
+    assert 5.0 <= box["start_sec"] <= 7.0
+
+    # Normal bright landscape video must return None
+    subprocess.run(
+        [ff, "-y", "-f", "lavfi", "-i", "color=c=#708090:s=640x360:d=11", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(normal_src)],
+        check=True, capture_output=True,
+    )
+    assert subtitle_detector.detect_split_black_outro(str(normal_src), duration_sec=11.0, ffmpeg_exe=ff) is None
+
+

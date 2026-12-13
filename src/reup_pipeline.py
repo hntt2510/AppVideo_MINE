@@ -3669,6 +3669,18 @@ def render_reup_video(
                 "width_percent": 0.94,
                 "height_percent": mask_height_percent,
             }]
+        # Auto-attach timed blur cover for Douyin split-screen black Chinese epilogue outro (landscape/square sources)
+        if src_w >= src_h and not any(str(b.get("region") or "") == "split_outro" for b in raw_boxes):
+            try:
+                from reup_studio import subtitle_detector as _sd_outro
+                _outro_box = _sd_outro.detect_split_black_outro(source_video, duration_sec=raw_vid_dur or duration_sec, ffmpeg_exe=ffmpeg_exe)
+                if _outro_box:
+                    spd = float(eff_speed or 1.0)
+                    _outro_box["start_sec"] = round(max(0.0, float(_outro_box["start_sec"]) / spd), 2)
+                    _outro_box["end_sec"] = round(float(_outro_box["end_sec"]) / spd + 1.0, 2)
+                    raw_boxes.append(_outro_box)
+            except Exception:
+                pass
         if not raw_boxes:
             mask_old_sub = False
     if mask_old_sub and cover_mode != "none":

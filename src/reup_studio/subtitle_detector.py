@@ -495,7 +495,7 @@ def _detect_with_opencv_heuristic(frames: List[Path], crop_bottom_ratio: float =
 def _detect_with_pillow_heuristic(frames: List[Path], crop_bottom_ratio: float = 0.45) -> Optional[Dict[str, Any]]:
     """Pure-Pillow fallback to locate horizontal high-contrast subtitle bands when OpenCV is absent."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageStat
     except Exception:
         return None
 
@@ -1679,4 +1679,88 @@ def qa_verify_and_refine_subtitle_mask(
         "mask_width_percent": float(top_box["width_percent"]) if top_box else None,
         "mask_height_percent": float(top_box["height_percent"]) if top_box else None,
         "qa_reason": "; ".join(dict.fromkeys(reasons)) or "qa_clean",
+    }
+
+
+def detect_split_black_outro(
+    video_path: str,
+    *,
+    duration_sec: float = 0.0,
+    ffmpeg_exe: str = "ffmpeg",
+    sample_tail_sec: int = 14,
+) -> Optional[Dict[str, Any]]:
+    """Detect Douyin split-screen outro (left pet/scene clip + right black panel with giant Chinese epilogue text).
+
+    Returns a timed normalized mask box covering the right black panel only during the outro window,
+    or ``None`` if no split-black outro is detected.
+    """
+    import tempfile
+    try:
+        from PIL import Image, ImageStat
+    except Exception:
+        return None
+
+    dur = float(duration_sec or 0.0)
+    if dur <= 0.0:
+        try:
+            r = subprocess.run(
+                [ffmpeg_exe.replace("ffmpeg", "ffprobe") if "ffmpeg" in ffmpeg_exe.lower() else "ffprobe",
+                 "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+                capture_output=True, text=True, timeout=10,
+            )
+            dur = float((r.stdout or "").strip() or 0.0)
+        except Exception:
+            dur = 0.0
+    if dur < 10.0:
+        return None
+
+    tail = max(4, min(int(sample_tail_sec), int(dur - 1)))
+    matched_times: List[float] = []
+    with tempfile.TemporaryDirectory() as tmpd:
+        for dt in range(tail, 0, -1):
+            t_pos = max(0.5, dur - dt)
+            frame_jpg = os.path.join(tmpd, f"tail_{dt}.jpg")
+            try:
+                subprocess.run(
+                    [ffmpeg_exe, "-y", "-nostdin", "-ss", f"{t_pos:.2f}", "-i", video_path, "-vframes", "1", "-q:v", "6", frame_jpg],
+                    capture_output=True, timeout=12,
+                )
+            except Exception:
+                continue
+            if not os.path.exists(frame_jpg):
+                continue
+            try:
+                with Image.open(frame_jpg) as im:
+                    gray = im.convert("L")
+                    w, h = gray.size
+                    if w < 64 or h < 64 or w < h:
+                        # Split-screen side-by-side outro is landscape/square; skip portrait frames cleanly
+                        return None
+                    # Compute mean luminance on mid-band left [5%..45%] vs right [55%..95%]
+                    y0, y1 = int(h * 0.15), int(h * 0.85)
+                    left_box = gray.crop((int(w * 0.05), y0, int(w * 0.45), y1))
+                    right_box = gray.crop((int(w * 0.55), y0, int(w * 0.95), y1))
+                    l_mean = float(ImageStat.Stat(left_box).mean[0])
+                    r_mean = float(ImageStat.Stat(right_box).mean[0])
+                    if r_mean < 30.0 and l_mean > 35.0:
+                        matched_times.append(t_pos)
+            except Exception:
+                continue
+
+    if len(matched_times) < 2:
+        return None
+    # Guard against isolated single dark cut or very long segments; keep contiguous outro near end
+    matched_times.sort()
+    split_start = matched_times[0]
+    if split_start < max(1.0, dur - float(tail) - 1.5):
+        return None
+    return {
+        "x_percent": 0.48,
+        "y_percent": 0.08,
+        "width_percent": 0.52,
+        "height_percent": 0.84,
+        "start_sec": round(max(0.0, split_start - 0.5), 2),
+        "end_sec": round(dur + 2.0, 2),
+        "region": "split_outro",
+        "confidence": 0.95,
     }

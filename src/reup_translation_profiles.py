@@ -297,7 +297,7 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
             ),
             "title_hashtag_guide": (
                 "Title & Caption BẮT BUỘC SẠCH 100% (cấm từ tục & từ nói luyến). "
-                "Nếu video thuộc series thì BẮT BUỘC đánh số tập ở đầu Caption + tóm tắt giật 1 dòng ('Tập 3: Bố giấu bí mật trong tủ, cả nhà này loạn thật rồi!') kèm #chomeo #phimai #drama #xuhuong."
+                "CHỈ ghi 'Tập X:' nếu tiêu đề/transcript gốc nêu rõ số tập (tuyệt đối KHÔNG tự bịa 'Tập 1:' hay 'Phần 1:' cho video lẻ). Mở thẳng bằng 1 dòng tóm tắt kịch tính ('Bố giấu bí mật trong tủ, cả nhà này loạn thật rồi!') kèm #chomeo #phimai #drama #xuhuong."
             ),
             "sample_dialogues": (
                 "[Mẫu 1 - Cao trào phát hiện bí mật]: 'Bánh Bao: Hắc Tử! Bố giấu cá khô trong tủ, tao ngửi thấy rồi!' | 'Hắc Tử: Thiếu gia bình tĩnh. Nhà này ai cũng có bí mật.' | 'Bạo Bạo: Tớ đào được cái hộp dưới sân nè... sao có mùi cá vậy?' | 'Hắc Tử: Đinh Công Mệnh... hộp đó không phải của bố đâu.'\n"
