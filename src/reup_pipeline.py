@@ -1702,6 +1702,58 @@ def _extract_chunk_contact_sheet(
     return None
 
 
+_HALLUCINATION_PHRASE_RULES: List[Tuple[re.Pattern, Tuple[str, ...], str]] = [
+    (
+        re.compile(r"đoạn\s+cuối\s+mới\s+là\s+đỉnh\s+của\s+chóp(?:\s*,?\s*đừng\s+tua)?[!.,;:\s]*", re.IGNORECASE),
+        ("最后", "结尾", "ending", "end"),
+        "not_opening",
+    ),
+    (
+        re.compile(r"(?:nhớ\s+|hãy\s+)?follow\s+để\s+xem\s+tập\s+sau[^.!?]*[.!?]?\s*", re.IGNORECASE),
+        ("关注", "follow", "下集", "next", "subscribe"),
+        "not_closing",
+    ),
+    (
+        re.compile(r"mới\s+vào\s+game\s+đã\s+bị\s+đồng\s+đội\s+bán\s+đứng[^.!?]*[.!?]?\s*", re.IGNORECASE),
+        ("队友", "坑", "出卖", "teammate", "betray"),
+        "not_opening",
+    ),
+]
+
+
+def _strip_mid_video_hallucinations(
+    segments: List[Dict],
+    *,
+    is_opening: bool = False,
+    is_closing: bool = False,
+) -> List[Dict]:
+    """Remove boilerplate hook/CTA/sample-story phrases injected mid-video when original_text does not support them."""
+    cleaned_out: List[Dict] = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        vi = str(seg.get("vi_text") or "").strip()
+        orig = str(seg.get("original_text") or "").lower()
+        if not vi:
+            continue
+        for pat, orig_guards, scope in _HALLUCINATION_PHRASE_RULES:
+            if scope == "not_opening" and is_opening:
+                continue
+            if scope == "not_closing" and is_closing:
+                continue
+            if any(g in orig for g in orig_guards):
+                continue
+            if pat.search(vi):
+                vi = pat.sub("", vi).strip(" ,;:-")
+        vi = re.sub(r"\s{2,}", " ", vi).strip()
+        if not vi or not re.search(r"[0-9A-Za-zÀ-ỹ]", vi):
+            continue
+        seg_copy = dict(seg)
+        seg_copy["vi_text"] = vi
+        cleaned_out.append(seg_copy)
+    return cleaned_out
+
+
 def extract_and_translate_segments(
     video_path: str,
     work_dir: str,
@@ -1897,6 +1949,10 @@ def extract_and_translate_segments(
         dur_ms: int,
         need_meta: bool,
         context_label: str = "",
+        *,
+        chunk_position: str = "full",
+        story_context: str = "",
+        prev_context: Optional[List[str]] = None,
     ) -> Optional[Dict]:
         """Local faster-whisper CPU ASR (~2s) + fast Gemini text-only JSON translation (~0.4s) fallback."""
         try:
@@ -1921,11 +1977,20 @@ def extract_and_translate_segments(
                     log_cb(f"🛟 [Whisper Fallback] {context_label or 'Audio'} tách được {len(asr_items)} câu thoại local, đang dịch nhanh qua Gemini Text...")
                 except Exception:
                     pass
+            chunk_guide = reup_tts_localizer.build_genz_reup_prompt_guidelines(
+                translation_mode,
+                chunk_position=chunk_position,
+            )
             meta_line = (
-                f"4. {meta_rules}\n"
+                f"4. {meta_rules} Kèm 'story_context' (1-2 câu tóm tắt bối cảnh/nhân vật/xưng hô).\n"
                 if need_meta
                 else "4. Đặt 'video_title', 'video_caption', 'hashtags' là chuỗi rỗng \"\".\n"
             )
+            fb_ctx = ""
+            if story_context:
+                fb_ctx += f"\nBối cảnh chung toàn video: {story_context}"
+            if prev_context:
+                fb_ctx += "\nCác câu ngay trước đó:\n- " + "\n- ".join(prev_context[-4:])
             speaker_instr = (
                 "Kèm thêm 'speaker' (tên nhân vật/người nói) và 'voice_role' (chọn 1 trong: narrator, male_main, male_cocky, female_main, female_warm, cute_child, villain) cho từng câu.\n"
                 if multi_voice_enabled
@@ -1933,13 +1998,13 @@ def extract_and_translate_segments(
             )
             speaker_schema = ', "speaker": "Hắc Tử", "voice_role": "male_main"' if multi_voice_enabled else ""
             txt_prompt = (
-                f"Bạn là biên tập viên Reup Video chuyên nghiệp. Chế độ dịch/viết lại: {mode_desc}{extra_note}\n\n"
-                f"{genz_guide}\n\n"
-                "Dưới đây là danh sách lời thoại đã tách mốc thời gian từ audio gốc (JSON). Hãy giữ nguyên id, start_ms, end_ms, original_text và dịch/bản địa hóa 'vi_text' sang tiếng Việt tự nhiên, ngắn gọn (tỉ lệ ~2.5-3 từ/giây khớp thời lượng để TTS đọc không bị trễ sang cảnh sau).\n"
+                f"Bạn là biên tập viên Reup Video chuyên nghiệp. Chế độ dịch/viết lại: {mode_desc}{extra_note}{fb_ctx}\n\n"
+                f"{chunk_guide}\n\n"
+                "Dưới đây là danh sách lời thoại đã tách mốc thời gian từ audio gốc (JSON). Hãy giữ nguyên id, start_ms, end_ms, original_text và dịch/bản địa hóa 'vi_text' sang tiếng Việt tự nhiên, đúng ngữ cảnh câu gốc, ngắn gọn (tỉ lệ ~2.5-3 từ/giây khớp thời lượng để TTS đọc không bị trễ sang cảnh sau).\n"
                 f"{speaker_instr}"
                 f"{meta_line}"
                 f"Input ASR JSON:\n{json.dumps(asr_items, ensure_ascii=False)}\n\n"
-                f'Trả về JSON chuẩn: {{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 2000, "original_text": "...", "vi_text": "..."{speaker_schema}}}]}}'
+                f'Trả về JSON chuẩn: {{"video_title": "...", "video_caption": "...", "hashtags": "...", "story_context": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 2000, "original_text": "...", "vi_text": "..."{speaker_schema}}}]}}'
             )
             return _call_gemini_json([txt_prompt], context_label=f"Text {context_label}".strip(), has_audio_part=False)
         except Exception:
@@ -2021,6 +2086,7 @@ def extract_and_translate_segments(
         meta_hashtags = ""
         meta_bgm_mood: List[str] = []
         meta_bgm_reason = ""
+        story_context = ""
         prev_tail: List[str] = []
 
         for c_idx in range(num_chunks):
@@ -2063,14 +2129,37 @@ def extract_and_translate_segments(
                 f"🧠 [AI Script] Đang xử lý phần {c_idx + 1}/{num_chunks} ({ch_dur_s:.0f}s audio)...",
             )
 
+            chunk_pos = "opening" if c_idx == 0 else ("closing" if c_idx == num_chunks - 1 else "middle")
+            ch_guide = reup_tts_localizer.build_genz_reup_prompt_guidelines(
+                translation_mode,
+                chunk_position=chunk_pos,
+            )
+
             ctx_hint = ""
+            if story_context:
+                ctx_hint += f"\nBối cảnh chung toàn video (giữ đồng nhất chủ đề/game, nhân vật & xưng hô): {story_context}"
             if prev_tail:
-                ctx_hint = "\nNgữ cảnh 2 câu ngay trước đó (giữ đồng nhất tên nhân vật & cách xưng hô):\n- " + "\n- ".join(prev_tail[-2:])
+                ctx_hint += "\nNgữ cảnh 4 câu ngay trước đó (nối tiếp liền mạch, không lặp lại hook/cụm sáo rỗng):\n- " + "\n- ".join(prev_tail[-4:])
+
+            sheet_bytes = _extract_chunk_contact_sheet(
+                ffmpeg_exe,
+                video_path,
+                ch_start_s,
+                ch_dur_s,
+                os.path.join(chunks_dir, f"grid_{c_idx:03d}.jpg"),
+            )
+            visual_note = (
+                "\nQuan sát thêm ảnh lưới khung hình 2x2 đính kèm để nắm chính xác bối cảnh trên màn hình "
+                "(ví dụ: đang thi trắc nghiệm đáp án A/B/C/D hay đang bấm phím QTE W/A/S/D/E...), tuyệt đối không suy diễn sai ngữ cảnh."
+                if sheet_bytes
+                else ""
+            )
 
             need_meta = (c_idx == 0)
             meta_step = "5." if multi_voice_enabled else "4."
             bgm_rule = (
-                " Kèm 'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, tension, horror, epic, lofi, curious, gentle, sad, phonk) và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung."
+                " Kèm 'story_context' (1-2 câu tiếng Việt tóm tắt bối cảnh/trò chơi/tình huống thật và xưng hô thống nhất), "
+                "'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, tension, horror, epic, lofi, curious, gentle, sad, phonk) và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung."
                 if need_meta
                 else ""
             )
@@ -2079,33 +2168,26 @@ def extract_and_translate_segments(
                 if need_meta
                 else f"{meta_step} Đặt 'video_title', 'video_caption', 'hashtags' là chuỗi rỗng \"\".\n"
             )
+            story_schema = '"story_context": "...", "bgm_mood": ["funny", "tension"], "bgm_reason": "...", ' if need_meta else ""
             ch_prompt = (
-                f"Bạn là biên tập viên Reup Video chuyên nghiệp. Đây là PHẦN {c_idx + 1}/{num_chunks} của video, độ dài ĐÚNG {ch_dur_s:.1f} giây (0ms đến {ch_dur_ms}ms).\n"
-                f"Chế độ dịch/viết lại: {mode_desc}{extra_note}{ctx_hint}\n\n"
-                f"{genz_guide}\n\n"
+                f"Bạn là biên tập viên Reup Video chuyên nghiệp. Đây là PHẦN {c_idx + 1}/{num_chunks} ({chunk_pos}) của video, độ dài ĐÚNG {ch_dur_s:.1f} giây (0ms đến {ch_dur_ms}ms).\n"
+                f"Chế độ dịch/viết lại: {mode_desc}{extra_note}{ctx_hint}{visual_note}\n\n"
+                f"{ch_guide}\n\n"
                 "NHIỆM VỤ BẮT BUỘC:\n"
-                "1. Nghe KỸ TỪNG GIÂY đoạn audio đính kèm và bóc tách + dịch ĐẦY ĐỦ 100% MỌI LỜI THOẠI sang tiếng Việt đúng Tone đã chọn. TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt hay bỏ sót bất kỳ câu thoại nào.\n"
+                "1. Nghe KỸ TỪNG GIÂY đoạn audio đính kèm và bóc tách + dịch ĐẦY ĐỦ 100% MỌI LỜI THOẠI sang tiếng Việt đúng Ngữ cảnh & Tone đã chọn. TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt, bỏ sót hoặc bịa câu ngoài nội dung gốc.\n"
                 f"2. Mọi start_ms và end_ms PHẢI là thời gian CỤC BỘ trong đoạn {ch_dur_s:.1f} giây này (0 <= start_ms < end_ms <= {ch_dur_ms}), bám sát thời điểm người nói cất lời. Không được vượt quá {ch_dur_ms}.\n"
                 f"3. Với mỗi câu thoại, điền 'original_text' (nguyên văn tiếng gốc) và 'vi_text'. {pacing_rule}\n"
                 f"{speaker_prompt_rule}"
                 f"{meta_instr}"
                 "Trả về JSON chuẩn:\n"
-                f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "bgm_mood": ["funny", "tension"], "bgm_reason": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 2800, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
+                f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", {story_schema}"segments": [{{"id": 1, "start_ms": 0, "end_ms": 2800, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
             )
             with open(ch_mp3, "rb") as f:
                 ch_bytes = f.read()
 
             req_parts_ch: List[Any] = [ch_prompt, types.Part.from_bytes(data=ch_bytes, mime_type="audio/mp3")]
-            if multi_voice_enabled:
-                sheet_bytes = _extract_chunk_contact_sheet(
-                    ffmpeg_exe,
-                    video_path,
-                    ch_start_s,
-                    ch_dur_s,
-                    os.path.join(chunks_dir, f"grid_{c_idx:03d}.jpg"),
-                )
-                if sheet_bytes:
-                    req_parts_ch.append(types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"))
+            if sheet_bytes:
+                req_parts_ch.append(types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"))
 
             try:
                 parsed_ch = _call_gemini_json(
@@ -2115,7 +2197,13 @@ def extract_and_translate_segments(
                 )
             except Exception:
                 fb_ch = _fallback_whisper_plus_gemini_text(
-                    ch_mp3, ch_dur_ms, need_meta=need_meta, context_label=f"Phần {c_idx + 1}/{num_chunks}"
+                    ch_mp3,
+                    ch_dur_ms,
+                    need_meta=need_meta,
+                    context_label=f"Phần {c_idx + 1}/{num_chunks}",
+                    chunk_position=chunk_pos,
+                    story_context=story_context,
+                    prev_context=prev_tail,
                 )
                 if fb_ch is None:
                     raise
@@ -2124,6 +2212,7 @@ def extract_and_translate_segments(
                 meta_title = str(parsed_ch.get("video_title") or "").strip()
                 meta_caption = str(parsed_ch.get("video_caption") or "").strip()
                 meta_hashtags = str(parsed_ch.get("hashtags") or "").strip()
+                story_context = str(parsed_ch.get("story_context") or "").strip()
                 raw_bm = parsed_ch.get("bgm_mood")
                 if isinstance(raw_bm, list):
                     meta_bgm_mood = [str(x).strip() for x in raw_bm if str(x).strip()]
@@ -2144,10 +2233,24 @@ def extract_and_translate_segments(
                 except Exception:
                     ch_segs = []
 
+            ch_segs = _strip_mid_video_hallucinations(
+                ch_segs,
+                is_opening=(c_idx == 0),
+                is_closing=(c_idx == num_chunks - 1),
+            )
+
             for seg in ch_segs:
                 merged_segments.append(seg)
                 sp_prefix = f"[{seg['speaker']}] " if seg.get("speaker") else ""
-                prev_tail.append(f"{sp_prefix}{seg['vi_text']}")
+                orig_short = str(seg.get("original_text") or "").strip()[:80]
+                if orig_short:
+                    prev_tail.append(f"{sp_prefix}{orig_short} -> {seg['vi_text']}")
+                else:
+                    prev_tail.append(f"{sp_prefix}{seg['vi_text']}")
+            if not story_context and ch_segs:
+                sample_ctx = "; ".join(str(s.get("vi_text") or "") for s in ch_segs[:3])[:180]
+                if sample_ctx:
+                    story_context = sample_ctx
 
         if merged_segments:
             merged_segments.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
@@ -2160,6 +2263,7 @@ def extract_and_translate_segments(
                 "video_title": meta_title,
                 "video_caption": meta_caption,
                 "hashtags": meta_hashtags,
+                "story_context": story_context,
                 "bgm_mood": meta_bgm_mood,
                 "bgm_reason": meta_bgm_reason,
                 "segments": merged_segments,
@@ -2170,12 +2274,28 @@ def extract_and_translate_segments(
     max_total_ms = int(round(audio_dur_sec * 1000)) if audio_dur_sec > 0 else 600000
 
     meta_step_full = "5." if multi_voice_enabled else "4."
+    full_sheet_bytes = (
+        _extract_chunk_contact_sheet(
+            ffmpeg_exe,
+            video_path,
+            0.0,
+            max(2.0, audio_dur_sec),
+            os.path.join(work_dir, "vision_grid_full.jpg"),
+        )
+        if has_audio
+        else None
+    )
+    full_visual_note = (
+        "\nQuan sát thêm ảnh lưới khung hình 2x2 đính kèm để nắm chính xác bối cảnh thật trên màn hình, không suy diễn sai ngữ cảnh."
+        if full_sheet_bytes
+        else ""
+    )
     prompt = (
         f"Bạn là biên tập viên Reup Video chuyên nghiệp. Tổng thời lượng video: {dur_hint} (0ms đến {max_total_ms}ms).\n"
-        f"Chế độ dịch/viết lại: {mode_desc}{extra_note}\n\n"
+        f"Chế độ dịch/viết lại: {mode_desc}{extra_note}{full_visual_note}\n\n"
         f"{genz_guide}\n\n"
         "NHIỆM VỤ BẮT BUỘC:\n"
-        "1. Nghe toàn bộ lời thoại (hoặc quan sát các khung hình nếu không có thoại) trong file đính kèm và viết lại ĐẦY ĐỦ 100% MỌI CÂU THOẠI đúng Tone đã chọn. TUYỆT ĐỐI KHÔNG bỏ sót hoặc chỉ tóm tắt vài đoạn.\n"
+        "1. Nghe toàn bộ lời thoại (hoặc quan sát các khung hình nếu không có thoại) trong file đính kèm và viết lại ĐẦY ĐỦ 100% MỌI CÂU THOẠI đúng Ngữ cảnh & Tone đã chọn. TUYỆT ĐỐI KHÔNG bỏ sót hoặc chỉ tóm tắt vài đoạn.\n"
         f"2. Mọi start_ms và end_ms PHẢI nằm trong khoảng [0, {max_total_ms}] khớp đúng thời điểm người nói cất lời.\n"
         f"3. Với mỗi đoạn, điền 'original_text' (ngôn ngữ gốc hoặc mô tả cảnh ngắn) và 'vi_text'. {pacing_rule}\n"
         f"{speaker_prompt_rule}"
@@ -2188,16 +2308,8 @@ def extract_and_translate_segments(
     if has_audio:
         with open(audio_mp3, "rb") as f:
             parts.append(types.Part.from_bytes(data=f.read(), mime_type="audio/mp3"))
-        if multi_voice_enabled:
-            sheet_bytes = _extract_chunk_contact_sheet(
-                ffmpeg_exe,
-                video_path,
-                0.0,
-                max(2.0, audio_dur_sec),
-                os.path.join(work_dir, "vision_grid_full.jpg"),
-            )
-            if sheet_bytes:
-                parts.append(types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"))
+        if full_sheet_bytes:
+            parts.append(types.Part.from_bytes(data=full_sheet_bytes, mime_type="image/jpeg"))
     else:
         # Fallback trích 6 frame đại diện khi video câm (scale <= 960px để không timeout trên 4K)
         frames_dir = os.path.join(work_dir, "vision_frames")
@@ -2445,7 +2557,18 @@ def synthesize_reup_tts(
             except OSError:
                 pass
         t0 = time.monotonic()
-        tts_mod.text_to_speech(text=text, output_path=mp3_out, voice=seg_voice, rate=rate)
+        spoken_text = reup_tts_localizer.prepare_text_for_tts_engine(
+            text,
+            voice=seg_voice,
+            translation_mode=translation_mode,
+        )
+        tts_mod.text_to_speech(
+            text=spoken_text,
+            output_path=mp3_out,
+            voice=seg_voice,
+            rate=rate,
+            expand_single_char_teencode=False,
+        )
         return idx, seg, text, mp3_out, wav_out, max(0.0, time.monotonic() - t0), seg_voice
 
     def _emit_tts_log(done_cnt: int, total: int, seg_idx: int, seg: Dict, text: str, elapsed: float, seg_voice: str) -> None:

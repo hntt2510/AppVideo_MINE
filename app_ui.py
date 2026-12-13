@@ -1333,6 +1333,37 @@ HTML_TEMPLATE = """
                 {{ flt.lbl }}
               </button>
             </div>
+            <div class="shrink-0 space-y-1.5 text-[11px]">
+              <div class="grid grid-cols-2 gap-1.5">
+                <select v-model="reupJobProfileFilter" class="glass-input rounded-lg px-2 py-1 text-[11px] truncate" title="Lọc theo Page / Profile">
+                  <option value="all">👤 Tất cả Page ({{ (reupJobs || []).length }})</option>
+                  <option v-for="pf in reupJobAvailableProfiles" :key="pf.slug" :value="pf.slug">{{ pf.label }} ({{ pf.count }})</option>
+                </select>
+                <select v-model="reupJobDateFilter" class="glass-input rounded-lg px-2 py-1 text-[11px]" title="Lọc theo ngày tạo Job">
+                  <option value="all">📅 Tất cả ngày</option>
+                  <option value="today">📅 Hôm nay</option>
+                  <option value="yesterday">📅 Hôm qua</option>
+                  <option value="7d">📅 7 ngày gần đây</option>
+                  <option value="custom">🗓️ Chọn ngày cụ thể...</option>
+                </select>
+              </div>
+              <div v-if="reupJobDateFilter === 'custom'" class="flex items-center gap-1.5">
+                <input type="date" v-model="reupJobCustomDate" class="flex-1 glass-input rounded-lg px-2 py-1 text-[11px]">
+              </div>
+              <div class="flex items-center gap-1.5">
+                <select v-model="reupJobDriveFilter" class="glass-input rounded-lg px-2 py-1 text-[11px] max-w-[130px]" title="Lọc theo trạng thái Google Drive">
+                  <option value="all">☁️ Drive: Tất cả</option>
+                  <option value="not_uploaded">💾 Chưa lên Drive</option>
+                  <option value="uploaded">☁️ Đã lên Drive</option>
+                  <option value="failed">⚠️ Lỗi Drive</option>
+                </select>
+                <input type="text" v-model.trim="reupJobSearch" placeholder="🔍 Tìm tiêu đề / link..."
+                  class="flex-1 min-w-0 glass-input rounded-lg px-2 py-1 text-[11px]">
+                <button v-if="hasActiveReupJobFilters" type="button" @click="resetReupJobFilters()"
+                  class="px-2 py-1 rounded-lg border border-slate-500/35 hover:border-rose-400/60 text-rose-300 font-semibold cursor-pointer shrink-0"
+                  title="Xóa toàn bộ bộ lọc">✕</button>
+              </div>
+            </div>
             <div v-if="filteredReupJobs.length > 0 || selectedReupJobsCount > 0"
               class="shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-slate-500/25 bg-black/15 text-[11px]">
               <button type="button" @click="toggleSelectAllFilteredReupJobs()"
@@ -1386,7 +1417,10 @@ HTML_TEMPLATE = """
                   </div>
                 </div>
                 <div class="text-xs font-bold mt-1.5 truncate">{{ j.title || j.source_url }}</div>
-                <div class="text-[11px] opacity-75 mt-0.5 truncate">{{ j.message }}</div>
+                <div class="flex items-center justify-between gap-2 text-[11px] opacity-75 mt-0.5">
+                  <span class="truncate">{{ j.message }}</span>
+                  <span v-if="j.created_at || j.updated_at" class="text-[10px] opacity-80 font-mono shrink-0">🕒 {{ formatReupJobDate(j.created_at || j.updated_at) }}</span>
+                </div>
                 <div class="datta-progress-track mt-2"><div class="datta-progress-teal" :style="{ width: (j.progress || 0) + '%' }"></div></div>
               </div>
             </div>
@@ -9490,6 +9524,11 @@ HTML_TEMPLATE = """
           selectedReupJobIds: [],
           reupBulkBusy: false,
           reupJobStatusFilter: 'all',
+          reupJobProfileFilter: 'all',
+          reupJobDateFilter: 'all',
+          reupJobCustomDate: '',
+          reupJobDriveFilter: 'all',
+          reupJobSearch: '',
           reupPollTimer: null,
           reupSegmentsDirty: false,
           reupPreviewBust: Date.now(),
@@ -10019,14 +10058,98 @@ HTML_TEMPLATE = """
         }
       },
       computed: {
+        reupJobAvailableProfiles() {
+          const jobs = Array.isArray(this.reupJobs) ? this.reupJobs : [];
+          const counts = {};
+          const labels = {};
+          for (const j of jobs) {
+            const slug = String(j.profile_slug || 'default').trim() || 'default';
+            counts[slug] = (counts[slug] || 0) + 1;
+            if (!labels[slug]) {
+              const vp = typeof this.apFindVaultProfile === 'function' ? this.apFindVaultProfile('reup', slug) : null;
+              labels[slug] = (vp && vp.name) || j.profile_name || (slug === 'default' ? 'Mặc định' : slug);
+            }
+          }
+          return Object.keys(counts)
+            .map(slug => ({ slug, label: labels[slug] || slug, count: counts[slug] }))
+            .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+        },
+        hasActiveReupJobFilters() {
+          return (
+            String(this.reupJobStatusFilter || 'all') !== 'all' ||
+            String(this.reupJobProfileFilter || 'all') !== 'all' ||
+            String(this.reupJobDateFilter || 'all') !== 'all' ||
+            String(this.reupJobDriveFilter || 'all') !== 'all' ||
+            String(this.reupJobSearch || '').trim().length > 0
+          );
+        },
         filteredReupJobs() {
           const jobs = Array.isArray(this.reupJobs) ? this.reupJobs : [];
           const f = String(this.reupJobStatusFilter || 'all').toLowerCase();
-          if (f === 'all') return jobs;
-          if (f === 'running') {
-            return jobs.filter(j => ['queued', 'preparing', 'rendering'].includes(String(j.status || '').toLowerCase()));
-          }
-          return jobs.filter(j => String(j.status || '').toLowerCase() === f);
+          const pf = String(this.reupJobProfileFilter || 'all').trim();
+          const df = String(this.reupJobDateFilter || 'all').toLowerCase();
+          const customDate = String(this.reupJobCustomDate || '').trim();
+          const drv = String(this.reupJobDriveFilter || 'all').toLowerCase();
+          const q = String(this.reupJobSearch || '').trim().toLowerCase();
+
+          const toLocalYmd = (dt) => {
+            const y = dt.getFullYear();
+            const m = String(dt.getMonth() + 1).padStart(2, '0');
+            const d = String(dt.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+          };
+          const now = new Date();
+          const todayStr = toLocalYmd(now);
+          const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+          const yesterdayStr = toLocalYmd(yest);
+          const cutoff7d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6).getTime();
+
+          return jobs.filter(j => {
+            const st = String(j.status || '').toLowerCase();
+            if (f === 'running') {
+              if (!['queued', 'preparing', 'rendering'].includes(st)) return false;
+            } else if (f !== 'all' && st !== f) {
+              return false;
+            }
+
+            if (pf !== 'all') {
+              const jSlug = String(j.profile_slug || 'default').trim() || 'default';
+              if (jSlug !== pf) return false;
+            }
+
+            if (df !== 'all') {
+              const rawTs = j.created_at || j.updated_at || '';
+              const dt = rawTs ? new Date(rawTs) : null;
+              if (!dt || Number.isNaN(dt.getTime())) return false;
+              const ymd = toLocalYmd(dt);
+              if (df === 'today' && ymd !== todayStr) return false;
+              if (df === 'yesterday' && ymd !== yesterdayStr) return false;
+              if (df === '7d' && dt.getTime() < cutoff7d) return false;
+              if (df === 'custom' && customDate && ymd !== customDate) return false;
+            }
+
+            if (drv !== 'all') {
+              const hasUrl = Boolean(j.drive_url && String(j.drive_url).trim());
+              const drvSt = String(j.drive_status || '').toLowerCase();
+              if (drv === 'uploaded' && !hasUrl) return false;
+              if (drv === 'not_uploaded' && hasUrl) return false;
+              if (drv === 'failed' && drvSt !== 'failed') return false;
+            }
+
+            if (q) {
+              const hay = [
+                j.title,
+                j.source_url,
+                j.profile_name,
+                j.profile_slug,
+                j.creator_name,
+                j.job_id
+              ].map(x => String(x || '').toLowerCase()).join(' ');
+              if (!hay.includes(q)) return false;
+            }
+
+            return true;
+          });
         },
         reupActiveQueuedCount() {
           return (this.reupJobs || []).filter(j => ['queued', 'preparing', 'rendering'].includes(String(j.status || '').toLowerCase())).length;
@@ -15980,6 +16103,28 @@ HTML_TEMPLATE = """
             }
           } catch (e) {
             this.notify('❌ Lỗi tạo Job Reup: ' + (e.message || e), 'error');
+          }
+        },
+        resetReupJobFilters() {
+          this.reupJobStatusFilter = 'all';
+          this.reupJobProfileFilter = 'all';
+          this.reupJobDateFilter = 'all';
+          this.reupJobCustomDate = '';
+          this.reupJobDriveFilter = 'all';
+          this.reupJobSearch = '';
+        },
+        formatReupJobDate(isoStr) {
+          if (!isoStr) return '';
+          try {
+            const dt = new Date(isoStr);
+            if (Number.isNaN(dt.getTime())) return '';
+            const dd = String(dt.getDate()).padStart(2, '0');
+            const mm = String(dt.getMonth() + 1).padStart(2, '0');
+            const hh = String(dt.getHours()).padStart(2, '0');
+            const mi = String(dt.getMinutes()).padStart(2, '0');
+            return `${dd}/${mm} ${hh}:${mi}`;
+          } catch (e) {
+            return '';
           }
         },
         toggleSelectAllFilteredReupJobs() {

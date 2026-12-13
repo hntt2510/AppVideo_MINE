@@ -69,7 +69,7 @@ import unicodedata
 DEFAULT_VOICE, DEFAULT_RATE = get_configured_voice_and_rate()
 
 
-def clean_for_tts(text: str) -> str:
+def clean_for_tts(text: str, *, expand_single_char_teencode: bool = True) -> str:
     """Loại bỏ URL, emoji, ký tự đặc biệt/rác và chuẩn hóa teencode/viết tắt sang tiếng Việt đọc tự nhiên."""
     cleaned = str(text or "")
     # Xóa URL để TTS không đọc từng chữ cái đường dẫn
@@ -104,17 +104,12 @@ def clean_for_tts(text: str) -> str:
     # Chuẩn hóa từ viết tắt & tiếng lóng phổ biến trên Threads
     word_replacements = {
         "ko": "không",
-        "k": "không",
         "kh": "không",
         "hk": "không",
         "đc": "được",
         "dc": "được",
-        "t": "tao",
-        "m": "mày",
         "đh": "đại học",
         "zậy": "vậy",
-        "z": "vậy",
-        "r": "rồi",
         "cx": "cũng",
         "vs": "với",
         "mn": "mọi người",
@@ -128,7 +123,6 @@ def clean_for_tts(text: str) -> str:
         "đg": "đang",
         "trc": "trước",
         "ms": "mới",
-        "j": "gì",
         "hqua": "hôm qua",
         "hnay": "hôm nay",
         "đt": "điện thoại",
@@ -151,6 +145,28 @@ def clean_for_tts(text: str) -> str:
     }
     for k, v in word_replacements.items():
         cleaned = re.sub(rf"(?<!\w){re.escape(k)}(?!\w)", v, cleaned, flags=re.IGNORECASE)
+
+    # Viết tắt 1 ký tự CHỈ mở rộng khi chữ thường và KHÔNG nằm sau từ khóa đáp án/phím/phân loại
+    if expand_single_char_teencode:
+        single_char_replacements = {
+            "k": "không",
+            "t": "tao",
+            "m": "mày",
+            "z": "vậy",
+            "r": "rồi",
+            "j": "gì",
+        }
+        _ctx_skip = re.compile(
+            r"(?:phím|nút|bấm|ấn|gõ|nhấn|chọn|chốt|đáp\s+án|hạng|loại|cấp|bậc|vitamin|cỡ|size|chữ|nhóm)"
+            r"(?:\s+[A-Za-z0-9]\s*(?:[,/;:\-–]|và|hay|hoặc))*\s+$",
+            flags=re.IGNORECASE,
+        )
+        for k, v in single_char_replacements.items():
+            pat = re.compile(rf"(?<!\w){re.escape(k)}(?!\w)")
+            cleaned = pat.sub(
+                lambda m: m.group(0) if _ctx_skip.search(cleaned[:m.start()]) else v,
+                cleaned,
+            )
 
     replacements = {
         "cotton 100%": "vải sợi bông một trăm phần trăm",
@@ -824,7 +840,8 @@ def text_to_speech(text: str, output_path: str,
                    pitch: str = "+0Hz",
                    style: str = "",
                    extra_filter: Optional[str] = None,
-                   max_retries: int = 2) -> str:
+                   max_retries: int = 2,
+                   expand_single_char_teencode: bool = True) -> str:
     """
     Quy trình chuyển văn bản thành tiếng Việt đa tầng tự động phục hồi:
     - Tự động tạo nhịp im lặng 1.6s cho câu chỉ có emoji/ký hiệu (VD: 😭😭😭)
@@ -832,7 +849,7 @@ def text_to_speech(text: str, output_path: str,
     - Chuỗi dự phòng: CapCut TTS <-> VieNeu-TTS <-> Edge-TTS
     """
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    cleaned = clean_for_tts(text)
+    cleaned = clean_for_tts(text, expand_single_char_teencode=expand_single_char_teencode)
 
     if not _has_speakable_text(cleaned):
         print(f"  🤫 [TTS SILENCE]: Đoạn không có lời thoại ({(text or '')[:20]!r}) → tạo nhịp phản ứng 1.6s.")

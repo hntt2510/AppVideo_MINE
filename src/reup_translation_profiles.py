@@ -393,8 +393,8 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
             ),
             "rhythm_rules": (
                 "- Câu siêu gọn 4–11 từ, dứt khoát theo nhịp meme: setup 1 nhịp -> tung punchline ngay ('Mượt ghê... mượt xuống thẳng hố!', 'Thôi xong, còn đúng cái nịt!').\n"
-                "- Dịch thoát ý 100%: biến lời tự sự dài dòng tiếng Trung thành câu cảm thán/cà khịa đời thường của game thủ Việt.\n"
-                "- Dùng phép so sánh lầy lội & tương phản ('nhân phẩm âm vô cực', 'ảo ma Canada', 'độ khó cỡ đi thi đại học', 'não cá vàng xử lý cực gắt').\n"
+                "- Dịch thoát ý theo ĐÚNG BỐI CẢNH thật của màn chơi (thi cử, giải đố, nhập vai, né quái, QTE...): biến lời gốc thành câu cảm thán/cà khịa đời thường, giữ đúng mảng miếng chơi chữ/thơ chế/đáp án.\n"
+                "- Dùng phép so sánh lầy lội & tương phản ('nhân phẩm âm vô cực', 'ảo ma Canada', 'não cá vàng xử lý cực gắt').\n"
                 "- Chừa khoảng lặng ngắn ở pha ngã/nổ/combat căng để âm thanh game tự tạo tiếng cười."
             ),
             "pronoun_policy": (
@@ -409,7 +409,8 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
             "forbidden_rules": (
                 "- CẤM dịch word-by-word kiểu văn viết ('quyết tâm của tôi', 'không ngăn được tôi', 'hãy cùng xem tôi biểu diễn').\n"
                 "- CẤM bịa diễn biến, kết quả trận, tên game hoặc nhân vật ngoài transcript gốc.\n"
-                "- CẤM copy nguyên xi câu hook mẫu ('Đoạn cuối mới là đỉnh của chóp...') gắn đại vào đầu video.\n"
+                "- CẤM copy nguyên câu/cốt truyện từ các mẫu minh họa bên dưới (ví dụ cấm bịa 'đồng đội bán đứng', 'cá mập' sang game thi cử/giải đố).\n"
+                "- CẤM nhét câu sáo rỗng ('Đoạn cuối mới là đỉnh của chóp...', 'Follow để xem tập sau') nếu transcript gốc không nói.\n"
                 "- KHÔNG nói đè hết toàn bộ âm thanh game ở các pha gay cấn."
             ),
             "title_hashtag_guide": (
@@ -417,10 +418,10 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "(ví dụ: 'Gáy cho cố vô rồi nhận cái kết còn đúng cái nịt anh em ạ!' kèm #game #gamehai #gamethu #xuhuong)."
             ),
             "sample_dialogues": (
-                "[Mẫu 1 - Bơi/đua né quái]: 'Mấy con cá mập này tuổi gì cản được tui? Lên đồ bơi lẹ không nó đớp mất quần! Ối giồi ôi nó dí tới nơi rồi, chạy bán sống bán chết luôn! Hú hồn, mém nữa thành đồ ăn trưa cho cá.'\n"
-                "[Mẫu 2 - Xây nhà/parkour fail]: 'Bảo xây cái tháp cho uy tín mà nhìn y chang đống củi. Lệch qua trái xíu... á đù sập luôn cả giàn giáo! Pha này tự hủy hết nước chấm luôn rồi mấy ông ơi.'\n"
-                "[Mẫu 3 - Chọn đường quay xe]: 'Trai đi trái, gái đi phải... ủa tui không thuộc phe nào hết thì chạy thẳng luôn cho nó máu! Ủa sao mới bước một bước đã đăng xuất rồi? Nhân phẩm âm vô cực thiệt chớ.'\n"
-                "[Mẫu 4 - Bóp đồng đội]: 'Mới nhảy dù xuống chưa kịp nhặt súng đã bị đồng đội bán đứng. Chạy lẹ đi ông nội ơi! Ủa quay lại solo luôn hả? Rồi xong, hai đứa dắt tay nhau ra sảnh chờ uống trà đá.'"
+                "[CHỈ HỌC NHỊP CÀ KHỊA — CẤM COPY CỐT TRUYỆN]\n"
+                "[Mẫu 1 - Bơi/đua né quái]: 'Mấy con cá mập này tuổi gì cản được tui? Lên đồ bơi lẹ không nó đớp mất quần! Ối giồi ôi nó dí tới nơi rồi, chạy bán sống bán chết luôn!'\n"
+                "[Mẫu 2 - Xây nhà/parkour fail]: 'Bảo xây cái tháp cho uy tín mà nhìn y chang đống củi. Lệch qua trái xíu... á đù sập luôn cả giàn giáo!'\n"
+                "[Mẫu 3 - Thi cử/giải đố QTE]: 'Ủa thầy tới hả? Không phải, may quá bấm vội đáp án A cái đã! Tác giả bài này là ai ta, chắc Đỗ Phủ chứ gì... ủa khoan mẹ ơi đừng nhắn tin lúc này!' "
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -730,10 +731,19 @@ def get_profile(translation_mode: str = "genz_viet", path: Optional[str | Path] 
     return profiles.get("genz_viet") or next(iter(profiles.values()))
 
 
-def build_prompt_block(translation_mode: str = "genz_viet", path: Optional[str | Path] = None) -> str:
-    """Build detailed per-tone / per-niche LLM Transcreation guidelines + few-shot samples from JSON."""
+def build_prompt_block(
+    translation_mode: str = "genz_viet",
+    path: Optional[str | Path] = None,
+    *,
+    chunk_position: str = "full",
+) -> str:
+    """Build detailed per-tone / per-niche LLM Transcreation guidelines + chunk-aware anti-hallucination rules."""
     raw_mode = (translation_mode or "genz_viet").strip().lower()
     prof = get_profile(raw_mode, path=path)
+    pos = str(chunk_position or "full").strip().lower()
+    if pos not in ("full", "opening", "middle", "closing"):
+        pos = "full"
+
     header = (
         "TƯ DUY TRANSCREATION & LỒNG TIẾNG GEN Z VIỆT NAM (BẮT BUỘC TUÂN THỦ):"
         if prof.get("id") == "genz_viet"
@@ -748,8 +758,20 @@ def build_prompt_block(translation_mode: str = "genz_viet", path: Optional[str |
         header,
         f"- VAI TRÒ & GIỌNG TỔNG THỂ: {prof.get('persona', '')}",
     ]
-    if str(prof.get("hook_templates") or "").strip():
+    if pos in ("full", "opening") and str(prof.get("hook_templates") or "").strip():
         parts.append(f"- MẪU HOOK 3 GIÂY ĐẦU:\n{prof['hook_templates']}")
+    elif pos == "middle":
+        parts.append(
+            "- VỊ TRÍ ĐOẠN (GIỮA VIDEO — BẮT BUỘC):\n"
+            "Đây là phần nối tiếp ở giữa video. TUYỆT ĐỐI CẤM tạo hook mở đầu, CẤM chèn câu 'Đoạn cuối mới là đỉnh của chóp', "
+            "CẤM chèn lời kêu gọi 'follow / đăng ký / xem tập sau'. Nối thẳng diễn biến từ ngữ cảnh ngay trước đó."
+        )
+    elif pos == "closing":
+        parts.append(
+            "- VỊ TRÍ ĐOẠN (CUỐI VIDEO):\n"
+            "Đây là phần kết nối tiếp mạch truyện. KHÔNG tạo hook mở đầu; chốt đúng kết quả thật của video, tự nhiên và dứt khoát."
+        )
+
     parts.append(f"- NHỊP THOẠI & CẤU TRÚC:\n{prof.get('rhythm_rules', '')}{literal_extra}")
     if str(prof.get("pronoun_policy") or "").strip():
         parts.append(f"- XƯNG HÔ CỐ ĐỊNH (KHÔNG TỰ ĐỔI): {prof['pronoun_policy']}")
@@ -757,7 +779,16 @@ def build_prompt_block(translation_mode: str = "genz_viet", path: Optional[str |
     if str(prof.get("forbidden_rules") or "").strip():
         parts.append(f"- ĐIỀU CẤM TUYỆT ĐỐI:\n{prof['forbidden_rules']}")
     if str(prof.get("sample_dialogues") or "").strip():
-        parts.append(f"- BỘ VĂN MẪU THAM KHẢO (Bắt đúng giọng, không copy y nguyên):\n{prof['sample_dialogues']}")
+        parts.append(
+            "- BỘ VĂN MẪU THAM KHẢO (CHỈ học nhịp và sắc thái; TUYỆT ĐỐI KHÔNG copy câu hay cốt truyện mẫu sang ngữ cảnh khác):\n"
+            f"{prof['sample_dialogues']}"
+        )
+    parts.append(
+        "- QUY TẮC DỊCH THEO NGỮ CẢNH & CHỐNG BỊA (BẮT BUỘC):\n"
+        "  1. Hiểu trọn bối cảnh thật từ âm thanh + ảnh khung hình đính kèm + tóm tắt bối cảnh chung trước khi dịch; không bịa chi tiết ngoài video.\n"
+        "  2. Phân biệt rõ chữ cái, ký hiệu & thuật ngữ theo ngữ cảnh: đáp án trắc nghiệm (A/B/C/D), phím bấm game (W/A/S/D/E), hạng (S/A/B/C), thơ chế, tên nhân vật/tác giả phải giữ đúng vai trò (ví dụ ghi rõ 'chọn đáp án A', 'bấm phím A, W, E' nếu hợp tự nhiên; tuyệt đối không suy diễn A thành 'anh' hay E thành 'em').\n"
+        "  3. Chống lặp sáo rỗng: không lặp cùng 1 cụm cửa miệng (như 'đỉnh của chóp', 'ảo ma') quá 1 lần trong video; giữ 'original_text' đúng ngôn ngữ gốc, không tự đổi sang ngôn ngữ khác."
+    )
     parts.append("- QUY TẮC TTS SẠCH: Không để sót chữ Trung/Nhật/Hàn, không để nhãn [SFX]/(cười) trong vi_text, viết số dễ đọc thành tiếng.")
     return "\n".join(parts)
 
