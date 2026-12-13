@@ -133,6 +133,13 @@ def test_app_ui_has_file_import_event_and_persistent_requested_count():
 
 def test_run_selected_bypass_filter_allows_approved_filtered_out_but_blocks_unapproved(tmp_path, monkeypatch):
     from unittest import mock
+    import reup_pipeline
+    import reup_studio
+
+    work_root = tmp_path / "reup_work"
+    monkeypatch.setenv("REUP_STUDIO_WORK_DIR", str(work_root))
+    monkeypatch.setattr(reup_studio.job_store, "DEFAULT_REUP_WORK_DIR", work_root)
+    monkeypatch.setattr(reup_pipeline, "REUP_WORK_DIR", str(work_root))
 
     store = CreatorReupStore(data_dir=str(tmp_path / "creator_bypass_db"))
 
