@@ -266,11 +266,30 @@ def _normalize_creator_header(platform: str, creator: Dict[str, Any], *, strict_
         "platform": platform,
         "creator_id": creator_id,
         "creator_handle": (str(creator.get("creator_handle") or creator.get("douyin_id") or "").strip() or None),
-        "creator_name": (str(creator.get("creator_name") or creator.get("name") or "").strip() or creator_id),
+        "creator_name": (str(creator.get("creator_name") or creator.get("name") or creator.get("display_name") or "").strip() or creator_id),
         "profile_url": profile_url,
         "followers_display": followers_display,
         "followers": followers,
     }
+
+
+def _infer_crawled_at_fallback(
+    crawl_id: Optional[str],
+    raw_items: List[Any],
+    platform: str,
+) -> str:
+    """Infer a valid crawled_at timestamp when manual/merged JSON omits `crawl.crawled_at`."""
+    if crawl_id:
+        m = re.search(r"(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_-]?([01]\d|2[0-3])([0-5]\d)", crawl_id)
+        if m:
+            y, mo, d, hh, mm = m.groups()
+            return f"{y}-{mo}-{d}T{hh}:{mm}:00+07:00"
+    for raw_item in raw_items:
+        if isinstance(raw_item, dict) and raw_item.get("crawled_at"):
+            ts, _ = parse_published_at(raw_item.get("crawled_at"), platform=platform)
+            if ts:
+                return ts
+    return utc_now_iso()
 
 
 def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -283,7 +302,29 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise CreatorParseError(f"platform không hỗ trợ: {payload.get('platform')!r}.")
 
     strict_identity = schema_ver == CREATOR_SCHEMA_VERSION
-    creator_meta = _normalize_creator_header(platform, payload.get("creator") or {}, strict_identity=strict_identity)
+    creators_map: Dict[str, Dict[str, Any]] = {}
+    creators_list: List[Dict[str, Any]] = []
+    raw_creator = payload.get("creator")
+    raw_creators_arr = payload.get("creators")
+    if isinstance(raw_creator, dict) and raw_creator:
+        c_primary = _normalize_creator_header(platform, raw_creator, strict_identity=strict_identity)
+        creators_map[c_primary["creator_id"]] = c_primary
+        creators_list.append(c_primary)
+    if isinstance(raw_creators_arr, list):
+        for c_entry in raw_creators_arr:
+            if not isinstance(c_entry, dict):
+                continue
+            c_norm = _normalize_creator_header(platform, c_entry, strict_identity=strict_identity)
+            if c_norm["creator_id"] not in creators_map:
+                creators_map[c_norm["creator_id"]] = c_norm
+                creators_list.append(c_norm)
+    if not creators_list:
+        creator_meta = _normalize_creator_header(platform, raw_creator or {}, strict_identity=strict_identity)
+        creators_map[creator_meta["creator_id"]] = creator_meta
+        creators_list.append(creator_meta)
+    else:
+        creator_meta = creators_list[0]
+
     crawl_meta = payload.get("crawl") if isinstance(payload.get("crawl"), dict) else {}
     source_meta = payload.get("source") if isinstance(payload.get("source"), dict) else {}
     raw_items = payload.get("items")
@@ -298,7 +339,14 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     drive_folder_id = str(
         payload.get("drive_folder_id") or crawl_meta.get("drive_folder_id") or ""
     ).strip() or None
-    crawled_at_default = crawl_meta.get("crawled_at") or payload.get("crawled_at") or source_meta.get("captured_at")
+    raw_crawled_at = crawl_meta.get("crawled_at") or payload.get("crawled_at") or source_meta.get("captured_at")
+    has_explicit_crawled_at = isinstance(raw_crawled_at, str) and bool(raw_crawled_at.strip())
+    if has_explicit_crawled_at:
+        if schema_ver == CREATOR_SCHEMA_VERSION and not parse_published_at(raw_crawled_at, platform)[0]:
+            raise CreatorParseError("Schema 1.1 cần crawl.crawled_at hợp lệ.")
+        crawled_at_default = raw_crawled_at
+    else:
+        crawled_at_default = _infer_crawled_at_fallback(crawl_id, raw_items, platform)
 
     valid_items: List[Dict[str, Any]] = []
     excluded_items: List[Dict[str, Any]] = []
@@ -314,9 +362,11 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
                 invalid_excluded += 1
                 excluded_items.append({"video_id": raw_item.get("video_id"), "reason": "douyin_web_views_must_be_null"})
                 continue
+        item_cid = str(raw_item.get("creator_id") or "").strip()
+        item_creator_meta = creators_map.get(item_cid) or creator_meta
         norm, exc = _build_normalized_item(
             platform=platform,
-            creator_meta=creator_meta,
+            creator_meta=item_creator_meta,
             raw_item=raw_item,
             request_id=request_id,
             crawl_id=crawl_id,
@@ -360,8 +410,6 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             raise CreatorParseError(f"stop_reason không hợp lệ: {stop_reason!r}.")
         if crawl_stop and stats_stop and crawl_stop != stats_stop:
             raise CreatorParseError("stop_reason trong crawl và stats không khớp.")
-        if not parse_published_at(crawled_at_default, platform)[0]:
-            raise CreatorParseError("Schema 1.1 cần crawl.crawled_at hợp lệ.")
 
     def count(*keys: str, default: Optional[int] = None) -> Optional[int]:
         for key in keys:
@@ -405,7 +453,7 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         "render_policy": render_policy,
         "reference_time": (crawled_at_default if strict_identity else crawl_meta.get("crawled_at")) or payload.get("measured_at"),
         "filters_hint": crawl_meta.get("filters") if isinstance(crawl_meta.get("filters"), dict) else {},
-        "creators": [creator_meta],
+        "creators": creators_list,
         "items": valid_items,
         "excluded_items": excluded_items,
         "stats": {

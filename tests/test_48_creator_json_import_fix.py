@@ -644,3 +644,87 @@ def test_schema_v11_without_root_ids_and_replace_existing_import(tmp_path):
     html = client.get("/").get_data(as_text=True)
     assert "replaceOnImport: true" in html
     assert "Thay thế kho video cũ" in html
+
+
+def test_merged_multi_creator_v11_without_crawled_at_or_request_id(tmp_path):
+    app_ui.reset_creator_reup_runtime_for_tests(data_dir=str(tmp_path / "cr"))
+    client = app_ui.app.test_client()
+
+    c1 = "MS4wLjABAAAAMOduzmRFigYyw-pVdSd5xIAST6kp1tGx6_ETrdeGMMA"
+    c2 = "MS4wLjABAAAAEpivpwQJvZga5DJGpuDKdHM1rdtD-plxp8CtEbiZ_7IFOd0kS7s0s8906SwVjA0D"
+    merged_payload = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "crawl_id": "ccr_20261214_0048_douyin_beach_merged",
+        "crawl": {
+            "method": "merged_two_creators",
+            "stop_reason": "profile_exhausted",
+        },
+        "creators": [
+            {
+                "creator_id": c1,
+                "profile_url": f"https://www.douyin.com/user/{c1}",
+                "display_name": "大奔小唐（摄影师）",
+                "douyin_id": "DABENXIAOTANG",
+                "followers": 499400,
+            },
+            {
+                "creator_id": c2,
+                "profile_url": f"https://www.douyin.com/user/{c2}",
+                "display_name": "弥川📸（抓人版）",
+                "douyin_id": "yyaddict",
+                "followers": 1240700,
+            },
+        ],
+        "creator": {
+            "creator_id": c1,
+            "profile_url": f"https://www.douyin.com/user/{c1}",
+            "display_name": "大奔小唐（摄影师）",
+        },
+        "stats": {"qualified_count": 2, "enriched_count": 2},
+        "items": [
+            {
+                "video_id": "7600487366117193841",
+                "video_url": "https://www.douyin.com/video/7600487366117193841",
+                "creator_id": c1,
+                "content_type": "video",
+                "title": "Clip creator 1",
+                "duration_seconds": 176,
+                "published_at": "2026-01-29T02:00:00Z",
+                "likes": None,
+                "likes_display": "200.2K",
+                "likes_approx": 200200,
+                "views": None,
+                "render_order": 1,
+            },
+            {
+                "video_id": "7695068370659481521",
+                "video_url": "https://www.douyin.com/video/7695068370659481521",
+                "creator_id": c2,
+                "content_type": "video",
+                "title": "Clip creator 2",
+                "duration_seconds": 193,
+                "published_at": "2026-10-11T02:00:00Z",
+                "likes": None,
+                "likes_display": "95.7K",
+                "likes_approx": 95700,
+                "views": None,
+                "render_order": 2,
+            },
+        ],
+    }
+
+    resp = client.post(
+        "/api/creator_reup/import_json",
+        json={"payload": merged_payload, "target_profile_slug": "sao_no", "replace_existing": True},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    ir = resp.get_json()["import_result"]
+    assert ir["valid_videos_count"] == 2
+    assert ir["passed_count"] == 2
+
+    vids = app_ui.get_creator_reup_runtime()["store"].query_videos(dedup_status="all")
+    assert len(vids) == 2
+    by_id = {v["source_video_id"]: v for v in vids}
+    assert by_id["7600487366117193841"]["creator_name"] == "大奔小唐（摄影师）"
+    assert by_id["7695068370659481521"]["creator_name"] == "弥川📸（抓人版）"
