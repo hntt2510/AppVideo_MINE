@@ -551,6 +551,8 @@ def run_prepare_stage(
                 "segments": segs,
                 "caption": caption_txt,
                 "hashtags": hashtags_txt,
+                "bgm_mood": script_data.get("bgm_mood") or [],
+                "bgm_reason": str(script_data.get("bgm_reason") or "").strip(),
                 "mask_mode": eff_mask_mode,
                 "detected_subtitle_band": detected_band,
                 "mask_boxes": list(detected_band.get("mask_boxes") or []),
@@ -661,9 +663,53 @@ def run_render_stage(
 
         meme_inserts = reup_pipeline.resolve_reup_memes(cfg, enriched_segs, dur_sec)
 
+        bgm_sel: Optional[Dict[str, Any]] = None
+        bgm_file_override: Optional[str] = None
+        bgm_choice_val = str(cfg.get("bgm_choice") or "auto_ai")
+        if bgm_choice_val.strip().lower() != "none" and float(cfg.get("bgm_volume") or 0.0) > 0:
+            try:
+                import bgm_drive_sync
+                recent_bgm_files: List[str] = []
+                cur_prof = str(job.get("profile_slug") or "default").strip()
+                try:
+                    for oj in job_store.list_jobs(work_root=work_root):
+                        if oj.get("job_id") == job_id or str(oj.get("profile_slug") or "") != cur_prof:
+                            continue
+                        sb = oj.get("selected_bgm")
+                        if isinstance(sb, dict) and sb.get("filename"):
+                            recent_bgm_files.append(str(sb["filename"]))
+                except Exception:
+                    recent_bgm_files = []
+                bgm_sel = bgm_drive_sync.select_bgm_for_script(
+                    bgm_choice=bgm_choice_val,
+                    title=str(job.get("title") or ""),
+                    caption=str(job.get("caption") or ""),
+                    segments=enriched_segs,
+                    translation_mode=str(cfg.get("translation_mode") or "genz_viet"),
+                    profile_slug=cur_prof,
+                    script_bgm_mood=job.get("bgm_mood"),
+                    script_bgm_reason=str(job.get("bgm_reason") or ""),
+                    recent_filenames=recent_bgm_files[:3],
+                )
+                if bgm_sel and bgm_sel.get("path"):
+                    bgm_file_override = bgm_sel["path"]
+                    cat_lbl = bgm_drive_sync.BGM_CATEGORY_LABELS.get(bgm_sel.get("category") or "", bgm_sel.get("category") or "bgm")
+                    job_store.append_log(
+                        job_id,
+                        f"🎵 [AI BGM] Mood={bgm_sel.get('mood_tags')} ({bgm_sel.get('reason')}) → Chọn: [{cat_lbl}] {bgm_sel.get('display_name')}",
+                        work_root=work_root,
+                    )
+            except Exception as bgm_exc:
+                job_store.append_log(job_id, f"⚠️ [AI BGM] Lỗi chọn nhạc ({bgm_exc}), dùng fallback.", work_root=work_root)
+
         job_store.update_job(
             job_id,
-            {"step": "audio_mix", "progress": 75, "message": "Đang trộn âm thanh 3 kênh + BGM + Meme..."},
+            {
+                "step": "audio_mix",
+                "progress": 75,
+                "message": "Đang trộn âm thanh 3 kênh + BGM + Meme...",
+                "selected_bgm": bgm_sel,
+            },
             work_root=work_root,
         )
         mixed_wav = os.path.join(work_dir, "mixed_reup.wav")
@@ -676,9 +722,10 @@ def run_render_stage(
             tts_volume=float(cfg["tts_volume"]),
             bgm_volume=float(cfg["bgm_volume"]),
             ducking_db=float(cfg["ducking_db"]),
-            bgm_choice=str(cfg["bgm_choice"]),
+            bgm_choice=bgm_choice_val,
             meme_inserts=meme_inserts,
             meme_volume=float(cfg["meme_volume"]),
+            bgm_file_override=bgm_file_override,
         )
 
         frame_mode = str(cfg["frame_mode"])
@@ -982,6 +1029,18 @@ def run_render_stage(
                     "thumbnail_variables": thumb_meta.get("variables", {}),
                     "thumbnail_prompt": thumb_meta.get("prompt", ""),
                     "caption_file": "caption.txt",
+                    "bgm_mood": job.get("bgm_mood") or [],
+                    "bgm_reason": str(job.get("bgm_reason") or ""),
+                    "selected_bgm": (
+                        {
+                            "filename": bgm_sel.get("filename", ""),
+                            "display_name": bgm_sel.get("display_name", ""),
+                            "category": bgm_sel.get("category", ""),
+                            "reason": bgm_sel.get("reason", ""),
+                        }
+                        if bgm_sel
+                        else None
+                    ),
                     "created_at": str(job.get("created_at") or ""),
                 }, mf, ensure_ascii=False, indent=2)
         except Exception:

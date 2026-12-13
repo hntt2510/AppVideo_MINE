@@ -1,0 +1,253 @@
+import io
+import json
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import bgm_drive_sync  # noqa: E402
+import reup_pipeline  # noqa: E402
+
+
+class _FakeUrlopenResp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+
+def test_recursive_drive_subfolders_sync_and_mirror(tmp_path, monkeypatch):
+    root_html = """
+    <div id="entry-0B1234567890sub_fun"><a href="https://drive.google.com/drive/folders/0B1234567890sub_fun"><div class="flip-entry-title">Hài hước</div></a></div>
+    <div id="entry-0B1234567890sub_hor"><a href="https://drive.google.com/drive/folders/0B1234567890sub_hor"><div class="flip-entry-title">Kinh dị</div></a></div>
+    <div id="entry-0B1234567890sub_ten"><a href="https://drive.google.com/drive/folders/0B1234567890sub_ten"><div class="flip-entry-title">Kịch tính</div></a></div>
+    <div id="entry-0B1234567890file_r1"><div class="flip-entry-title">ambient_rain_calm.mp3</div></div>
+    """
+    sub_funny_html = """
+    <div id="entry-0B1234567890file_f1"><div class="flip-entry-title">Funny Pixel Hop.mp3</div></div>
+    """
+    sub_horror_html = """
+    <div id="entry-0B1234567890file_h1"><div class="flip-entry-title">Ghost Whisper Theme.mp3</div></div>
+    """
+    sub_tension_html = """
+    <div id="entry-0B1234567890file_t1"><div class="flip-entry-title">Shark Chase Battle.mp3</div></div>
+    """
+
+    def fake_urlopen(req, timeout=25):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "id=root_folder_1234567" in url:
+            return _FakeUrlopenResp(root_html.encode("utf-8"))
+        if "id=0B1234567890sub_fun" in url:
+            return _FakeUrlopenResp(sub_funny_html.encode("utf-8"))
+        if "id=0B1234567890sub_hor" in url:
+            return _FakeUrlopenResp(sub_horror_html.encode("utf-8"))
+        if "id=0B1234567890sub_ten" in url:
+            return _FakeUrlopenResp(sub_tension_html.encode("utf-8"))
+        return _FakeUrlopenResp(b"{}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        bgm_drive_sync,
+        "_download_bgm_file",
+        lambda fid, dest, oauth_token="": (
+            dest.parent.mkdir(parents=True, exist_ok=True),
+            dest.write_bytes(b"ID3" + b"\x00" * 3000),
+            True,
+        )[-1],
+    )
+
+    manifest_path = tmp_path / "bgm_drive_manifest.json"
+    bgm_dir = tmp_path / "bgm"
+    synced = bgm_drive_sync.sync_bgm_manifest(folder_id="root_folder_1234567", manifest_path=manifest_path)
+
+    items = synced["items"]
+    assert len(items) == 4
+    by_fn = {it["filename"]: it for it in items}
+    assert by_fn["Funny Pixel Hop.mp3"]["category"] == "funny"
+    assert by_fn["Funny Pixel Hop.mp3"]["subfolder"] == "Hài hước"
+    assert by_fn["Ghost Whisper Theme.mp3"]["category"] == "horror"
+    assert by_fn["Shark Chase Battle.mp3"]["category"] == "tension"
+
+    dl_res = bgm_drive_sync.download_all_bgm_files(manifest_path=manifest_path, bgm_dir=bgm_dir)
+    assert dl_res["downloaded"] == 4
+    assert (bgm_dir / "funny" / "Funny Pixel Hop.mp3").is_file()
+    assert (bgm_dir / "horror" / "Ghost Whisper Theme.mp3").is_file()
+    assert (bgm_dir / "tension" / "Shark Chase Battle.mp3").is_file()
+
+
+def test_is_likely_vocal_track_filters_songs():
+    assert bgm_drive_sync.is_likely_vocal_track("BEAST - FICTION MV.mp3") is True
+    assert bgm_drive_sync.is_likely_vocal_track("[Vietsub + Lyrics] Lullaby.mp3") is True
+    assert bgm_drive_sync.is_likely_vocal_track("Nỗi Nhớ Tựa Thiên Hà.mp3") is True
+    assert bgm_drive_sync.is_likely_vocal_track("Cartoon - On & On (feat. Daniel Levi).mp3") is True
+
+    assert bgm_drive_sync.is_likely_vocal_track("funny_fluffing_a_duck.mp3") is False
+    assert bgm_drive_sync.is_likely_vocal_track("Inuyasha OST instrumental.mp3") is False
+    assert bgm_drive_sync.is_likely_vocal_track("Inuyasha OST (Acoustic Instrumental).mp3") is False
+
+
+def test_select_bgm_for_script_matches_concept_and_avoids_vocals_and_repeats(tmp_path):
+    bgm_dir = tmp_path / "bgm"
+    bgm_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = tmp_path / "bgm_drive_manifest.json"
+
+    tracks = [
+        {"id": "v1", "filename": "BEAST - FICTION MV.mp3", "name": "BEAST - FICTION", "category": "custom", "tags": ["custom"], "has_vocal": True},
+        {"id": "f1", "filename": "funny_shark_chase.mp3", "name": "Funny Shark Chase", "category": "funny", "tags": ["funny"], "has_vocal": False},
+        {"id": "f2", "filename": "upbeat_arcade_fun.mp3", "name": "Upbeat Arcade Fun", "category": "funny", "tags": ["funny", "upbeat"], "has_vocal": False},
+        {"id": "h1", "filename": "horror_dark_dungeon.mp3", "name": "Horror Dark Dungeon", "category": "horror", "tags": ["horror"], "has_vocal": False},
+        {"id": "c1", "filename": "curious_science_lab.mp3", "name": "Curious Science Lab", "category": "curious", "tags": ["curious"], "has_vocal": False},
+        {"id": "l1", "filename": "lofi_kitchen_chill.mp3", "name": "Lofi Kitchen Chill", "category": "lofi", "tags": ["lofi"], "has_vocal": False},
+    ]
+    for t in tracks:
+        (bgm_dir / t["filename"]).write_bytes(b"ID3" + b"\x00" * 3000)
+
+    manifest_path.write_text(
+        json.dumps({"live_synced": True, "items": tracks}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 1. Shark game comedy -> must pick funny/upbeat/tension, never vocal or horror
+    shark_pick = bgm_drive_sync.select_bgm_for_script(
+        "auto_ai",
+        title="Cá mập này lạ lắm anh em ơi",
+        segments=[{"text": "Bơi né con cá mập hài xỉu luôn anh em ơi"}],
+        translation_mode="gaming_comedy",
+        manifest_path=manifest_path,
+        bgm_dir=bgm_dir,
+    )
+    assert shark_pick is not None
+    assert shark_pick["category"] in ("funny", "upbeat", "tension")
+    assert shark_pick["filename"] not in ("BEAST - FICTION MV.mp3", "horror_dark_dungeon.mp3")
+
+    # Anti-repeat check within same funny pool
+    shark_pick_2 = bgm_drive_sync.select_bgm_for_script(
+        "auto_ai",
+        title="Cá mập này lạ lắm anh em ơi",
+        segments=[{"text": "Chạy lẹ không cá mập táp nữa giờ"}],
+        translation_mode="gaming_comedy",
+        recent_filenames=[shark_pick["filename"]],
+        manifest_path=manifest_path,
+        bgm_dir=bgm_dir,
+    )
+    assert shark_pick_2 is not None
+    assert shark_pick_2["filename"] != shark_pick["filename"]
+
+    # 2. Horror game comedy -> must pick horror
+    horror_pick = bgm_drive_sync.select_bgm_for_script(
+        "auto_ai",
+        title="Game kinh dị đêm khuya",
+        segments=[{"text": "Bước vào căn phòng ma ám rợn tóc gáy"}],
+        translation_mode="gaming_comedy",
+        manifest_path=manifest_path,
+        bgm_dir=bgm_dir,
+    )
+    assert horror_pick is not None
+    assert horror_pick["category"] == "horror"
+
+    # 3. Cooking -> lofi
+    cooking_pick = bgm_drive_sync.select_bgm_for_script(
+        "auto_ai",
+        title="Cơm chiên trứng mẹ nấu",
+        segments=[{"text": "Công thức nấu ăn siêu ngon"}],
+        translation_mode="cooking_home",
+        manifest_path=manifest_path,
+        bgm_dir=bgm_dir,
+    )
+    assert cooking_pick is not None
+    assert cooking_pick["category"] == "lofi"
+
+    # 4. Science -> curious
+    sci_pick = bgm_drive_sync.select_bgm_for_script(
+        "auto_ai",
+        title="Hiện tượng vật lý khó tin",
+        segments=[{"text": "Tại sao nước không chảy ra ngoài"}],
+        translation_mode="science_explainer",
+        manifest_path=manifest_path,
+        bgm_dir=bgm_dir,
+    )
+    assert sci_pick is not None
+    assert sci_pick["category"] == "curious"
+
+
+def test_mix_reup_audio_accepts_bgm_file_override(tmp_path, monkeypatch):
+    from pydub import AudioSegment
+
+    override_bgm = tmp_path / "override_funny.mp3"
+    override_bgm.write_bytes(b"ID3" + b"\x00" * 3000)
+    out_audio = tmp_path / "out.wav"
+
+    loaded_paths = []
+
+    def fake_load_audio(path, *_args, **_kwargs):
+        loaded_paths.append(str(path))
+        return AudioSegment.silent(duration=2000)
+
+    monkeypatch.setattr(reup_pipeline, "_load_audio_via_ffmpeg", fake_load_audio)
+
+    res = reup_pipeline.mix_reup_audio(
+        segments=[],
+        original_audio_wav="",
+        output_wav=str(out_audio),
+        video_duration_ms=2000,
+        bgm_volume=0.25,
+        bgm_choice="auto_ai",
+        bgm_file_override=str(override_bgm),
+    )
+    assert res == str(out_audio)
+    assert str(override_bgm) in loaded_paths
+    assert out_audio.is_file()
+
+
+def test_flask_bgm_sync_and_preview_auto_ai(tmp_path, monkeypatch):
+    import app_ui
+
+    bgm_dir = tmp_path / "bgm"
+    bgm_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = tmp_path / "bgm_drive_manifest.json"
+    inst_file = bgm_dir / "funny" / "funny_hop.mp3"
+    inst_file.parent.mkdir(parents=True, exist_ok=True)
+    inst_file.write_bytes(b"ID3" + b"\x00" * 3000)
+    vocal_file = bgm_dir / "BEAST - FICTION MV.mp3"
+    vocal_file.write_bytes(b"ID3" + b"\x00" * 3000)
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "live_synced": True,
+                "items": [
+                    {"id": "v1", "filename": "BEAST - FICTION MV.mp3", "name": "BEAST - FICTION", "category": "custom", "tags": ["custom"], "has_vocal": True},
+                    {"id": "f1", "filename": "funny_hop.mp3", "name": "Funny Hop", "category": "funny", "tags": ["funny"], "has_vocal": False, "local_rel_path": "funny/funny_hop.mp3"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(bgm_drive_sync, "BGM_MANIFEST_PATH", manifest_path)
+    monkeypatch.setattr(bgm_drive_sync, "BGM_DIR", bgm_dir)
+    monkeypatch.setattr(bgm_drive_sync, "sync_bgm_manifest", lambda **kwargs: json.loads(manifest_path.read_text(encoding="utf-8")))
+    monkeypatch.setattr(bgm_drive_sync, "download_all_bgm_files", lambda **kwargs: {"downloaded": 0, "skipped": 2, "failed": 0, "total": 2})
+
+    client = app_ui.app.test_client()
+
+    r_sync = client.post("/api/bgm/sync", json={"download_all": True})
+    assert r_sync.status_code == 200
+    data_sync = r_sync.get_json()
+    assert data_sync["success"] is True
+    assert data_sync["bgm_list"][0]["id"] == "auto_ai"
+    assert data_sync["download_result"]["skipped"] == 2
+
+    r_prev = client.get("/api/bgm/preview?id=auto_ai&meta=1")
+    assert r_prev.status_code == 200
+    data_prev = r_prev.get_json()
+    assert data_prev["success"] is True
+    assert data_prev["filename"] == "funny_hop.mp3"

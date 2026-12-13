@@ -1405,6 +1405,11 @@ HTML_TEMPLATE = """
                     class="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[11px] font-semibold">
                     👤 {{ apFindVaultProfile('reup', selectedReupJob.profile_slug || 'default')?.name || selectedReupJob.profile_name || selectedReupJob.profile_slug }}
                   </span>
+                  <span v-if="selectedReupJob.selected_bgm && selectedReupJob.selected_bgm.display_name"
+                    class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-semibold"
+                    :title="selectedReupJob.bgm_reason || selectedReupJob.selected_bgm.filename">
+                    🎵 {{ selectedReupJob.selected_bgm.display_name }}
+                  </span>
                   <a v-if="selectedReupJob.source_url" :href="selectedReupJob.source_url" target="_blank" rel="noreferrer"
                     class="opacity-75 hover:opacity-100 hover:text-[#789575] hover:underline inline-flex items-center gap-1 truncate max-w-full">
                     🔗 {{ selectedReupJob.source_url }} ↗
@@ -2098,8 +2103,8 @@ HTML_TEMPLATE = """
               <div class="col-span-3 space-y-2">
                 <div class="flex items-center justify-between mb-1">
                   <label class="opacity-70">Nhạc nền mặc định (Đồng bộ trực tiếp từ Drive)</label>
-                  <button type="button" @click="syncBgmCatalog(false)" :disabled="isSyncingBgm" class="text-[11px] font-semibold text-emerald-500 hover:underline cursor-pointer">
-                    {{ isSyncingBgm ? '⏳ Đang đồng bộ...' : '🔄 Đồng bộ Drive' }}
+                  <button type="button" @click="syncBgmCatalog(true)" :disabled="isSyncingBgm" class="text-[11px] font-semibold text-emerald-500 hover:underline cursor-pointer">
+                    {{ isSyncingBgm ? '⏳ Đang đồng bộ & tải...' : '🔄 Đồng bộ & Tải về máy' }}
                   </button>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -2112,7 +2117,7 @@ HTML_TEMPLATE = """
                     <i :class="bgmPreviewLoading ? 'fa-solid fa-spinner fa-spin' : (previewingBgm ? 'fa-solid fa-stop' : 'fa-solid fa-music')"></i>
                     <span>{{ bgmPreviewLoading ? 'Đang tải...' : (previewingBgm ? 'Dừng' : 'Nghe thử') }}</span>
                   </button>
-                  <button v-if="reup.bgmChoice === 'random' || String(reup.bgmChoice || '').startsWith('tag:')"
+                  <button v-if="reup.bgmChoice === 'auto_ai' || reup.bgmChoice === 'random' || String(reup.bgmChoice || '').startsWith('tag:')"
                     type="button" @click="previewBgm(reup.bgmChoice, true)" :disabled="bgmPreviewLoading"
                     class="px-2.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 text-sky-300 font-semibold cursor-pointer shrink-0 disabled:opacity-40"
                     title="Nghe thử một bài khác trong nhóm này">
@@ -5468,8 +5473,8 @@ HTML_TEMPLATE = """
                     <i class="fa-solid fa-music text-rose-400"></i> Nhạc nền (BGM):
                   </label>
                   <div class="flex items-center gap-2">
-                    <button type="button" @click="syncBgmCatalog(false)" :disabled="isSyncingBgm" class="text-[11px] font-semibold text-emerald-400 hover:underline cursor-pointer">
-                      {{ isSyncingBgm ? '⏳' : '🔄 Sync 40 bài' }}
+                    <button type="button" @click="syncBgmCatalog(true)" :disabled="isSyncingBgm" class="text-[11px] font-semibold text-emerald-400 hover:underline cursor-pointer">
+                      {{ isSyncingBgm ? '⏳' : '🔄 Sync BGM Drive' }}
                     </button>
                     <span class="text-xs font-mono text-rose-300 font-bold" v-if="settings.bgm_choice !== 'none'">
                     {{ settings.bgm_volume }}%
@@ -11257,18 +11262,23 @@ HTML_TEMPLATE = """
             }
           } catch(e) {}
         },
-        async syncBgmCatalog(downloadAll = false) {
+        async syncBgmCatalog(downloadAll = true) {
           this.isSyncingBgm = true;
           try {
+            const oauthToken = (this.apGetActiveDriveToken ? this.apGetActiveDriveToken() : '') || '';
             const res = await fetch('/api/bgm/sync', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ download_all: Boolean(downloadAll) })
+              body: JSON.stringify({ download_all: Boolean(downloadAll), oauth_token: oauthToken })
             });
             const data = await res.json();
             if (data.success) {
               if (Array.isArray(data.bgm_list)) this.bgmList = data.bgm_list;
-              this.notify(`✅ Đã đồng bộ ${data.total || 0} bài nhạc BGM từ Drive!`, 'success');
+              const dl = data.download_result || null;
+              const dlText = dl ? ` (Tải mới ${dl.downloaded || 0}, sẵn có ${dl.skipped || 0})` : '';
+              this.notify(`✅ Đã đồng bộ ${data.total || 0} bài nhạc BGM từ Drive${dlText}!`, 'success');
+            } else {
+              this.notify('Lỗi đồng bộ Nhạc nền: ' + (data.error || 'Unknown error'), 'error');
             }
           } catch (e) {
             this.notify('Lỗi đồng bộ Nhạc nền: ' + e, 'error');
@@ -16740,13 +16750,14 @@ def api_bg_sync():
 
 @app.route("/api/bgm_list", methods=["GET"])
 def api_bgm_list():
-    """Trả về 11 nhóm Tag Random + 40 bài nhạc nền đồng bộ từ Drive Music Library."""
+    """Trả về AI Concept + các nhóm Tag Random + bài nhạc nền đồng bộ từ Drive Music Library."""
     try:
         import bgm_drive_sync
         cat = bgm_drive_sync.get_bgm_catalog(include_local_only=True)
         return jsonify({"bgm_list": cat["options"], "categories": cat["categories"], "total": cat["total"]})
     except Exception:
         return jsonify({"bgm_list": [
+            {"id": "auto_ai", "name": "🤖 Tự động chọn nhạc theo kịch bản & Concept (AI)"},
             {"id": "random", "name": "🎲 Ngẫu nhiên (Kho nhạc nền Drive)"},
             {"id": "none", "name": "🔇 Tắt nhạc nền (Chỉ giọng đọc & SFX)"},
         ]})
@@ -16754,21 +16765,29 @@ def api_bgm_list():
 
 @app.route("/api/bgm/sync", methods=["POST"])
 def api_bgm_sync():
-    """Đồng bộ music_manifest.json (40 bài) từ Google Drive và tùy chọn tải trọn bộ."""
+    """Đồng bộ đệ quy thư mục nhạc nền trên Google Drive (bao gồm subfolder) và tải về assets/bgm."""
     try:
         import bgm_drive_sync
         body = request.get_json(silent=True) or {}
-        bgm_drive_sync.sync_bgm_manifest()
-        dl_res = bgm_drive_sync.download_all_bgm_files() if body.get("download_all") else None
+        oauth_token = str(body.get("oauth_token") or "").strip()
+        download_all = bool(body.get("download_all", True))
+        bgm_drive_sync.sync_bgm_manifest(oauth_token=oauth_token)
+        dl_res = bgm_drive_sync.download_all_bgm_files(oauth_token=oauth_token) if download_all else None
         cat = bgm_drive_sync.get_bgm_catalog(include_local_only=True)
-        return jsonify({"success": True, "bgm_list": cat["options"], "total": cat["total"], "download_result": dl_res})
+        return jsonify({
+            "success": True,
+            "bgm_list": cat["options"],
+            "categories": cat.get("categories", []),
+            "total": cat["total"],
+            "download_result": dl_res,
+        })
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
 
 
 @app.route("/api/bgm/preview", methods=["GET"])
 def api_bgm_preview():
-    """Nghe thử nhạc nền BGM (hỗ trợ tải on-demand từ Drive, Random/Tag & JSON metadata)."""
+    """Nghe thử nhạc nền BGM (hỗ trợ tải on-demand từ Drive, Auto AI / Random / Tag & JSON metadata)."""
     import bgm_drive_sync
     bgm_id = str(request.args.get("id") or "random").strip()
     exclude = str(request.args.get("exclude") or "").strip().lower()
@@ -16781,10 +16800,13 @@ def api_bgm_preview():
     items = list(cat.get("items") or [])
     picked_item = None
 
-    if low in ("random", "auto"):
-        pool = [it for it in items if str(it.get("filename") or "").lower() != exclude] if len(items) > 1 else items
+    if low in ("auto_ai", "random", "auto"):
+        base_pool = [it for it in items if not it.get("has_vocal")] if low == "auto_ai" else items
+        if not base_pool:
+            base_pool = items
+        pool = [it for it in base_pool if str(it.get("filename") or "").lower() != exclude] if len(base_pool) > 1 and exclude else base_pool
         picked_item = random.choice(pool) if pool else None
-        target_choice = str(picked_item.get("filename") or "random") if picked_item else "random"
+        target_choice = str(picked_item.get("filename") or low) if picked_item else low
     elif low.startswith("tag:"):
         tag_key = low.split(":", 1)[1].strip()
         cands = [
@@ -16792,6 +16814,9 @@ def api_bgm_preview():
             if str(it.get("category") or "").lower() == tag_key
             or any(tag_key in str(t).lower() for t in (it.get("tags") or []))
         ]
+        inst_cands = [it for it in cands if not it.get("has_vocal")]
+        if inst_cands:
+            cands = inst_cands
         if len(cands) > 1 and exclude:
             non_excl = [it for it in cands if str(it.get("filename") or "").lower() != exclude]
             if non_excl:
@@ -16836,7 +16861,7 @@ def api_bgm_preview():
     resp = send_file(local_path, mimetype=mime, conditional=True)
     resp.headers["X-Bgm-Filename"] = quote(fname)
     resp.headers["X-Bgm-Track-Name"] = quote(track_name)
-    if low in ("random", "auto") or low.startswith("tag:"):
+    if low in ("auto_ai", "random", "auto") or low.startswith("tag:"):
         resp.headers["Cache-Control"] = "no-store"
     return resp
 

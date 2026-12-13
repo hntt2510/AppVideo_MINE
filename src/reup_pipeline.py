@@ -2019,6 +2019,8 @@ def extract_and_translate_segments(
         meta_title = ""
         meta_caption = ""
         meta_hashtags = ""
+        meta_bgm_mood: List[str] = []
+        meta_bgm_reason = ""
         prev_tail: List[str] = []
 
         for c_idx in range(num_chunks):
@@ -2067,8 +2069,13 @@ def extract_and_translate_segments(
 
             need_meta = (c_idx == 0)
             meta_step = "5." if multi_voice_enabled else "4."
+            bgm_rule = (
+                " Kèm 'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, tension, horror, epic, lofi, curious, gentle, sad, phonk) và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung."
+                if need_meta
+                else ""
+            )
             meta_instr = (
-                f"{meta_step} {meta_rules}\n"
+                f"{meta_step} {meta_rules}{bgm_rule}\n"
                 if need_meta
                 else f"{meta_step} Đặt 'video_title', 'video_caption', 'hashtags' là chuỗi rỗng \"\".\n"
             )
@@ -2083,7 +2090,7 @@ def extract_and_translate_segments(
                 f"{speaker_prompt_rule}"
                 f"{meta_instr}"
                 "Trả về JSON chuẩn:\n"
-                f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 2800, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
+                f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "bgm_mood": ["funny", "tension"], "bgm_reason": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 2800, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
             )
             with open(ch_mp3, "rb") as f:
                 ch_bytes = f.read()
@@ -2117,6 +2124,12 @@ def extract_and_translate_segments(
                 meta_title = str(parsed_ch.get("video_title") or "").strip()
                 meta_caption = str(parsed_ch.get("video_caption") or "").strip()
                 meta_hashtags = str(parsed_ch.get("hashtags") or "").strip()
+                raw_bm = parsed_ch.get("bgm_mood")
+                if isinstance(raw_bm, list):
+                    meta_bgm_mood = [str(x).strip() for x in raw_bm if str(x).strip()]
+                elif isinstance(raw_bm, str) and raw_bm.strip():
+                    meta_bgm_mood = [x.strip() for x in raw_bm.split(",") if x.strip()]
+                meta_bgm_reason = str(parsed_ch.get("bgm_reason") or "").strip()
 
             ch_segs = _sanitize_segments(parsed_ch.get("segments") or [], ch_dur_ms, offset_ms=ch_offset_ms)
             if not ch_segs:
@@ -2147,6 +2160,8 @@ def extract_and_translate_segments(
                 "video_title": meta_title,
                 "video_caption": meta_caption,
                 "hashtags": meta_hashtags,
+                "bgm_mood": meta_bgm_mood,
+                "bgm_reason": meta_bgm_reason,
                 "segments": merged_segments,
                 "original_audio_wav": audio_wav if os.path.exists(audio_wav) else "",
             }
@@ -2164,9 +2179,9 @@ def extract_and_translate_segments(
         f"2. Mọi start_ms và end_ms PHẢI nằm trong khoảng [0, {max_total_ms}] khớp đúng thời điểm người nói cất lời.\n"
         f"3. Với mỗi đoạn, điền 'original_text' (ngôn ngữ gốc hoặc mô tả cảnh ngắn) và 'vi_text'. {pacing_rule}\n"
         f"{speaker_prompt_rule}"
-        f"{meta_step_full} {meta_rules}\n"
+        f"{meta_step_full} {meta_rules} Kèm 'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, tension, horror, epic, lofi, curious, gentle, sad, phonk) và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung.\n"
         "Trả về JSON chuẩn theo cấu trúc:\n"
-        f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 3200, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
+        f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "bgm_mood": ["funny", "tension"], "bgm_reason": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 3200, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
     )
 
     parts: List[Any] = [prompt]
@@ -2640,6 +2655,7 @@ def mix_reup_audio(
     bgm_choice: str = "none",
     meme_inserts: Optional[List[Dict]] = None,
     meme_volume: float = 0.85,
+    bgm_file_override: Optional[str] = None,
 ) -> str:
     """
     Mix 3 kênh âm thanh (Gốc + BGM + Giọng đọc TTS) + âm thanh Meme tùy chọn với Audio Ducking mượt.
@@ -2656,15 +2672,18 @@ def mix_reup_audio(
     else:
         orig = AudioSegment.silent(duration=total_ms)
 
-    # Tìm BGM từ Drive Music Library (bgm_drive_sync) hoặc assets/bgm
+    # Tìm BGM từ file AI đã chọn trước, hoặc Drive Music Library (bgm_drive_sync) / assets/bgm
     bgm = None
     if bgm_choice != "none" and bgm_volume > 0:
         bgm_file = ""
-        try:
-            import bgm_drive_sync
-            bgm_file = bgm_drive_sync.resolve_bgm_file(bgm_choice or "random") or ""
-        except Exception:
-            bgm_file = ""
+        if bgm_file_override and os.path.isfile(str(bgm_file_override)):
+            bgm_file = str(bgm_file_override)
+        if not bgm_file:
+            try:
+                import bgm_drive_sync
+                bgm_file = bgm_drive_sync.resolve_bgm_file(bgm_choice or "random") or ""
+            except Exception:
+                bgm_file = ""
         if not bgm_file:
             for folder in (os.path.join(BASE_DIR, "assets", "bgm"), os.path.join(BASE_DIR, "assets", "music")):
                 if not os.path.isdir(folder):
@@ -4133,6 +4152,31 @@ def run_reup_pipeline(
 
     meme_inserts = resolve_reup_memes(cfg, enriched_segs, dur_sec)
 
+    bgm_sel: Optional[Dict[str, Any]] = None
+    bgm_file_override: Optional[str] = None
+    if str(bgm_choice or "none").strip().lower() != "none" and float(cfg.get("bgm_volume", 0.15)) > 0:
+        try:
+            import bgm_drive_sync
+            bgm_sel = bgm_drive_sync.select_bgm_for_script(
+                bgm_choice=bgm_choice,
+                title=str(script_data.get("video_title") or ""),
+                caption=str(script_data.get("video_caption") or ""),
+                segments=enriched_segs,
+                translation_mode=translation_mode,
+                profile_slug=str(profile_slug or "default"),
+                script_bgm_mood=script_data.get("bgm_mood"),
+                script_bgm_reason=str(script_data.get("bgm_reason") or ""),
+            )
+            if bgm_sel and bgm_sel.get("path"):
+                bgm_file_override = bgm_sel["path"]
+                cat_lbl = bgm_drive_sync.BGM_CATEGORY_LABELS.get(bgm_sel.get("category") or "", bgm_sel.get("category") or "bgm")
+                _emit_log(
+                    f"🎵 [AI BGM] Mood={bgm_sel.get('mood_tags')} ({bgm_sel.get('reason')}) → Chọn: [{cat_lbl}] {bgm_sel.get('display_name')}",
+                    progress=65,
+                )
+        except Exception as bgm_exc:
+            _emit_log(f"⚠️ [AI BGM] Lỗi chọn nhạc theo concept ({bgm_exc}), dùng fallback.", level="WARN")
+
     default_tracker.start_step("audio", "Đang trộn 3 kênh âm thanh, nhạc nền & Meme...", percent=65)
     mixed_wav = os.path.join(work_dir, "mixed_reup.wav")
     mix_reup_audio(
@@ -4147,6 +4191,7 @@ def run_reup_pipeline(
         bgm_choice=bgm_choice,
         meme_inserts=meme_inserts,
         meme_volume=float(cfg.get("meme_volume", 0.85)),
+        bgm_file_override=bgm_file_override,
     )
     default_tracker.finish_step("audio")
 
@@ -4431,6 +4476,18 @@ def run_reup_pipeline(
                     "video_file": os.path.basename(out_mp4),
                     "thumbnail_file": "thumbnail.jpg" if (thumb_path and os.path.exists(thumb_path)) else "",
                     "caption_file": "caption.txt",
+                    "bgm_mood": script_data.get("bgm_mood") or [],
+                    "bgm_reason": str(script_data.get("bgm_reason") or ""),
+                    "selected_bgm": (
+                        {
+                            "filename": bgm_sel.get("filename", ""),
+                            "display_name": bgm_sel.get("display_name", ""),
+                            "category": bgm_sel.get("category", ""),
+                            "reason": bgm_sel.get("reason", ""),
+                        }
+                        if bgm_sel
+                        else None
+                    ),
                 }, mf, ensure_ascii=False, indent=2)
     except Exception:
         pass
@@ -4462,6 +4519,9 @@ def run_reup_pipeline(
         "detected_subtitle_band": detected_band,
         "mask_boxes": detected_boxes,
         "dynamic_mask_tracks": dynamic_tracks,
+        "bgm_mood": script_data.get("bgm_mood") or [],
+        "bgm_reason": str(script_data.get("bgm_reason") or ""),
+        "selected_bgm": bgm_sel,
         "source_video": source_video,
         "work_dir": work_dir,
     }
