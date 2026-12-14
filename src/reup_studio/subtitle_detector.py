@@ -692,7 +692,7 @@ def _detect_with_pillow_heuristic(frames: List[Path], crop_bottom_ratio: float =
 def _build_temporal_probes(
     duration_sec: float,
     segments: Optional[List[Dict[str, Any]]] = None,
-    max_probes: int = 96,
+    max_probes: int = 48,
 ) -> List[Tuple[float, float, float]]:
     """Build (probe_time_sec, window_start_sec, window_end_sec) tuples, slicing long segments at cut cadence."""
     dur = max(0.5, float(duration_sec or 0.0))
@@ -710,9 +710,9 @@ def _build_temporal_probes(
             if e_sec <= s_sec + 0.08:
                 continue
             span = e_sec - s_sec
-            # Subdivide segments (> 1.5s) into ~0.95s windows so subtitle line swaps cut cleanly at frame time
+            # Subdivide segments (> 1.5s) into ~1.15s windows so subtitle line swaps / 2-3 line bursts cut cleanly
             if span > 1.5:
-                n_sub = max(2, min(8, int(math.ceil(span / 0.95))))
+                n_sub = max(2, min(6, int(math.ceil(span / 1.15))))
                 sub_len = span / float(n_sub)
                 for k in range(n_sub):
                     ws = s_sec + k * sub_len
@@ -827,15 +827,19 @@ def _detect_sub_in_strip_numpy(
                 # Reject tall vertical edge noise (e.g. scissors, rulers, bottle seams)
                 if bh > 0.14 and bw < bh * 1.15:
                     continue
-                has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
-                # Reject short non-CJK product-label artifacts ('C', '1', '|')
+                cjk_count = sum(1 for ch in t_clean if "\u4e00" <= ch <= "\u9fff")
+                has_cjk = cjk_count > 0
+                # Reject short non-CJK product-label artifacts ('C', '1', '|') and noisy 1-CJK low-conf tokens ('Jod*岚')
                 if not has_cjk and len(t_clean) <= 2:
                     continue
-                if has_cjk and bw >= 0.08 and bw >= bh * 1.10 and abs(yc - anchor_yc) <= 0.15:
+                if has_cjk and c_val < 0.15 and cjk_count < 2:
+                    continue
+                band_tol = 0.09 if c_val < 0.25 else 0.15
+                if has_cjk and bw >= 0.08 and bw >= bh * 1.10 and abs(yc - anchor_yc) <= band_tol:
                     pass  # Accept CRNN low/zero-conf when CRAFT localized horizontal CJK box in active subtitle band
-                elif has_cjk and c_val >= 0.15 and bw >= 0.06:
+                elif has_cjk and c_val >= 0.15 and bw >= 0.06 and abs(yc - anchor_yc) <= 0.15:
                     pass
-                elif c_val >= 0.30:
+                elif c_val >= 0.30 and (not has_cjk or abs(yc - anchor_yc) <= 0.18):
                     pass
                 else:
                     continue
@@ -933,6 +937,142 @@ def _merge_adjacent_dynamic_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[st
     return merged
 
 
+def _percentile_sorted(vals: List[float], pct: float) -> float:
+    """Compute linear-interpolated percentile on non-empty float list."""
+    if not vals:
+        return 0.0
+    s = sorted(float(v) for v in vals)
+    if len(s) == 1:
+        return s[0]
+    pos = max(0.0, min(1.0, pct)) * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, lo + 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def _stabilize_hybrid_anchor_tracks(
+    tracks: List[Dict[str, Any]],
+    *,
+    duration_sec: float,
+    max_sub_height: float = 0.09,
+    anchor_box: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Hybrid Anchor-Lock stabilizer: lock a slim continuous 1-line anchor across bright/blind OCR gaps while preserving 2-3 line bursts."""
+    if not tracks:
+        return []
+    ordered = _merge_adjacent_dynamic_tracks(tracks)
+    dur = max(1.0, float(duration_sec or 0.0))
+    detected_span = sum(max(0.0, float(t["end_sec"]) - float(t["start_sec"])) for t in ordered)
+    is_continuous_sub = len(ordered) >= 4 and (detected_span >= 4.0 or (detected_span / dur) >= 0.30)
+    if not is_continuous_sub:
+        return ordered
+
+    # 1. Compute slim 1-line anchor stats across detected single-line hits
+    single_hits = [t for t in ordered if int(t.get("line_count") or 1) <= 1] or ordered
+    y1s = [float(t["y_percent"]) for t in single_hits]
+    y2s = [float(t["y_percent"]) + float(t["height_percent"]) for t in single_hits]
+    x1s = [float(t["x_percent"]) for t in single_hits]
+    x2s = [float(t["x_percent"]) + float(t["width_percent"]) for t in single_hits]
+
+    anc_y = max(0.45, _percentile_sorted(y1s, 0.25) - 0.002)
+    anc_y2 = min(0.96, _percentile_sorted(y2s, 0.75) + 0.003)
+    anc_h = max(0.056, min(float(max_sub_height or 0.09), max(0.056, anc_y2 - anc_y)))
+    if anc_y + anc_h > 0.96:
+        anc_y = max(0.45, 0.96 - anc_h)
+
+    anc_x1 = max(0.05, _percentile_sorted(x1s, 0.20) - 0.025)
+    anc_x2 = min(0.95, _percentile_sorted(x2s, 0.80) + 0.025)
+    # Guarantee a balanced centered minimum width for 1-line anchor so partial edge-faded glyphs stay covered
+    if (anc_x2 - anc_x1) < 0.56 and abs(((anc_x1 + anc_x2) * 0.5) - 0.5) <= 0.12:
+        anc_x1 = min(anc_x1, 0.21)
+        anc_x2 = max(anc_x2, 0.79)
+    anc_w = max(0.32, min(0.86, anc_x2 - anc_x1))
+
+    # 2. Apply horizontal/vertical anchor locking on 1-line tracks so pale edge glyphs never peek out
+    padded: List[Dict[str, Any]] = []
+    for t in ordered:
+        nt = dict(t)
+        lc = int(nt.get("line_count") or 1)
+        x = float(nt["x_percent"])
+        y = float(nt["y_percent"])
+        w = float(nt["width_percent"])
+        h = float(nt["height_percent"])
+        conf_v = float(nt.get("confidence") or 0.0)
+        if lc <= 1:
+            if abs(y - anc_y) > 0.10 and conf_v < 0.25:
+                # Off-band low-conf product/background artifact -> snap back to clean slim anchor band
+                nx, ny, nw, nh = anc_x1, anc_y, anc_w, anc_h
+            else:
+                nx = max(0.04, min(x - 0.025, anc_x1)) if abs(y - anc_y) <= 0.08 else max(0.04, x - 0.022)
+                nx2 = min(0.96, max(x + w + 0.025, anc_x2)) if abs(y - anc_y) <= 0.08 else min(0.96, x + w + 0.022)
+                nw = min(1.0 - nx, nx2 - nx)
+                nh = max(anc_h, min(float(max_sub_height or 0.09), h + 0.006))
+                ny = anc_y if abs(y - anc_y) <= 0.045 else (min(y, anc_y) if abs(y - anc_y) <= 0.07 else y)
+            nt["x_percent"] = round(nx, 3)
+            nt["y_percent"] = round(ny, 3)
+            nt["width_percent"] = round(nw, 3)
+            nt["height_percent"] = round(min(1.0 - ny, nh), 3)
+        padded.append(nt)
+
+    # 3. Extend subtle intro/tail boundaries when first/last subtitle lies right at edge
+    if padded[0]["start_sec"] > 0.0 and padded[0]["start_sec"] <= 1.2:
+        padded[0]["start_sec"] = 0.0
+    if dur - padded[-1]["end_sec"] <= 1.5 and padded[-1]["end_sec"] < dur:
+        padded[-1]["end_sec"] = round(dur, 2)
+
+    # 4. Bridge white-on-white / bright-tape blind gaps (< 3.5s) using slim 1-line anchor band
+    bridged: List[Dict[str, Any]] = []
+    for idx, cur in enumerate(padded):
+        if bridged:
+            prev = bridged[-1]
+            gap = float(cur["start_sec"]) - float(prev["end_sec"])
+            if 0.0 < gap < 3.5:
+                px1 = float(prev["x_percent"])
+                px2 = px1 + float(prev["width_percent"])
+                cx1 = float(cur["x_percent"])
+                cx2 = cx1 + float(cur["width_percent"])
+                bx1 = round(max(0.05, min(anc_x1, px1 if int(prev.get("line_count") or 1) == 1 else anc_x1, cx1 if int(cur.get("line_count") or 1) == 1 else anc_x1)), 3)
+                bx2 = round(min(0.95, max(anc_x2, px2 if int(prev.get("line_count") or 1) == 1 else anc_x2, cx2 if int(cur.get("line_count") or 1) == 1 else anc_x2)), 3)
+                bw = round(max(anc_w, min(0.86, bx2 - bx1)), 3)
+                bridged.append({
+                    "start_sec": round(float(prev["end_sec"]), 2),
+                    "end_sec": round(float(cur["start_sec"]), 2),
+                    "x_percent": bx1,
+                    "y_percent": round(anc_y, 3),
+                    "width_percent": bw,
+                    "height_percent": round(anc_h, 3),
+                    "region": "bottom_sub",
+                    "line_count": 1,
+                    "sample_text": str((anchor_box or {}).get("sample_text") or prev.get("sample_text") or "")[:40],
+                    "confidence": 0.75,
+                    "anchor_bridged": True,
+                })
+        bridged.append(cur)
+
+    # 5. Smooth adjacent 1-line bands with similar Y & moderate width delta so frosted box glides cleanly without micro-jitter
+    smoothed: List[Dict[str, Any]] = [dict(bridged[0])]
+    for cur in bridged[1:]:
+        prev = smoothed[-1]
+        gap = float(cur["start_sec"]) - float(prev["end_sec"])
+        same_lines = int(prev.get("line_count") or 1) == int(cur.get("line_count") or 1)
+        dy = abs(float(cur["y_percent"]) - float(prev["y_percent"]))
+        dw = abs(float(cur["width_percent"]) - float(prev["width_percent"]))
+        if same_lines and int(cur.get("line_count") or 1) <= 1 and gap <= 0.10 and dy <= 0.025 and dw <= 0.14:
+            x1 = min(float(prev["x_percent"]), float(cur["x_percent"]))
+            y1 = min(float(prev["y_percent"]), float(cur["y_percent"]))
+            x2 = max(float(prev["x_percent"]) + float(prev["width_percent"]), float(cur["x_percent"]) + float(cur["width_percent"]))
+            y2 = max(float(prev["y_percent"]) + float(prev["height_percent"]), float(cur["y_percent"]) + float(cur["height_percent"]))
+            prev["end_sec"] = round(max(float(prev["end_sec"]), float(cur["end_sec"])), 2)
+            prev["x_percent"] = round(x1, 3)
+            prev["y_percent"] = round(y1, 3)
+            prev["width_percent"] = round(min(1.0 - x1, x2 - x1), 3)
+            prev["height_percent"] = round(min(float(max_sub_height or 0.09), max(0.056, y2 - y1)), 3)
+        else:
+            smoothed.append(dict(cur))
+    return smoothed
+
+
 def _track_dynamic_subtitles(
     video_path: str,
     *,
@@ -940,6 +1080,7 @@ def _track_dynamic_subtitles(
     anchor_box: Dict[str, Any],
     segments: Optional[List[Dict[str, Any]]] = None,
     use_easyocr: bool = True,
+    max_sub_height_percent: float = 0.09,
 ) -> List[Dict[str, Any]]:
     """Track subtitle appearance & tight 1..3-line geometry over time ('cắt theo khung chữ, hết câu dài về 1 dòng')."""
     probes = _build_temporal_probes(duration_sec, segments=segments)
@@ -1025,7 +1166,13 @@ def _track_dynamic_subtitles(
                     "end_sec": round(we, 2),
                     **det_alt,
                 })
-    return _merge_adjacent_dynamic_tracks(tracks)
+    raw_merged = _merge_adjacent_dynamic_tracks(tracks)
+    return _stabilize_hybrid_anchor_tracks(
+        raw_merged,
+        duration_sec=duration_sec,
+        max_sub_height=max_sub_height_percent,
+        anchor_box=anchor_box,
+    )
 
 
 def detect_subtitle_band(
@@ -1172,6 +1319,7 @@ def detect_subtitle_band(
             anchor_box=anchor_box,
             segments=segments,
             use_easyocr=use_easyocr,
+            max_sub_height_percent=max_sub_height_percent,
         )
 
     # Summary boxes: in static mode clamp slim height; in dynamic mode allow 2-3 line tracks to keep full height

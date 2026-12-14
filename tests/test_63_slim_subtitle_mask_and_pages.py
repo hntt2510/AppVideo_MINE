@@ -494,3 +494,90 @@ def test_dynamic_ocr_accepts_low_conf_cjk_in_anchor_band_and_rejects_vertical_no
     assert merged[2]["start_sec"] - merged[1]["end_sec"] >= 1.1
 
 
+def test_hybrid_anchor_lock_bridges_white_on_white_blind_spots_and_bursts_multiline():
+    """Hybrid Anchor-Lock holds a slim 1-line cover across <3.5s bright-tape OCR dropouts and bursts to 3 lines."""
+    raw = [
+        {"start_sec": 0.5, "end_sec": 3.5, "x_percent": 0.28, "y_percent": 0.72, "width_percent": 0.44, "height_percent": 0.064, "line_count": 1, "sample_text": "装入蒜泥"},
+        {"start_sec": 3.5, "end_sec": 7.0, "x_percent": 0.24, "y_percent": 0.72, "width_percent": 0.52, "height_percent": 0.066, "line_count": 1, "sample_text": "放冰箱冷冻"},
+        {"start_sec": 7.0, "end_sec": 10.0, "x_percent": 0.26, "y_percent": 0.72, "width_percent": 0.48, "height_percent": 0.065, "line_count": 1, "sample_text": "用的时候"},
+        # 10.0..12.5s intentionally missing (white Chinese subtitle over bright yellow tape / scissors)
+        {"start_sec": 12.5, "end_sec": 16.0, "x_percent": 0.25, "y_percent": 0.72, "width_percent": 0.50, "height_percent": 0.065, "line_count": 1, "sample_text": "贴在扫把上"},
+        {"start_sec": 16.0, "end_sec": 19.8, "x_percent": 0.27, "y_percent": 0.72, "width_percent": 0.46, "height_percent": 0.064, "line_count": 1, "sample_text": "头发全粘上"},
+        # 20.0..23.0s multi-line stacked subtitle (3 lines)
+        {"start_sec": 20.0, "end_sec": 23.0, "x_percent": 0.16, "y_percent": 0.61, "width_percent": 0.68, "height_percent": 0.165, "line_count": 3, "sample_text": "L1 / L2 / L3"},
+        # 23.0..26.0s reverts to slim 1-line
+        {"start_sec": 23.0, "end_sec": 26.0, "x_percent": 0.28, "y_percent": 0.72, "width_percent": 0.44, "height_percent": 0.064, "line_count": 1, "sample_text": "省事又方便"},
+    ]
+    out = subtitle_detector._stabilize_hybrid_anchor_tracks(raw, duration_sec=26.5, max_sub_height=0.09)
+    # Every timestamp in 0..26.5 (especially blind window t=11.2s) must be covered!
+    for ts in [0.2, 2.0, 8.5, 11.2, 12.4, 14.0, 21.5, 24.5, 26.2]:
+        hits = [t for t in out if t["start_sec"] <= ts <= t["end_sec"]]
+        assert hits, f"Expected Hybrid Anchor-Lock to cover ts={ts}s, tracks={out}"
+    # Blind window track must stay slim 1-line (~0.06..0.09 height, not bloated wall)
+    blind_hit = [t for t in out if t["start_sec"] <= 11.2 <= t["end_sec"]][0]
+    assert blind_hit["line_count"] == 1
+    assert 0.056 <= blind_hit["height_percent"] <= 0.09
+    assert blind_hit["width_percent"] <= 0.65
+    # Multi-line track preserves 3 lines, then reverts back to 1-line
+    burst_hit = [t for t in out if t["start_sec"] <= 21.5 <= t["end_sec"]][0]
+    after_hit = [t for t in out if t["start_sec"] <= 24.5 <= t["end_sec"]][0]
+    assert burst_hit["line_count"] == 3 and burst_hit["height_percent"] >= 0.15
+    assert after_hit["line_count"] == 1 and after_hit["height_percent"] <= 0.09
+
+
+def test_retry_job_clears_stale_auto_ocr_tracks_while_preserving_manual_boxes(tmp_path, monkeypatch):
+    from reup_studio import job_store, service
+
+    work_root = tmp_path / "reup_work"
+    monkeypatch.setattr(service, "start_render_async", lambda *a, **k: None)
+
+    src_auto = tmp_path / "src_auto.mp4"
+    src_auto.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    job_auto = job_store.create_job(
+        "https://www.douyin.com/video/7700000000000000881",
+        profile_slug="hay_ho_moi_ngay",
+        mask_mode="auto_ocr",
+        work_root=work_root,
+    )
+    job_store.update_job(
+        job_auto["job_id"],
+        {
+            "status": "done",
+            "source_video": str(src_auto),
+            "segments": [{"id": 1, "start_ms": 0, "end_ms": 2000, "vi_text": "Test"}],
+            "detected_subtitle_band": {"detected": True, "source": "old_stale"},
+            "mask_boxes": [{"x_percent": 0.1, "y_percent": 0.7, "width_percent": 0.5, "height_percent": 0.08}],
+            "dynamic_mask_tracks": [{"start_sec": 0.0, "end_sec": 1.0, "x_percent": 0.1, "y_percent": 0.7, "width_percent": 0.5, "height_percent": 0.08}],
+        },
+        work_root=work_root,
+    )
+    res_auto = service.retry_job(job_auto["job_id"], work_root=str(work_root))
+    assert res_auto["ok"] is True
+    assert res_auto["job"]["dynamic_mask_tracks"] == []
+    assert res_auto["job"]["mask_boxes"] == []
+    assert res_auto["job"]["detected_subtitle_band"] == {}
+
+    # Manual mask_mode keeps manual_mask_boxes intact across retry_job
+    job_man = job_store.create_job(
+        "https://www.douyin.com/video/7700000000000000882",
+        profile_slug="hay_ho_moi_ngay",
+        mask_mode="manual",
+        work_root=work_root,
+    )
+    manual_box = [{"x_percent": 0.12, "y_percent": 0.74, "width_percent": 0.76, "height_percent": 0.08, "region": "manual"}]
+    job_store.update_job(
+        job_man["job_id"],
+        {
+            "status": "done",
+            "source_video": str(src_auto),
+            "segments": [{"id": 1, "start_ms": 0, "end_ms": 2000, "vi_text": "Test"}],
+            "manual_mask_boxes": manual_box,
+        },
+        work_root=work_root,
+    )
+    res_man = service.retry_job(job_man["job_id"], work_root=str(work_root))
+    assert res_man["ok"] is True
+    assert res_man["job"]["manual_mask_boxes"] == manual_box
+
+

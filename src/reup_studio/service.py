@@ -874,6 +874,30 @@ def run_render_stage(
                         if det_r.get("mask_y_percent") is not None:
                             cfg["mask_y_percent"] = float(det_r["mask_y_percent"])
                             cfg["mask_height_percent"] = float(det_r["mask_height_percent"])
+                        job_store.update_job(
+                            job_id,
+                            {
+                                "detected_subtitle_band": det_r,
+                                "mask_boxes": summary_boxes,
+                                "dynamic_mask_tracks": dyn_tracks,
+                            },
+                            work_root=work_root,
+                        )
+                        job_store.append_log(
+                            job_id,
+                            f"🎯 [AI OCR Re-scan] Nguồn={det_r.get('source')} | {len(dyn_tracks)} đoạn che ổn định (bỏ qua {det_r.get('ignored_watermarks_count', 0)} logo góc)",
+                            work_root=work_root,
+                        )
+                    else:
+                        job_store.update_job(
+                            job_id,
+                            {
+                                "detected_subtitle_band": det_r,
+                                "mask_boxes": [],
+                                "dynamic_mask_tracks": [],
+                            },
+                            work_root=work_root,
+                        )
                 except Exception:
                     pass
 
@@ -1281,6 +1305,11 @@ def retry_job(
             else "Đang xếp hàng tải & xử lý lại từ đầu..."
         ),
     }
+    eff_mask_mode = str(job.get("mask_mode") or merged_snap.get("mask_mode") or ("auto_ocr" if merged_snap.get("auto_detect_sub_box", True) else "manual")).lower()
+    if eff_mask_mode != "manual":
+        updates["detected_subtitle_band"] = {}
+        updates["mask_boxes"] = []
+        updates["dynamic_mask_tracks"] = []
     if custom_cookies and custom_cookies.strip():
         updates["has_custom_cookies"] = True
 
