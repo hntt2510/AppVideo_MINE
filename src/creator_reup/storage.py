@@ -892,9 +892,36 @@ class CreatorReupStore:
                 cleared_previous_videos = 0
                 cleared_previous_files = 0
                 if replace_existing:
-                    # Replace warehouse video pool with newly imported JSON while keeping creator_reup_jobs dedup history intact
-                    cleared_previous_videos = int(conn.execute("DELETE FROM creator_videos").rowcount or 0)
-                    cleared_previous_files = int(conn.execute("DELETE FROM creator_raw_files").rowcount or 0)
+                    eff_prof = str(target_profile_slug or "").strip()
+                    if eff_prof:
+                        # Replace ONLY the target Profile Page's video pool (keep other pages & creator_reup_jobs dedup history intact)
+                        cleared_previous_files = int(
+                            conn.execute(
+                                """
+                                DELETE FROM creator_raw_files
+                                WHERE file_id IN (
+                                    SELECT DISTINCT raw_file_id FROM creator_videos
+                                    WHERE target_profile_slug = ? AND COALESCE(raw_file_id, '') != ''
+                                )
+                                AND file_id NOT IN (
+                                    SELECT DISTINCT raw_file_id FROM creator_videos
+                                    WHERE COALESCE(target_profile_slug, '') != ? AND COALESCE(raw_file_id, '') != ''
+                                )
+                                """,
+                                (eff_prof, eff_prof),
+                            ).rowcount
+                            or 0
+                        )
+                        cleared_previous_videos = int(
+                            conn.execute(
+                                "DELETE FROM creator_videos WHERE target_profile_slug = ?",
+                                (eff_prof,),
+                            ).rowcount
+                            or 0
+                        )
+                    else:
+                        cleared_previous_videos = int(conn.execute("DELETE FROM creator_videos").rowcount or 0)
+                        cleared_previous_files = int(conn.execute("DELETE FROM creator_raw_files").rowcount or 0)
                 try:
                     matched_req = self._find_matching_request(
                         conn,
@@ -2549,10 +2576,19 @@ class CreatorReupStore:
                 raise
         return {"reset_count": len(reset_keys), "reset_keys": reset_keys, "skipped_active": skipped_active}
 
-    def get_summary(self) -> Dict[str, Any]:
+    def get_summary(self, *, profile_slug: Optional[str] = None) -> Dict[str, Any]:
+        pslug = str(profile_slug or "").strip()
+        where_sql = ""
+        params: List[Any] = []
+        if pslug and pslug != "all":
+            if pslug == "unassigned":
+                where_sql = "WHERE COALESCE(target_profile_slug, '') = ''"
+            else:
+                where_sql = "WHERE target_profile_slug = ?"
+                params.append(pslug)
         with self._lock, self._connect() as conn:
             counts = conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total_videos,
                     SUM(CASE WHEN filter_status = 'passed' THEN 1 ELSE 0 END) AS passed_count,
@@ -2564,7 +2600,9 @@ class CreatorReupStore:
                     SUM(CASE WHEN dedup_status = 'duplicate_in_queue' THEN 1 ELSE 0 END) AS in_queue_count,
                     SUM(CASE WHEN dedup_status = 'duplicate_processed' THEN 1 ELSE 0 END) AS processed_count
                 FROM creator_videos
-                """
+                {where_sql}
+                """,
+                params,
             ).fetchone()
             req_pending = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM creator_crawl_requests WHERE status = 'awaiting_muse'"

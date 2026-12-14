@@ -21070,7 +21070,7 @@ def api_creator_reup_videos():
             "total_pages": paged["total_pages"],
         },
         "facets": rt["store"].list_facets(),
-        "summary": rt["store"].get_summary(),
+        "summary": rt["store"].get_summary(profile_slug=request.args.get("profile_slug")),
     })
 
 
@@ -21090,7 +21090,7 @@ def api_creator_reup_crawl_assign_profile():
         "crawl_id": crawl_id,
         "profile_slug": profile_slug,
         "facets": rt["store"].list_facets(),
-        "summary": rt["store"].get_summary(),
+        "summary": rt["store"].get_summary(profile_slug=profile_slug or None),
     })
 
 

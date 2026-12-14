@@ -735,3 +735,69 @@ def test_merged_multi_creator_v11_without_crawled_at_or_request_id(tmp_path):
     by_id = {v["source_video_id"]: v for v in vids}
     assert by_id["7600487366117193841"]["creator_name"] == "大奔小唐（摄影师）"
     assert by_id["7695068370659481521"]["creator_name"] == "弥川📸（抓人版）"
+
+
+def test_replace_existing_only_clears_target_profile_and_summary_respects_profile_slug(tmp_path):
+    app_ui.reset_creator_reup_runtime_for_tests(data_dir=str(tmp_path / "cr"))
+    client = app_ui.app.test_client()
+
+    def _make_payload(crawl_id: str, cid: str, vid: str, title: str):
+        return {
+            "schema_version": "1.1",
+            "platform": "douyin",
+            "crawl_id": crawl_id,
+            "creator": {"creator_id": cid, "profile_url": f"https://www.douyin.com/user/{cid}", "display_name": cid},
+            "crawl": {"crawled_at": "2026-12-13T12:00:00Z", "method": "douyin_web_ui", "stop_reason": "profile_exhausted"},
+            "stats": {"listed_count": 1, "qualified_count": 1, "target_count": 1, "stop_reason": "profile_exhausted"},
+            "items": [{
+                "video_id": vid,
+                "video_url": f"https://www.douyin.com/video/{vid}",
+                "creator_id": cid,
+                "content_type": "video",
+                "title": title,
+                "likes": 25000,
+                "duration_seconds": 30,
+                "published_at": "2026-12-12T10:00:00Z",
+                "views": None,
+            }],
+        }
+
+    # Import hay_ho_moi_ngay first
+    r1 = client.post(
+        "/api/creator_reup/import_json",
+        json={"payload": _make_payload("ccr_hh_1", "C_HH_1", "7700000000000001001", "Mẹo 1"), "target_profile_slug": "hay_ho_moi_ngay", "replace_existing": True},
+    )
+    assert r1.status_code == 200
+
+    # Now import san_anh_bo_bien with replace_existing=True: MUST NOT wipe hay_ho_moi_ngay!
+    r2 = client.post(
+        "/api/creator_reup/import_json",
+        json={"payload": _make_payload("ccr_sa_1", "C_SA_1", "7700000000000002001", "Biển 1"), "target_profile_slug": "san_anh_bo_bien", "replace_existing": True},
+    )
+    assert r2.status_code == 200
+    assert r2.get_json()["import_result"]["cleared_previous_videos"] == 0
+
+    # Replace san_anh_bo_bien with a new batch: clears only Biển 1 (1 item), keeps Mẹo 1!
+    r3 = client.post(
+        "/api/creator_reup/import_json",
+        json={"payload": _make_payload("ccr_sa_2", "C_SA_2", "7700000000000002002", "Biển 2"), "target_profile_slug": "san_anh_bo_bien", "replace_existing": True},
+    )
+    assert r3.status_code == 200
+    assert r3.get_json()["import_result"]["cleared_previous_videos"] == 1
+
+    q_hh = client.get("/api/creator_reup/videos?profile_slug=hay_ho_moi_ngay&dedup_status=all").get_json()
+    assert len(q_hh["videos"]) == 1
+    assert q_hh["videos"][0]["source_video_id"] == "7700000000000001001"
+    assert q_hh["summary"]["total_videos"] == 1
+    assert q_hh["summary"]["new_count"] == 1
+
+    q_sa = client.get("/api/creator_reup/videos?profile_slug=san_anh_bo_bien&dedup_status=all").get_json()
+    assert len(q_sa["videos"]) == 1
+    assert q_sa["videos"][0]["source_video_id"] == "7700000000000002002"
+    assert q_sa["summary"]["total_videos"] == 1
+
+    # Filtering empty profile must show 0 in summary tabs too, not leak another page's counts
+    q_empty = client.get("/api/creator_reup/videos?profile_slug=other_page&dedup_status=all").get_json()
+    assert q_empty["videos"] == []
+    assert q_empty["summary"]["total_videos"] == 0
+    assert q_empty["summary"]["new_count"] == 0
