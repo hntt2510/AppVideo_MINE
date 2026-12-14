@@ -581,3 +581,120 @@ def test_retry_job_clears_stale_auto_ocr_tracks_while_preserving_manual_boxes(tm
     assert res_man["job"]["manual_mask_boxes"] == manual_box
 
 
+def test_qa_verify_never_deletes_confirmed_cjk_tracks_when_masked_preview_hides_text(tmp_path, monkeypatch):
+    """When frosted preview cleanly hides CJK text, Gemini QA seeing chinese_sub_visible=False must NOT wipe confirmed CJK tracks."""
+    fr = tmp_path / "cjk_frame.jpg"
+    Image.new("RGB", (540, 960), (20, 20, 20)).save(fr)
+
+    monkeypatch.setattr(subtitle_detector, "_scan_masked_preview_for_leaked_subtitles", lambda *a, **k: [])
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_run_gemini_vision_qa",
+        lambda *a, **k: {
+            "passed": False,
+            "chinese_sub_visible": False,
+            "exposed_src_boxes": [],
+            "mask_wrong_position": True,
+            "vn_sub_aligned": True,
+            "reason": "No Chinese visible on already-masked preview",
+        },
+    )
+    cand_boxes = [{"x_percent": 0.10, "y_percent": 0.71, "width_percent": 0.80, "height_percent": 0.09, "region": "bottom_sub", "sample_text": "放冰箱冷冻"}]
+    cand_tracks = [
+        {"start_sec": 0.0, "end_sec": 12.0, "x_percent": 0.15, "y_percent": 0.71, "width_percent": 0.70, "height_percent": 0.09, "region": "bottom_sub", "sample_text": "放冰箱冷冻"},
+        {"start_sec": 12.0, "end_sec": 30.0, "x_percent": 0.12, "y_percent": 0.71, "width_percent": 0.76, "height_percent": 0.09, "region": "bottom_sub", "sample_text": "大小网格各来一片"},
+    ]
+    qa_res = subtitle_detector.qa_verify_and_refine_subtitle_mask(
+        str(fr),
+        str(tmp_path / "qa_cjk"),
+        duration_sec=30.0,
+        src_w=1080,
+        src_h=1920,
+        mask_boxes=cand_boxes,
+        dynamic_tracks=cand_tracks,
+        use_gemini=True,
+        use_easyocr=False,
+    )
+    assert qa_res["clear_all_masks"] is False
+    assert len(qa_res["mask_boxes"]) == 1
+    assert len(qa_res["dynamic_mask_tracks"]) == 2
+
+
+def test_render_endpoint_resets_stale_ocr_and_rotates_bgm(tmp_path, monkeypatch):
+    """POST /api/reup/jobs/<id>/render clears stale auto_ocr tracks and moves previous BGM into exclude_bgm_filenames."""
+    import app_ui
+    import bgm_drive_sync
+    from reup_studio import job_store, service
+
+    work_root = tmp_path / "reup_jobs_isolated"
+    work_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(job_store, "DEFAULT_REUP_WORK_DIR", work_root)
+    monkeypatch.setattr(reup_settings, "DEFAULT_REUP_SETTINGS_PATH", tmp_path / "reup_settings.json")
+    monkeypatch.setattr(reup_settings, "DEFAULT_PROFILE_SETTINGS_PATH", tmp_path / "reup_profile_settings.json")
+
+    render_calls = []
+    monkeypatch.setattr(service, "start_render_async", lambda jid, **kw: render_calls.append((jid, kw)))
+
+    src_mp4 = tmp_path / "ready_src.mp4"
+    src_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    job = job_store.create_job(
+        "https://www.douyin.com/video/7700000000000000991",
+        profile_slug="hay_ho_moi_ngay",
+        mask_mode="auto_ocr",
+        work_root=work_root,
+    )
+    jid = job["job_id"]
+    job_store.update_job(
+        jid,
+        {
+            "status": "done",
+            "output_filename": "reup/hay_ho_moi_ngay/old_clip/old_clip.mp4",
+            "source_video": str(src_mp4),
+            "segments": [{"id": 1, "start_ms": 0, "end_ms": 2500, "vi_text": "Câu thử nghiệm"}],
+            "selected_bgm": {"filename": "My_Sunset_Feint.mp3", "display_name": "My Sunset — Feint", "path": str(src_mp4)},
+            "detected_subtitle_band": {"detected": True, "source": "old"},
+            "mask_boxes": [{"x_percent": 0.1, "y_percent": 0.7, "width_percent": 0.8, "height_percent": 0.09}],
+            "dynamic_mask_tracks": [{"start_sec": 0.0, "end_sec": 5.0, "x_percent": 0.1, "y_percent": 0.7, "width_percent": 0.8, "height_percent": 0.09}],
+        },
+        work_root=work_root,
+    )
+
+    client = app_ui.app.test_client()
+    resp = client.post(f"/api/reup/jobs/{jid}/render", json={"override_settings": {"bgm_choice": "auto_ai"}})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["success"] is True
+    assert body["mode"] == "render"
+    assert len(render_calls) == 1
+
+    updated = job_store.get_job(jid, work_root=work_root)
+    assert updated["dynamic_mask_tracks"] == []
+    assert updated["mask_boxes"] == []
+    assert updated["selected_bgm"] is None
+    assert "My_Sunset_Feint.mp3" in updated["exclude_bgm_filenames"]
+
+    # Also verify select_bgm_for_script skips single-track primary mood in recent_filenames to pick a fresh track
+    bgm_dir = tmp_path / "bgm_files"
+    bgm_dir.mkdir(parents=True, exist_ok=True)
+    t1 = bgm_dir / "My_Sunset_Feint.mp3"
+    t2 = bgm_dir / "Fresh_Lofi_Beat.mp3"
+    t1.write_bytes(b"ID3" + b"\x00" * 8192)
+    t2.write_bytes(b"ID3" + b"\x00" * 8192)
+    fake_manifest = {
+        "items": [
+            {"id": "1", "filename": "My_Sunset_Feint.mp3", "name": "My Sunset", "category": "upbeat", "has_vocal": False},
+            {"id": "2", "filename": "Fresh_Lofi_Beat.mp3", "name": "Fresh Lofi", "category": "lofi", "has_vocal": False},
+        ]
+    }
+    monkeypatch.setattr(bgm_drive_sync, "load_bgm_manifest", lambda *a, **kw: fake_manifest)
+    picked = bgm_drive_sync.select_bgm_for_script(
+        "auto_ai",
+        script_bgm_mood=["upbeat", "lofi"],
+        recent_filenames=["My_Sunset_Feint.mp3"],
+        bgm_dir=bgm_dir,
+    )
+    assert picked is not None
+    assert picked["filename"] == "Fresh_Lofi_Beat.mp3"
+
+

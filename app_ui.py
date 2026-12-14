@@ -20572,26 +20572,20 @@ def api_reup_job_retry(job_id: str):
 
 @app.route("/api/reup/jobs/<job_id>/render", methods=["POST"])
 def api_reup_job_render(job_id: str):
-    """Render lại Job Reup từ bước TTS (nếu thiếu source/thoại thì tự chạy lại prepare tại chỗ)."""
+    """Render lại Job Reup từ bước TTS (xóa cache OCR cũ, xoay sang BGM khác, render lại MP4; nếu thiếu source thì prepare lại)."""
     import reup_studio
-    job = reup_studio.get_job(job_id)
-    if not job:
-        return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
+
     body = request.get_json(silent=True) or {}
     override_cfg = body.get("override_settings") if isinstance(body.get("override_settings"), dict) else None
-    if reup_studio.has_ready_source_for_render(job):
-        reup_studio.job_store.update_job(
-            job_id,
-            {"status": "queued", "step": "queued", "progress": 52, "error": "", "message": "Đang xếp hàng render lại từ TTS..."},
-        )
-        reup_studio.start_render_async(job_id, override_settings=override_cfg)
-        return jsonify({"success": True, "job_id": job_id, "mode": "render", "job": reup_studio.get_job(job_id)})
     res = reup_studio.retry_job(
         job_id,
         custom_cookies=str(body.get("custom_cookies") or ""),
+        force_prepare=False,
         override_settings=override_cfg,
         auto_render=True,
     )
+    if res.get("error") == "not_found":
+        return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
     if res.get("skipped"):
         return jsonify({
             "success": False,
@@ -20599,7 +20593,7 @@ def api_reup_job_render(job_id: str):
             "error": "Job này đang chạy hoặc đang chờ trong hàng đợi.",
             "job": res.get("job"),
         }), 409
-    return jsonify({"success": True, "job_id": job_id, "mode": res.get("mode", "prepare_and_render"), "job": res.get("job")})
+    return jsonify({"success": True, "job_id": job_id, "mode": res.get("mode", "render"), "job": res.get("job")})
 
 
 @app.route("/api/reup/jobs/<job_id>/preview_frame", methods=["GET"])

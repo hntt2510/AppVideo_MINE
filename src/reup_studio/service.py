@@ -739,9 +739,17 @@ def run_render_stage(
         bgm_file_override: Optional[str] = None
         bgm_choice_val = str(cfg.get("bgm_choice") or "auto_ai")
         if bgm_choice_val.strip().lower() != "none" and float(cfg.get("bgm_volume") or 0.0) > 0:
+            excl_bgms = [str(x).strip() for x in (job.get("exclude_bgm_filenames") or []) if str(x).strip()]
+            excl_low = {x.lower() for x in excl_bgms}
             prev_bgm = job.get("selected_bgm") if isinstance(job.get("selected_bgm"), dict) else None
             prev_bgm_path = str(prev_bgm.get("path") or "").strip() if prev_bgm else ""
-            if bgm_choice_val.strip().lower() == "auto_ai" and prev_bgm_path and os.path.isfile(prev_bgm_path):
+            prev_bgm_fn = str((prev_bgm or {}).get("filename") or os.path.basename(prev_bgm_path)).strip()
+            if (
+                bgm_choice_val.strip().lower() == "auto_ai"
+                and prev_bgm_path
+                and os.path.isfile(prev_bgm_path)
+                and prev_bgm_fn.lower() not in excl_low
+            ):
                 bgm_sel = dict(prev_bgm)
                 bgm_file_override = prev_bgm_path
                 job_store.append_log(
@@ -752,7 +760,7 @@ def run_render_stage(
             else:
                 try:
                     import bgm_drive_sync
-                    recent_bgm_files: List[str] = []
+                    recent_bgm_files: List[str] = list(excl_bgms)
                     cur_prof = str(job.get("profile_slug") or "default").strip()
                     try:
                         for oj in job_store.list_jobs(work_root=work_root):
@@ -760,9 +768,11 @@ def run_render_stage(
                                 continue
                             sb = oj.get("selected_bgm")
                             if isinstance(sb, dict) and sb.get("filename"):
-                                recent_bgm_files.append(str(sb["filename"]))
+                                fn_s = str(sb["filename"]).strip()
+                                if fn_s and fn_s not in recent_bgm_files:
+                                    recent_bgm_files.append(fn_s)
                     except Exception:
-                        recent_bgm_files = []
+                        recent_bgm_files = list(excl_bgms)
                     bgm_sel = bgm_drive_sync.select_bgm_for_script(
                         bgm_choice=bgm_choice_val,
                         title=str(job.get("title") or ""),
@@ -773,7 +783,7 @@ def run_render_stage(
                         profile_slug=cur_prof,
                         script_bgm_mood=job.get("bgm_mood"),
                         script_bgm_reason=str(job.get("bgm_reason") or ""),
-                        recent_filenames=recent_bgm_files[:3],
+                        recent_filenames=recent_bgm_files[:8],
                     )
                     if bgm_sel and bgm_sel.get("path"):
                         bgm_file_override = bgm_sel["path"]
@@ -1305,17 +1315,32 @@ def retry_job(
             else "Đang xếp hàng tải & xử lý lại từ đầu..."
         ),
     }
+    is_rerender = bool(job.get("output_filename") or cur_status != "ready_for_edit")
     eff_mask_mode = str(job.get("mask_mode") or merged_snap.get("mask_mode") or ("auto_ocr" if merged_snap.get("auto_detect_sub_box", True) else "manual")).lower()
-    if eff_mask_mode != "manual":
+    if eff_mask_mode != "manual" and is_rerender:
         updates["detected_subtitle_band"] = {}
         updates["mask_boxes"] = []
         updates["dynamic_mask_tracks"] = []
+
+    bgm_low = str(merged_snap.get("bgm_choice") or "auto_ai").strip().lower()
+    if is_rerender and (bgm_low in ("", "auto", "auto_ai", "random") or bgm_low.startswith("tag:")):
+        prev_bgm_d = job.get("selected_bgm") if isinstance(job.get("selected_bgm"), dict) else {}
+        prev_fn = str(prev_bgm_d.get("filename") or os.path.basename(str(prev_bgm_d.get("path") or ""))).strip()
+        old_excl = [str(x).strip() for x in (job.get("exclude_bgm_filenames") or []) if str(x).strip()]
+        new_excl = ([prev_fn] if prev_fn else []) + [x for x in old_excl if x != prev_fn]
+        updates["selected_bgm"] = None
+        updates["exclude_bgm_filenames"] = new_excl[:6]
+
     if custom_cookies and custom_cookies.strip():
         updates["has_custom_cookies"] = True
 
     job_store.append_log(
         job_id,
-        "🔄 Chạy lại Job tại chỗ (tái sử dụng đúng job_id, không tạo bản trùng)...",
+        (
+            "🎬 Render lại tại chỗ: giữ cache TTS câu không đổi, quét lại OCR, đổi BGM mới & dựng MP4 từ đầu..."
+            if can_render_directly
+            else "🔁 Tạo lại từ đầu tại chỗ (tái sử dụng đúng job_id, không tạo bản trùng): bóc dịch thoại mới, quét OCR, đổi BGM & dựng MP4..."
+        ),
         work_root=work_root,
     )
     updated_job = job_store.update_job(job_id, updates, work_root=work_root) or job

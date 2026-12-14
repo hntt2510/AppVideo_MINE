@@ -1826,6 +1826,57 @@ def _run_gemini_vision_qa(
     return None
 
 
+def _raw_samples_have_bottom_cjk(
+    samples: List[Tuple[float, Any]],
+    *,
+    ignore_watermarks: bool = True,
+    use_easyocr: bool = True,
+) -> bool:
+    """Verify on UNMASKED raw source frames whether burned-in Chinese glyphs exist before allowing QA to drop masks."""
+    if not use_easyocr or not samples:
+        return False
+    try:
+        reader = _get_easyocr_reader()
+    except Exception:
+        return False
+    for _ts, rgb_src in samples[:4]:
+        if rgb_src is None:
+            continue
+        fh, fw = rgb_src.shape[:2]
+        if fh < 64 or fw < 64:
+            continue
+        sy0 = int(round(fh * 0.48))
+        sy1 = int(round(fh * 0.96))
+        strip = rgb_src[sy0:sy1, :]
+        try:
+            res = reader.readtext(strip, detail=1, paragraph=False, text_threshold=0.55, low_text=0.30)
+        except TypeError:
+            res = reader.readtext(strip, detail=1, paragraph=False)
+        except Exception:
+            continue
+        sh = max(1, sy1 - sy0)
+        for box, txt, _conf in (res or []):
+            t_clean = str(txt or "").strip()
+            cjk_n = sum(1 for ch in t_clean if "\u4e00" <= ch <= "\u9fff")
+            if cjk_n < 1:
+                continue
+            xs = [pt[0] for pt in box]
+            ys = [pt[1] for pt in box]
+            x1 = max(0.0, min(xs) / float(fw))
+            x2 = min(1.0, max(xs) / float(fw))
+            y1 = (sy0 + max(0.0, min(ys))) / float(fh)
+            y2 = (sy0 + min(float(sh), max(ys))) / float(fh)
+            bw, bh = max(0.01, x2 - x1), max(0.01, y2 - y1)
+            if bh > 0.16 and bw < bh * 1.1:
+                continue
+            cand = {"x_percent": x1, "y_percent": y1, "width_percent": bw, "height_percent": bh, "region": "bottom_sub"}
+            if ignore_watermarks and _is_corner_watermark(cand):
+                continue
+            if bw >= 0.06:
+                return True
+    return False
+
+
 def qa_verify_and_refine_subtitle_mask(
     source_video: str,
     work_dir: str,
@@ -1856,6 +1907,13 @@ def qa_verify_and_refine_subtitle_mask(
 
     cand_boxes = [dict(b) for b in (mask_boxes or []) if isinstance(b, dict)]
     cand_tracks = [dict(t) for t in (dynamic_tracks or []) if isinstance(t, dict)]
+    has_cjk_evidence = (
+        any(
+            any("\u4e00" <= ch <= "\u9fff" for ch in str(b.get("sample_text") or ""))
+            for b in (cand_boxes + cand_tracks)
+        )
+        or len(cand_tracks) >= 2
+    )
     samples = _read_qa_sample_frames(source_video, duration_sec, segments=segments, max_samples=4)
     if not samples:
         return {
@@ -1929,7 +1987,7 @@ def qa_verify_and_refine_subtitle_mask(
         if gemini_res and gemini_res.get("reason"):
             reasons.append(gemini_res["reason"])
 
-        # Remove unnecessary mask if source video has ZERO Chinese subtitles and Gemini flagged misplaced mask
+        # Remove unnecessary mask ONLY if source video truly has ZERO Chinese subtitles (never wipe confirmed CJK masks!)
         if (
             gemini_res
             and gemini_res.get("chinese_sub_visible") is False
@@ -1937,6 +1995,12 @@ def qa_verify_and_refine_subtitle_mask(
             and not ocr_leaks
             and (cur_boxes or cur_tracks)
         ):
+            raw_has_cjk = has_cjk_evidence or _raw_samples_have_bottom_cjk(
+                samples, ignore_watermarks=ignore_watermarks, use_easyocr=use_easyocr
+            )
+            if raw_has_cjk:
+                reasons.append("qa_kept_confirmed_cjk_mask")
+                break
             cur_boxes = []
             cur_tracks = []
             clear_dyn = True

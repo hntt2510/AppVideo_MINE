@@ -875,11 +875,13 @@ def select_bgm_for_script(
 
     recent_set = {str(fn).strip().lower() for fn in (recent_filenames or []) if str(fn).strip()}
 
-    def _pick_from_pool(pool: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def _pick_from_pool(pool: List[Dict[str, Any]], *, allow_recent_fallback: bool = True) -> Optional[Dict[str, Any]]:
         if not pool:
             return None
         fresh = [it for it in pool if str(it.get("filename") or "").lower() not in recent_set]
-        cands = fresh or pool
+        if not fresh and not allow_recent_fallback:
+            return None
+        cands = list(fresh or pool)
         random.shuffle(cands)
         for cand in cands:
             resolved = _materialize_track_item(cand, oauth_token=oauth_token, bgm_dir=bgm_dir)
@@ -917,7 +919,24 @@ def select_bgm_for_script(
             picked["reason"] = f"Theo tag Drive `{tag_key}`"
             return picked
 
-    # 3. AI Concept / Context selection across Drive catalog only
+    # 3. Pure random across safe Drive catalog (always prefers unplayed tracks not in recent_set)
+    drive_inst = [it for it in drive_items if not it.get("has_vocal")]
+    safe_drive = [it for it in drive_inst if not _match_item_category(it, "horror")]
+    if low == "random":
+        picked = (
+            _pick_from_pool(safe_drive, allow_recent_fallback=False)
+            or _pick_from_pool(drive_inst, allow_recent_fallback=False)
+            or _pick_from_pool(safe_drive)
+            or _pick_from_pool(drive_inst)
+            or _pick_from_pool(drive_items)
+        )
+        if picked:
+            picked["mood_tags"] = [picked["category"]]
+            picked["reason"] = "Chọn ngẫu nhiên bài mới từ kho Drive"
+            return picked
+        return None
+
+    # 4. AI Concept / Context selection across Drive catalog (strictly prefer fresh tracks across moods before repeating)
     moods, reason_text = infer_bgm_mood_from_script(
         title=title,
         caption=caption,
@@ -927,18 +946,30 @@ def select_bgm_for_script(
         script_bgm_mood=script_bgm_mood,
         script_bgm_reason=script_bgm_reason,
     )
-    drive_inst = [it for it in drive_items if not it.get("has_vocal")]
 
     for mood in moods:
         d_cands = [it for it in drive_inst if _match_item_category(it, mood)]
-        picked = _pick_from_pool(d_cands)
+        picked = _pick_from_pool(d_cands, allow_recent_fallback=False)
+        if picked:
+            picked["mood_tags"] = moods
+            picked["reason"] = reason_text
+            return picked
+
+    picked_fresh_safe = _pick_from_pool(safe_drive, allow_recent_fallback=False)
+    if picked_fresh_safe:
+        picked_fresh_safe["mood_tags"] = moods
+        picked_fresh_safe["reason"] = reason_text
+        return picked_fresh_safe
+
+    for mood in moods:
+        d_cands = [it for it in drive_inst if _match_item_category(it, mood)]
+        picked = _pick_from_pool(d_cands, allow_recent_fallback=True)
         if picked:
             picked["mood_tags"] = moods
             picked["reason"] = reason_text
             return picked
 
     # Last safe Drive-only fallback: exclude horror when script wasn't horror
-    safe_drive = [it for it in drive_inst if not _match_item_category(it, "horror")]
     picked = _pick_from_pool(safe_drive) or _pick_from_pool(drive_inst) or _pick_from_pool(drive_items)
     if picked:
         picked["mood_tags"] = moods
