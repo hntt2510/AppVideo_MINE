@@ -968,28 +968,26 @@ def _stabilize_hybrid_anchor_tracks(
     if not is_continuous_sub:
         return ordered
 
-    # 1. Compute slim 1-line anchor stats across detected single-line hits
+    # 1. Compute slim 1-line anchor stats across detected single-line hits (tight median height, not bloated max)
     single_hits = [t for t in ordered if int(t.get("line_count") or 1) <= 1] or ordered
     y1s = [float(t["y_percent"]) for t in single_hits]
-    y2s = [float(t["y_percent"]) + float(t["height_percent"]) for t in single_hits]
+    hs = [float(t["height_percent"]) for t in single_hits]
     x1s = [float(t["x_percent"]) for t in single_hits]
     x2s = [float(t["x_percent"]) + float(t["width_percent"]) for t in single_hits]
 
-    anc_y = max(0.45, _percentile_sorted(y1s, 0.25) - 0.002)
-    anc_y2 = min(0.96, _percentile_sorted(y2s, 0.75) + 0.003)
-    anc_h = max(0.056, min(float(max_sub_height or 0.09), max(0.056, anc_y2 - anc_y)))
+    anc_y = max(0.45, _percentile_sorted(y1s, 0.40))
+    anc_h = max(0.056, min(float(max_sub_height or 0.09), 0.072, _percentile_sorted(hs, 0.55) + 0.004))
     if anc_y + anc_h > 0.96:
         anc_y = max(0.45, 0.96 - anc_h)
 
-    anc_x1 = max(0.05, _percentile_sorted(x1s, 0.20) - 0.025)
-    anc_x2 = min(0.95, _percentile_sorted(x2s, 0.80) + 0.025)
-    # Guarantee a balanced centered minimum width for 1-line anchor so partial edge-faded glyphs stay covered
-    if (anc_x2 - anc_x1) < 0.56 and abs(((anc_x1 + anc_x2) * 0.5) - 0.5) <= 0.12:
-        anc_x1 = min(anc_x1, 0.21)
-        anc_x2 = max(anc_x2, 0.79)
-    anc_w = max(0.32, min(0.86, anc_x2 - anc_x1))
+    anc_x1 = max(0.08, _percentile_sorted(x1s, 0.35) - 0.015)
+    anc_x2 = min(0.92, _percentile_sorted(x2s, 0.65) + 0.015)
+    if (anc_x2 - anc_x1) < 0.44 and abs(((anc_x1 + anc_x2) * 0.5) - 0.5) <= 0.12:
+        anc_x1 = min(anc_x1, 0.28)
+        anc_x2 = max(anc_x2, 0.72)
+    anc_w = max(0.32, min(0.76, anc_x2 - anc_x1))
 
-    # 2. Apply horizontal/vertical anchor locking on 1-line tracks so pale edge glyphs never peek out
+    # 2. Hug each 1-line hit's real width tightly (+1.5% margin); only pad to centered anchor when pale/low-conf partial hit
     padded: List[Dict[str, Any]] = []
     for t in ordered:
         nt = dict(t)
@@ -1001,14 +999,16 @@ def _stabilize_hybrid_anchor_tracks(
         conf_v = float(nt.get("confidence") or 0.0)
         if lc <= 1:
             if abs(y - anc_y) > 0.10 and conf_v < 0.25:
-                # Off-band low-conf product/background artifact -> snap back to clean slim anchor band
                 nx, ny, nw, nh = anc_x1, anc_y, anc_w, anc_h
             else:
-                nx = max(0.04, min(x - 0.025, anc_x1)) if abs(y - anc_y) <= 0.08 else max(0.04, x - 0.022)
-                nx2 = min(0.96, max(x + w + 0.025, anc_x2)) if abs(y - anc_y) <= 0.08 else min(0.96, x + w + 0.022)
+                nx = max(0.04, x - 0.015)
+                nx2 = min(0.96, x + w + 0.015)
+                if (nx2 - nx) < 0.44 and conf_v < 0.30 and abs(y - anc_y) <= 0.06:
+                    nx = min(nx, 0.28)
+                    nx2 = max(nx2, 0.72)
                 nw = min(1.0 - nx, nx2 - nx)
-                nh = max(anc_h, min(float(max_sub_height or 0.09), h + 0.006))
-                ny = anc_y if abs(y - anc_y) <= 0.045 else (min(y, anc_y) if abs(y - anc_y) <= 0.07 else y)
+                nh = max(0.056, min(float(max_sub_height or 0.09), 0.072, h + 0.004))
+                ny = anc_y if abs(y - anc_y) <= 0.035 else y
             nt["x_percent"] = round(nx, 3)
             nt["y_percent"] = round(ny, 3)
             nt["width_percent"] = round(nw, 3)
@@ -1058,16 +1058,15 @@ def _stabilize_hybrid_anchor_tracks(
         same_lines = int(prev.get("line_count") or 1) == int(cur.get("line_count") or 1)
         dy = abs(float(cur["y_percent"]) - float(prev["y_percent"]))
         dw = abs(float(cur["width_percent"]) - float(prev["width_percent"]))
-        if same_lines and int(cur.get("line_count") or 1) <= 1 and gap <= 0.10 and dy <= 0.025 and dw <= 0.14:
+        if same_lines and int(cur.get("line_count") or 1) <= 1 and gap <= 0.10 and dy <= 0.015 and dw <= 0.06:
             x1 = min(float(prev["x_percent"]), float(cur["x_percent"]))
             y1 = min(float(prev["y_percent"]), float(cur["y_percent"]))
             x2 = max(float(prev["x_percent"]) + float(prev["width_percent"]), float(cur["x_percent"]) + float(cur["width_percent"]))
-            y2 = max(float(prev["y_percent"]) + float(prev["height_percent"]), float(cur["y_percent"]) + float(cur["height_percent"]))
             prev["end_sec"] = round(max(float(prev["end_sec"]), float(cur["end_sec"])), 2)
             prev["x_percent"] = round(x1, 3)
             prev["y_percent"] = round(y1, 3)
             prev["width_percent"] = round(min(1.0 - x1, x2 - x1), 3)
-            prev["height_percent"] = round(min(float(max_sub_height or 0.09), max(0.056, y2 - y1)), 3)
+            prev["height_percent"] = round(min(0.074, max(float(prev["height_percent"]), float(cur["height_percent"]))), 3)
         else:
             smoothed.append(dict(cur))
     return smoothed
