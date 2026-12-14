@@ -452,3 +452,45 @@ def test_ass_adaptive_multiline_fills_tall_track_and_reverts_to_1line(tmp_path):
     assert all("\\N" not in ln for ln in after_multi_events), "Must revert to normal 1-line mode once tall dialogue ends"
 
 
+def test_dynamic_ocr_accepts_low_conf_cjk_in_anchor_band_and_rejects_vertical_noise(monkeypatch):
+    """Low/zero CRNN conf horizontal CJK boxes in active band stay covered; vertical/object noise is dropped."""
+    import numpy as np
+
+    class FakeReader:
+        def readtext(self, arr, detail=1, paragraph=False, text_threshold=0.55, low_text=0.30):
+            sh, sw = arr.shape[:2]
+            return [
+                # Vertical edge noise ("|") spanning tall section
+                ([[int(sw * 0.09), 0], [int(sw * 0.19), 0], [int(sw * 0.19), int(sh * 0.62)], [int(sw * 0.09), int(sh * 0.62)]], "|", 0.01),
+                # Short non-CJK tape label ("C") with high confidence
+                ([[int(sw * 0.05), int(sh * 0.72)], [int(sw * 0.11), int(sh * 0.72)], [int(sw * 0.11), int(sh * 0.78)], [int(sw * 0.05), int(sh * 0.78)]], "C", 0.90),
+                # Stylized white Chinese subtitle over yellow tape: CRAFT localized box cleanly but CRNN conf=0.05
+                ([[int(sw * 0.22), int(sh * 0.45)], [int(sw * 0.78), int(sh * 0.45)], [int(sw * 0.78), int(sh * 0.63)], [int(sw * 0.22), int(sh * 0.63)]], "斜着剪出小尖角", 0.05),
+            ]
+
+    monkeypatch.setattr(subtitle_detector, "_get_easyocr_reader", lambda: FakeReader())
+    dummy_strip = np.zeros((180, 540, 3), dtype=np.uint8)
+    det = subtitle_detector._detect_sub_in_strip_numpy(
+        dummy_strip,
+        0.57,
+        0.90,
+        use_easyocr=True,
+        anchor_box={"y_percent": 0.71, "height_percent": 0.09},
+    )
+    assert det is not None
+    assert det["sample_text"] == "斜着剪出小尖角"
+    assert 0.20 <= det["x_percent"] <= 0.23
+    assert 0.55 <= det["width_percent"] <= 0.60
+    assert 0.05 <= det["height_percent"] <= 0.08
+
+    # Bridge tiny transition gap <= 0.35s between different-width tracks without merging boxes; preserve >= 1s gap
+    merged = subtitle_detector._merge_adjacent_dynamic_tracks([
+        {"start_sec": 1.0, "end_sec": 2.0, "x_percent": 0.30, "y_percent": 0.72, "width_percent": 0.40, "height_percent": 0.06, "line_count": 1},
+        {"start_sec": 2.25, "end_sec": 3.4, "x_percent": 0.18, "y_percent": 0.72, "width_percent": 0.64, "height_percent": 0.06, "line_count": 1},
+        {"start_sec": 4.6, "end_sec": 5.8, "x_percent": 0.28, "y_percent": 0.72, "width_percent": 0.44, "height_percent": 0.06, "line_count": 1},
+    ])
+    assert len(merged) == 3
+    assert merged[0]["end_sec"] == merged[1]["start_sec"] == 2.12
+    assert merged[2]["start_sec"] - merged[1]["end_sec"] >= 1.1
+
+

@@ -692,7 +692,7 @@ def _detect_with_pillow_heuristic(frames: List[Path], crop_bottom_ratio: float =
 def _build_temporal_probes(
     duration_sec: float,
     segments: Optional[List[Dict[str, Any]]] = None,
-    max_probes: int = 64,
+    max_probes: int = 96,
 ) -> List[Tuple[float, float, float]]:
     """Build (probe_time_sec, window_start_sec, window_end_sec) tuples, slicing long segments at cut cadence."""
     dur = max(0.5, float(duration_sec or 0.0))
@@ -710,9 +710,9 @@ def _build_temporal_probes(
             if e_sec <= s_sec + 0.08:
                 continue
             span = e_sec - s_sec
-            # Subdivide long sentences (> 2.1s) so subtitle line swaps / 2-3 line wraps cut cleanly at frame time
-            if span > 2.1:
-                n_sub = max(2, min(6, int(math.ceil(span / 1.25))))
+            # Subdivide segments (> 1.5s) into ~0.95s windows so subtitle line swaps cut cleanly at frame time
+            if span > 1.5:
+                n_sub = max(2, min(8, int(math.ceil(span / 0.95))))
                 sub_len = span / float(n_sub)
                 for k in range(n_sub):
                     ws = s_sec + k * sub_len
@@ -720,6 +720,15 @@ def _build_temporal_probes(
                     raw_windows.append((ws, we))
             else:
                 raw_windows.append((s_sec, e_sec))
+
+        # Close tiny unprobed speech pauses (<= 0.45s) while leaving genuine longer pauses (> 0.45s) separate
+        for idx in range(len(raw_windows) - 1):
+            ps, pe = raw_windows[idx]
+            ns, ne = raw_windows[idx + 1]
+            if 0.0 < (ns - pe) <= 0.45:
+                mid = (pe + ns) * 0.5
+                raw_windows[idx] = (ps, mid)
+                raw_windows[idx + 1] = (mid, ne)
 
         step = max(1, math.ceil(len(raw_windows) / float(max_probes)))
         for idx in range(0, len(raw_windows), step):
@@ -780,6 +789,7 @@ def _detect_sub_in_strip_numpy(
     strip_y1: float,
     *,
     use_easyocr: bool = True,
+    anchor_box: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Detect tight bounding box of active subtitle text inside a horizontal strip crop [strip_y0..strip_y1]."""
     sh, sw = strip_rgb.shape[:2]
@@ -789,15 +799,19 @@ def _detect_sub_in_strip_numpy(
     if use_easyocr:
         try:
             reader = _get_easyocr_reader()
-            results = reader.readtext(strip_rgb, detail=1, paragraph=False)
+            try:
+                results = reader.readtext(strip_rgb, detail=1, paragraph=False, text_threshold=0.55, low_text=0.30)
+            except TypeError:
+                results = reader.readtext(strip_rgb, detail=1, paragraph=False)
+            if anchor_box:
+                anchor_yc = float(anchor_box.get("y_percent") or 0.72) + float(anchor_box.get("height_percent") or 0.08) * 0.5
+            else:
+                anchor_yc = 0.76
             valid_hits: List[Tuple[float, float, float, float, str, float]] = []
             for box, txt, conf in (results or []):
                 c_val = float(conf or 0.0)
                 t_clean = str(txt or "").strip()
-                if c_val < 0.30 or not t_clean:
-                    continue
-                # Ignore single punctuation / noise glyphs
-                if len(t_clean) == 1 and not any("\u4e00" <= ch <= "\u9fff" for ch in t_clean) and not t_clean.isalnum():
+                if not t_clean:
                     continue
                 xs = [pt[0] for pt in box]
                 ys = [pt[1] for pt in box]
@@ -807,18 +821,37 @@ def _detect_sub_in_strip_numpy(
                 y2_loc = min(1.0, max(ys) / float(sh))
                 y1_full = strip_y0 + y1_loc * (strip_y1 - strip_y0)
                 y2_full = strip_y0 + y2_loc * (strip_y1 - strip_y0)
+                bw = x2 - x1
+                bh = y2_full - y1_full
+                yc = (y1_full + y2_full) * 0.5
+                # Reject tall vertical edge noise (e.g. scissors, rulers, bottle seams)
+                if bh > 0.14 and bw < bh * 1.15:
+                    continue
+                has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
+                # Reject short non-CJK product-label artifacts ('C', '1', '|')
+                if not has_cjk and len(t_clean) <= 2:
+                    continue
+                if has_cjk and bw >= 0.08 and bw >= bh * 1.10 and abs(yc - anchor_yc) <= 0.15:
+                    pass  # Accept CRNN low/zero-conf when CRAFT localized horizontal CJK box in active subtitle band
+                elif has_cjk and c_val >= 0.15 and bw >= 0.06:
+                    pass
+                elif c_val >= 0.30:
+                    pass
+                else:
+                    continue
                 cand = {
                     "x_percent": x1,
                     "y_percent": y1_full,
-                    "width_percent": max(0.02, x2 - x1),
-                    "height_percent": max(0.015, y2_full - y1_full),
+                    "width_percent": max(0.02, bw),
+                    "height_percent": max(0.015, bh),
                     "region": "bottom_sub",
                 }
                 if _is_corner_watermark(cand):
                     continue
                 valid_hits.append((x1, y1_full, x2, y2_full, t_clean, c_val))
             if valid_hits:
-                return _cluster_and_build_tight_box(valid_hits, region="bottom_sub")
+                cjk_only = [h for h in valid_hits if any("\u4e00" <= ch <= "\u9fff" for ch in h[4])]
+                return _cluster_and_build_tight_box(cjk_only or valid_hits, region="bottom_sub")
             return None
         except Exception:
             pass
@@ -885,16 +918,18 @@ def _merge_adjacent_dynamic_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[st
             prev["height_percent"] = round(min(1.0 - y1, y2 - y1), 3)
             prev["confidence"] = round(max(float(prev.get("confidence") or 0.8), float(cur.get("confidence") or 0.8)), 2)
         else:
-            # Clamp boundary overlap so FFmpeg never double-renders two frosted boxes at frame cuts
+            # Clamp boundary overlap AND bridge tiny transition gaps (<= 0.35s) at same Y row so cuts don't flicker OFF
+            nxt = dict(cur)
             if float(cur["start_sec"]) < float(prev["end_sec"]):
                 mid = round((float(prev["end_sec"]) + float(cur["start_sec"])) / 2.0, 2)
                 prev["end_sec"] = mid
-                nxt = dict(cur)
                 nxt["start_sec"] = mid
-                if float(nxt["end_sec"]) > float(nxt["start_sec"]) + 0.05:
-                    merged.append(nxt)
-            else:
-                merged.append(dict(cur))
+            elif 0.0 < gap <= 0.35 and abs(float(cur["y_percent"]) - float(prev["y_percent"])) <= 0.05:
+                mid = round((float(prev["end_sec"]) + float(cur["start_sec"])) / 2.0, 2)
+                prev["end_sec"] = mid
+                nxt["start_sec"] = mid
+            if float(nxt["end_sec"]) > float(nxt["start_sec"]) + 0.05:
+                merged.append(nxt)
     return merged
 
 
@@ -925,6 +960,7 @@ def _track_dynamic_subtitles(
     prev_sig = None
     prev_det: Optional[Dict[str, Any]] = None
     tracks: List[Dict[str, Any]] = []
+    missed_windows: List[Tuple[float, float, float]] = []
     for mid_t, ws, we in probes:
         rgb = frames_map.get(mid_t)
         if rgb is None:
@@ -946,9 +982,13 @@ def _track_dynamic_subtitles(
             if prev_sig is not None and float(np.mean(cv2.absdiff(prev_sig, cur_sig))) < 2.6:
                 det = dict(prev_det) if prev_det is not None else None
             else:
-                det = _detect_sub_in_strip_numpy(strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr)
+                det = _detect_sub_in_strip_numpy(
+                    strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr, anchor_box=anchor_box
+                )
         except Exception:
-            det = _detect_sub_in_strip_numpy(strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr)
+            det = _detect_sub_in_strip_numpy(
+                strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr, anchor_box=anchor_box
+            )
 
         if cur_sig is not None:
             prev_sig = cur_sig
@@ -960,6 +1000,31 @@ def _track_dynamic_subtitles(
                 "end_sec": round(we, 2),
                 **det,
             })
+        elif (we - ws) >= 0.55:
+            alt_t = round(max(0.05, min(max(0.5, float(duration_sec or 1.0)) - 0.05, ws + (we - ws) * 0.25)), 3)
+            missed_windows.append((alt_t, ws, we))
+
+    # Rescue missed fade/transition windows using a single batched backup frame pass
+    if missed_windows:
+        alt_frames = _read_frames_at_timestamps(video_path, [m[0] for m in missed_windows])
+        for alt_t, ws, we in missed_windows:
+            rgb = alt_frames.get(alt_t)
+            if rgb is None:
+                continue
+            fh, _fw = rgb.shape[:2]
+            py0 = max(0, int(fh * strip_y0))
+            py1 = min(fh, int(fh * strip_y1))
+            if py1 - py0 < 16:
+                continue
+            det_alt = _detect_sub_in_strip_numpy(
+                rgb[py0:py1, :], strip_y0, strip_y1, use_easyocr=use_easyocr, anchor_box=anchor_box
+            )
+            if det_alt is not None:
+                tracks.append({
+                    "start_sec": round(ws, 2),
+                    "end_sec": round(we, 2),
+                    **det_alt,
+                })
     return _merge_adjacent_dynamic_tracks(tracks)
 
 
