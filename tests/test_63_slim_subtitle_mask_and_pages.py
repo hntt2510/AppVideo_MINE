@@ -333,3 +333,122 @@ def test_detect_split_black_outro_handles_split_and_normal_videos(tmp_path):
     assert subtitle_detector.detect_split_black_outro(str(normal_src), duration_sec=11.0, ffmpeg_exe=ff) is None
 
 
+def test_tight_dynamic_ocr_hugs_glyphs_without_stretching_to_88_percent(tmp_path, monkeypatch):
+    """Short centered Chinese line in dynamic_sub_only stays tight (~0.30 wide) instead of expanding to 0.88."""
+    fr = tmp_path / "tight_frame.jpg"
+    Image.new("RGB", (909, 1024), (25, 25, 30)).save(fr)
+
+    class FakeReader:
+        def readtext(self, arr, detail=1, paragraph=False):
+            h, w = arr.shape[:2]
+            # Centered short CJK phrase spanning 32%..64% X, 66%..70% Y
+            box = [
+                [int(w * 0.32), int(h * 0.66)],
+                [int(w * 0.64), int(h * 0.66)],
+                [int(w * 0.64), int(h * 0.70)],
+                [int(w * 0.32), int(h * 0.70)],
+            ]
+            return [(box, "当女生真正开始", 0.96)]
+
+    monkeypatch.setattr(subtitle_detector, "_get_easyocr_reader", lambda: FakeReader())
+    monkeypatch.setattr(subtitle_detector, "_extract_sample_frames", lambda *a, **k: [fr])
+    monkeypatch.setattr(subtitle_detector, "_track_dynamic_subtitles", lambda *a, **k: [])
+
+    det = subtitle_detector.detect_subtitle_band(
+        str(fr),
+        str(tmp_path),
+        ffmpeg_exe="ffmpeg",
+        ocr_engine="easyocr",
+        tracking_mode="dynamic_sub_only",
+        use_gemini=False,
+        use_easyocr=True,
+        max_sub_height_percent=0.09,
+    )
+    assert det["detected"] is True
+    b0 = det["mask_boxes"][0]
+    assert b0["width_percent"] <= 0.40, f"Expected tight box hugging short phrase, got w={b0['width_percent']}"
+    assert b0["height_percent"] <= 0.065, f"Expected tight height, got h={b0['height_percent']}"
+    assert b0["x_percent"] >= 0.28
+
+
+def test_dynamic_probes_split_long_segments_and_preserve_multiline_boxes():
+    """Long speech segments (>2.1s) are cut into sub-windows; 2-line and 3-line glyph clusters are NOT clamped to 0.09."""
+    probes = subtitle_detector._build_temporal_probes(
+        duration_sec=8.0,
+        segments=[{"start_ms": 0, "end_ms": 5000}, {"start_ms": 5000, "end_ms": 8000}],
+    )
+    # 5s segment must subdivide into >= 3 cut windows
+    seg0_probes = [p for p in probes if p[1] <= 5.05]
+    assert len(seg0_probes) >= 3
+
+    # Cluster 2 stacked CJK lines -> line_count == 2 and height covers both rows (> 0.09)
+    two_line_box = subtitle_detector._cluster_and_build_tight_box([
+        (0.20, 0.62, 0.80, 0.675, "第一行长字幕内容", 0.94),
+        (0.24, 0.695, 0.76, 0.75, "第二行继续补充", 0.92),
+    ])
+    assert two_line_box is not None
+    assert two_line_box["line_count"] == 2
+    assert 0.13 <= two_line_box["height_percent"] <= 0.17
+
+    # Cluster 3 stacked CJK lines -> line_count == 3
+    three_line_box = subtitle_detector._cluster_and_build_tight_box([
+        (0.18, 0.56, 0.82, 0.61, "第一行超级长句子", 0.95),
+        (0.20, 0.625, 0.80, 0.675, "第二行继续说明细节", 0.93),
+        (0.26, 0.69, 0.74, 0.74, "第三行收尾", 0.91),
+    ])
+    assert three_line_box is not None
+    assert three_line_box["line_count"] == 3
+    assert 0.18 <= three_line_box["height_percent"] <= 0.22
+
+    # Ensure adjacent tracks with differing line_count never merge into each other
+    merged = subtitle_detector._merge_adjacent_dynamic_tracks([
+        {"start_sec": 0.0, "end_sec": 1.2, "x_percent": 0.25, "y_percent": 0.68, "width_percent": 0.50, "height_percent": 0.055, "line_count": 1},
+        {"start_sec": 1.22, "end_sec": 2.6, "x_percent": 0.18, "y_percent": 0.58, "width_percent": 0.64, "height_percent": 0.155, "line_count": 2},
+        {"start_sec": 2.62, "end_sec": 4.0, "x_percent": 0.28, "y_percent": 0.68, "width_percent": 0.44, "height_percent": 0.055, "line_count": 1},
+    ])
+    assert [m["line_count"] for m in merged] == [1, 2, 1]
+
+
+def test_ass_adaptive_multiline_fills_tall_track_and_reverts_to_1line(tmp_path):
+    """Vietnamese ASS wraps into 2-3 lines inside tall Chinese tracks, then reverts back to 1-line events afterward."""
+    ass_path = str(tmp_path / "adaptive.ass")
+    tracks = [
+        {"start_sec": 0.0, "end_sec": 2.0, "x_percent": 0.25, "y_percent": 0.70, "width_percent": 0.50, "height_percent": 0.055, "line_count": 1},
+        {"start_sec": 2.0, "end_sec": 4.5, "x_percent": 0.14, "y_percent": 0.60, "width_percent": 0.72, "height_percent": 0.165, "line_count": 2},
+        {"start_sec": 4.5, "end_sec": 6.5, "x_percent": 0.28, "y_percent": 0.70, "width_percent": 0.44, "height_percent": 0.055, "line_count": 1},
+    ]
+    segs = [
+        {
+            "start_ms": 0,
+            "end_ms": 4500,
+            "vi_text": "Lúc đầu câu thoại ngắn bình thường nhưng ngay sau đó nhân vật nói một tràng siêu dài giải thích đầu đuôi sự việc",
+        },
+        {
+            "start_ms": 4500,
+            "end_ms": 6500,
+            "vi_text": "Hết đoạn dài lại quay về một dòng gọn nhẹ",
+        },
+    ]
+    reup_pipeline.write_reup_ass_subtitles(
+        segs,
+        ass_path,
+        subtitle_display_mode="progressive_1line",
+        subtitle_font_size=44,
+        subtitle_max_chars_per_line=28,
+        subtitle_position_mode="at_old_sub",
+        dynamic_mask_tracks=tracks,
+        src_w=1080,
+        src_h=1920,
+        out_w=1080,
+        out_h=1920,
+        frame_mode="blur_bg",
+    )
+    lines = [ln for ln in Path(ass_path).read_text(encoding="utf-8").splitlines() if ln.startswith("Dialogue: 0,")]
+    multi_events = [ln for ln in lines if "\\N" in ln]
+    after_multi_events = [ln for ln in lines if ln.startswith("Dialogue: 0,0:00:04.5") or ln.startswith("Dialogue: 0,0:00:05.") or ln.startswith("Dialogue: 0,0:00:06.")]
+    assert len(multi_events) == 1, f"Expected wrapped multi-line event for line_count=2 window: {lines}"
+    assert "\\an5\\pos(" in multi_events[0]
+    assert len(after_multi_events) >= 1
+    assert all("\\N" not in ln for ln in after_multi_events), "Must revert to normal 1-line mode once tall dialogue ends"
+
+

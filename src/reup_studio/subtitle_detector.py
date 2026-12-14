@@ -137,7 +137,7 @@ def _is_vertical_or_decorative_box(box: Dict[str, Any]) -> bool:
 
 
 def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Clamp & apply tight padding to a detected normalized OCR bounding box dict."""
+    """Clamp & apply tight glyph-hugging padding to a detected normalized OCR bounding box dict."""
     try:
         x = float(raw_box.get("x_percent") if raw_box.get("x_percent") is not None else 0.04)
         w = float(raw_box.get("width_percent") if raw_box.get("width_percent") is not None else 0.92)
@@ -152,17 +152,17 @@ def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     except (TypeError, ValueError):
         return None
 
-    if h <= 0.015 or h > 0.55 or w <= 0.04 or y < 0.0 or y >= 0.98:
+    if h <= 0.012 or h > 0.55 or w <= 0.04 or y < 0.0 or y >= 0.98:
         return None
 
-    # Tight padding so 1-line subtitle cover hugs the glyph box without bloating onto the video
-    x_pad = max(0.0, x - 0.02)
-    y_pad = max(0.0, y - 0.008)
-    w_pad = min(1.0 - x_pad, w + 0.04)
-    h_pad = min(1.0 - y_pad, max(0.052, min(0.32, h + 0.016)))
+    # Tight padding so subtitle cover hugs actual Chinese glyphs with minimal extra margin
+    x_pad = max(0.0, x - 0.010)
+    y_pad = max(0.0, y - 0.004)
+    w_pad = min(1.0 - x_pad, w + 0.020)
+    h_pad = min(1.0 - y_pad, max(0.032, min(0.32, h + 0.008)))
     yc = y_pad + h_pad / 2.0
     default_region = "top_title" if yc < 0.34 else ("mid_text" if yc < 0.56 else "bottom_sub")
-    return {
+    out_box: Dict[str, Any] = {
         "x_percent": round(x_pad, 3),
         "y_percent": round(y_pad, 3),
         "width_percent": round(w_pad, 3),
@@ -171,15 +171,118 @@ def _normalize_region_box(raw_box: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "sample_text": str(raw_box.get("sample_text") or "")[:60],
         "confidence": round(min(1.0, max(0.1, float(raw_box.get("confidence") or 0.85))), 2),
     }
+    if raw_box.get("line_count") is not None:
+        out_box["line_count"] = max(1, min(3, int(raw_box["line_count"])))
+    return out_box
 
 
-def _summarize_boxes_result(boxes: List[Dict[str, Any]], source: str) -> Dict[str, Any]:
+def _cluster_and_build_tight_box(
+    valid_hits: List[Tuple[float, float, float, float, str, float]],
+    *,
+    region: str = "bottom_sub",
+) -> Optional[Dict[str, Any]]:
+    """Cluster OCR line fragments into contiguous 1..3 stacked subtitle lines and return a tight box."""
+    if not valid_hits:
+        return None
+
+    # 1. Group horizontal fragments sharing the same visual text row
+    sorted_hits = sorted(valid_hits, key=lambda h: ((h[1] + h[3]) * 0.5, h[0]))
+    rows: List[List[Tuple[float, float, float, float, str, float]]] = []
+    for h in sorted_hits:
+        hx1, hy1, hx2, hy2, _txt, _c = h
+        hyc = (hy1 + hy2) * 0.5
+        hh = max(0.012, hy2 - hy1)
+        placed = False
+        for row in rows:
+            ry1 = min(r[1] for r in row)
+            ry2 = max(r[3] for r in row)
+            ryc = (ry1 + ry2) * 0.5
+            rh = max(0.012, ry2 - ry1)
+            if abs(hyc - ryc) <= max(hh, rh) * 0.65:
+                row.append(h)
+                placed = True
+                break
+        if not placed:
+            rows.append([h])
+
+    row_summaries: List[Tuple[float, float, float, float, str, float]] = []
+    for row in rows:
+        rx1 = min(r[0] for r in row)
+        ry1 = min(r[1] for r in row)
+        rx2 = max(r[2] for r in row)
+        ry2 = max(r[3] for r in row)
+        rtxt = " ".join(r[4] for r in sorted(row, key=lambda r: r[0]))
+        rconf = max(r[5] for r in row)
+        row_summaries.append((rx1, ry1, rx2, ry2, rtxt, rconf))
+
+    # 2. Pick primary anchor row (widest / lower dialogue row) and stack up to 3 contiguous lines
+    row_summaries.sort(key=lambda r: r[1])
+    anchor_idx = max(
+        range(len(row_summaries)),
+        key=lambda i: (
+            1 if ((row_summaries[i][1] + row_summaries[i][3]) * 0.5) >= 0.50 else 0,
+            round(row_summaries[i][2] - row_summaries[i][0], 2),
+            row_summaries[i][3],
+        ),
+    )
+    selected_indices = {anchor_idx}
+    cur_y1 = row_summaries[anchor_idx][1]
+    cur_y2 = row_summaries[anchor_idx][3]
+    anchor_h = max(0.02, cur_y2 - cur_y1)
+    max_gap = max(0.048, anchor_h * 0.95)
+
+    # Expand upward then downward for contiguous 2-line / 3-line subtitles (never swallow distant UI labels)
+    for i in range(anchor_idx - 1, -1, -1):
+        if len(selected_indices) >= 3:
+            break
+        ry1, ry2 = row_summaries[i][1], row_summaries[i][3]
+        if (cur_y1 - ry2) <= max_gap and (cur_y2 - ry1) <= 0.30:
+            selected_indices.add(i)
+            cur_y1 = min(cur_y1, ry1)
+    for i in range(anchor_idx + 1, len(row_summaries)):
+        if len(selected_indices) >= 3:
+            break
+        ry1, ry2 = row_summaries[i][1], row_summaries[i][3]
+        if (ry1 - cur_y2) <= max_gap and (ry2 - cur_y1) <= 0.30:
+            selected_indices.add(i)
+            cur_y2 = max(cur_y2, ry2)
+
+    chosen = [row_summaries[i] for i in sorted(selected_indices)]
+    gx1 = min(c[0] for c in chosen)
+    gy1 = min(c[1] for c in chosen)
+    gx2 = max(c[2] for c in chosen)
+    gy2 = max(c[3] for c in chosen)
+
+    x_pad = max(0.0, gx1 - 0.010)
+    y_pad = max(0.0, gy1 - 0.004)
+    w_pad = min(1.0 - x_pad, (gx2 - gx1) + 0.020)
+    h_pad = min(1.0 - y_pad, max(0.032, min(0.30, (gy2 - gy1) + 0.008)))
+    line_count = max(1, min(3, len(chosen)))
+    sample = " / ".join(c[4] for c in chosen)[:60]
+    return {
+        "x_percent": round(x_pad, 3),
+        "y_percent": round(y_pad, 3),
+        "width_percent": round(w_pad, 3),
+        "height_percent": round(h_pad, 3),
+        "region": region,
+        "line_count": line_count,
+        "sample_text": sample,
+        "confidence": round(max(c[5] for c in chosen), 2),
+    }
+
+
+def _summarize_boxes_result(
+    boxes: List[Dict[str, Any]],
+    source: str,
+    *,
+    preserve_tight_width: bool = False,
+) -> Dict[str, Any]:
     """Build unified detector response from >=1 validated `mask_boxes`."""
     norm_boxes: List[Dict[str, Any]] = []
     for box in boxes:
         nb = dict(box)
-        if str(nb.get("region") or "bottom_sub") == "bottom_sub" and float(nb.get("width_percent") or 0.0) < 0.86:
-            # Bottom subtitle strips span full caption width across long/short Chinese dialogue turns
+        if not preserve_tight_width and str(nb.get("region") or "bottom_sub") == "bottom_sub" and float(nb.get("width_percent") or 0.0) < 0.86:
+            # Static single-mask fallback widens caption bar across long/short turns when not cutting per segment
             nb["x_percent"] = min(float(nb.get("x_percent") or 0.06), 0.06)
             nb["width_percent"] = round(min(1.0 - nb["x_percent"], max(float(nb.get("width_percent") or 0.88), 0.88)), 3)
         norm_boxes.append(nb)
@@ -335,7 +438,7 @@ def _get_easyocr_reader():
         return _EASYOCR_READER
 
 
-def _detect_with_easyocr(frames: List[Path]) -> Optional[Dict[str, Any]]:
+def _detect_with_easyocr(frames: List[Path], *, preserve_tight_width: bool = False) -> Optional[Dict[str, Any]]:
     """Run local EasyOCR (`ch_sim+en`) across sample frames and cluster persistent text regions."""
     try:
         from PIL import Image
@@ -402,25 +505,30 @@ def _detect_with_easyocr(frames: List[Path]) -> Optional[Dict[str, Any]]:
         max_conf = max(h[6] for h in cluster)
         if len(frame_ids) < min_frames and max_conf < 0.78:
             continue
-        x1 = min(h[1] for h in cluster)
-        y1 = min(h[2] for h in cluster)
-        x2 = max(h[3] for h in cluster)
-        y2 = max(h[4] for h in cluster)
-        norm = _normalize_region_box({
-            "x_percent": x1,
-            "y_percent": y1,
-            "width_percent": x2 - x1,
-            "height_percent": y2 - y1,
-            "region": bkey,
-            "sample_text": cluster[0][5],
-            "confidence": max_conf,
-        })
+        norm: Optional[Dict[str, Any]] = None
+        if preserve_tight_width and bkey in ("bottom_sub", "mid_text"):
+            raw_hits = [(h[1], h[2], h[3], h[4], h[5], h[6]) for h in cluster]
+            norm = _cluster_and_build_tight_box(raw_hits, region=bkey)
+        if norm is None:
+            x1 = min(h[1] for h in cluster)
+            y1 = min(h[2] for h in cluster)
+            x2 = max(h[3] for h in cluster)
+            y2 = max(h[4] for h in cluster)
+            norm = _normalize_region_box({
+                "x_percent": x1,
+                "y_percent": y1,
+                "width_percent": x2 - x1,
+                "height_percent": y2 - y1,
+                "region": bkey,
+                "sample_text": cluster[0][5],
+                "confidence": max_conf,
+            })
         if norm:
             boxes.append(norm)
 
     if not boxes:
         return {"detected": False, "source": "easyocr_none_found", "mask_boxes": []}
-    return _summarize_boxes_result(boxes, "easyocr")
+    return _summarize_boxes_result(boxes, "easyocr", preserve_tight_width=preserve_tight_width)
 
 
 def _detect_with_opencv_heuristic(frames: List[Path], crop_bottom_ratio: float = 0.45) -> Optional[Dict[str, Any]]:
@@ -584,9 +692,9 @@ def _detect_with_pillow_heuristic(frames: List[Path], crop_bottom_ratio: float =
 def _build_temporal_probes(
     duration_sec: float,
     segments: Optional[List[Dict[str, Any]]] = None,
-    max_probes: int = 36,
+    max_probes: int = 64,
 ) -> List[Tuple[float, float, float]]:
-    """Build (probe_time_sec, window_start_sec, window_end_sec) tuples aligned with subtitles or uniform sampling."""
+    """Build (probe_time_sec, window_start_sec, window_end_sec) tuples, slicing long segments at cut cadence."""
     dur = max(0.5, float(duration_sec or 0.0))
     probes: List[Tuple[float, float, float]] = []
 
@@ -595,21 +703,36 @@ def _build_temporal_probes(
         if isinstance(s, dict) and int(s.get("end_ms") or 0) > int(s.get("start_ms") or 0)
     ]
     if valid_segs:
-        # Subsample evenly if video has more segments than max_probes
-        step = max(1, math.ceil(len(valid_segs) / float(max_probes)))
-        for idx in range(0, len(valid_segs), step):
-            group = valid_segs[idx:idx + step]
-            s_sec = max(0.0, (int(group[0].get("start_ms") or 0) / 1000.0) - 0.12)
-            e_sec = min(dur, (int(group[-1].get("end_ms") or 0) / 1000.0) + 0.15)
+        raw_windows: List[Tuple[float, float]] = []
+        for seg in valid_segs:
+            s_sec = max(0.0, (int(seg.get("start_ms") or 0) / 1000.0) - 0.05)
+            e_sec = min(dur, (int(seg.get("end_ms") or 0) / 1000.0) + 0.05)
             if e_sec <= s_sec + 0.08:
                 continue
-            mid_t = max(0.05, min(dur - 0.05, (s_sec + e_sec) / 2.0))
-            probes.append((mid_t, s_sec, e_sec))
+            span = e_sec - s_sec
+            # Subdivide long sentences (> 2.1s) so subtitle line swaps / 2-3 line wraps cut cleanly at frame time
+            if span > 2.1:
+                n_sub = max(2, min(6, int(math.ceil(span / 1.25))))
+                sub_len = span / float(n_sub)
+                for k in range(n_sub):
+                    ws = s_sec + k * sub_len
+                    we = e_sec if k == (n_sub - 1) else (s_sec + (k + 1) * sub_len)
+                    raw_windows.append((ws, we))
+            else:
+                raw_windows.append((s_sec, e_sec))
+
+        step = max(1, math.ceil(len(raw_windows) / float(max_probes)))
+        for idx in range(0, len(raw_windows), step):
+            group = raw_windows[idx:idx + step]
+            ws = group[0][0]
+            we = group[-1][1]
+            mid_t = max(0.05, min(dur - 0.05, (ws + we) / 2.0))
+            probes.append((mid_t, ws, we))
         if probes:
             return probes
 
-    # Fallback when segments absent: dense uniform grid (e.g. ~0.8-1.5s slices, max 28 probes)
-    n_probes = max(3, min(28, int(round(dur / 1.0))))
+    # Fallback when segments absent: dense uniform grid (~0.8-1.2s slices)
+    n_probes = max(3, min(48, int(round(dur / 1.0))))
     slice_len = dur / float(n_probes)
     for i in range(n_probes):
         ws = max(0.0, i * slice_len)
@@ -695,24 +818,7 @@ def _detect_sub_in_strip_numpy(
                     continue
                 valid_hits.append((x1, y1_full, x2, y2_full, t_clean, c_val))
             if valid_hits:
-                gx1 = min(h[0] for h in valid_hits)
-                gy1 = min(h[1] for h in valid_hits)
-                gx2 = max(h[2] for h in valid_hits)
-                gy2 = max(h[3] for h in valid_hits)
-                x_pad = max(0.0, gx1 - 0.04)
-                y_pad = max(0.0, gy1 - 0.024)
-                w_pad = min(1.0 - x_pad, (gx2 - gx1) + 0.08)
-                h_pad = min(1.0 - y_pad, max(0.075, min(0.36, (gy2 - gy1) + 0.048)))
-                sample = " ".join(h[4] for h in valid_hits)[:60]
-                return {
-                    "x_percent": round(x_pad, 3),
-                    "y_percent": round(y_pad, 3),
-                    "width_percent": round(w_pad, 3),
-                    "height_percent": round(h_pad, 3),
-                    "region": "bottom_sub",
-                    "sample_text": sample,
-                    "confidence": round(max(h[5] for h in valid_hits), 2),
-                }
+                return _cluster_and_build_tight_box(valid_hits, region="bottom_sub")
             return None
         except Exception:
             pass
@@ -754,7 +860,7 @@ def _detect_sub_in_strip_numpy(
 
 
 def _merge_adjacent_dynamic_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Merge consecutive timed subtitle boxes with tiny gaps and nearly identical geometry."""
+    """Merge consecutive timed subtitle boxes ONLY when geometry & line count stay tightly matched, and eliminate overlap."""
     if not tracks:
         return []
     ordered = sorted(tracks, key=lambda t: (float(t.get("start_sec") or 0.0), float(t.get("end_sec") or 0.0)))
@@ -766,7 +872,8 @@ def _merge_adjacent_dynamic_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[st
         dy = abs(float(cur["y_percent"]) - float(prev["y_percent"]))
         dw = abs(float(cur["width_percent"]) - float(prev["width_percent"]))
         dh = abs(float(cur["height_percent"]) - float(prev["height_percent"]))
-        if gap <= 0.90 and dx <= 0.12 and dy <= 0.05 and dw <= 0.25 and dh <= 0.06:
+        same_lines = int(prev.get("line_count") or 1) == int(cur.get("line_count") or 1)
+        if gap <= 0.65 and same_lines and dx <= 0.035 and dy <= 0.020 and dw <= 0.060 and dh <= 0.020:
             x1 = min(float(prev["x_percent"]), float(cur["x_percent"]))
             y1 = min(float(prev["y_percent"]), float(cur["y_percent"]))
             x2 = max(float(prev["x_percent"]) + float(prev["width_percent"]), float(cur["x_percent"]) + float(cur["width_percent"]))
@@ -778,7 +885,16 @@ def _merge_adjacent_dynamic_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[st
             prev["height_percent"] = round(min(1.0 - y1, y2 - y1), 3)
             prev["confidence"] = round(max(float(prev.get("confidence") or 0.8), float(cur.get("confidence") or 0.8)), 2)
         else:
-            merged.append(dict(cur))
+            # Clamp boundary overlap so FFmpeg never double-renders two frosted boxes at frame cuts
+            if float(cur["start_sec"]) < float(prev["end_sec"]):
+                mid = round((float(prev["end_sec"]) + float(cur["start_sec"])) / 2.0, 2)
+                prev["end_sec"] = mid
+                nxt = dict(cur)
+                nxt["start_sec"] = mid
+                if float(nxt["end_sec"]) > float(nxt["start_sec"]) + 0.05:
+                    merged.append(nxt)
+            else:
+                merged.append(dict(cur))
     return merged
 
 
@@ -790,7 +906,7 @@ def _track_dynamic_subtitles(
     segments: Optional[List[Dict[str, Any]]] = None,
     use_easyocr: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Track subtitle appearance & tight width/height over time ('sub tới đâu che tới đó, hết sub hết che')."""
+    """Track subtitle appearance & tight 1..3-line geometry over time ('cắt theo khung chữ, hết câu dài về 1 dòng')."""
     probes = _build_temporal_probes(duration_sec, segments=segments)
     if not probes:
         return []
@@ -799,14 +915,15 @@ def _track_dynamic_subtitles(
         return []
 
     ay = float(anchor_box.get("y_percent") or 0.72)
-    ah = float(anchor_box.get("height_percent") or 0.14)
-    aw = max(0.72, float(anchor_box.get("width_percent") or 0.78))
-    ax = min(0.14, float(anchor_box.get("x_percent") if anchor_box.get("x_percent") is not None else 0.06))
-    strip_y0 = max(0.42, ay - 0.08)
-    strip_y1 = min(0.99, ay + ah + 0.08)
-    if strip_y1 - strip_y0 < 0.16:
-        strip_y0 = max(0.45, strip_y1 - 0.24)
+    ah = float(anchor_box.get("height_percent") or 0.08)
+    strip_y0 = max(0.45, min(ay - 0.14, 0.56))
+    strip_y1 = min(0.98, max(ay + ah + 0.08, 0.92))
+    # Ensure strip height stays under ~52% of frame height so strip crops stay distinct on compact 360p inputs
+    if (strip_y1 - strip_y0) > 0.48:
+        strip_y0 = max(0.45, strip_y1 - 0.48)
 
+    prev_sig = None
+    prev_det: Optional[Dict[str, Any]] = None
     tracks: List[Dict[str, Any]] = []
     for mid_t, ws, we in probes:
         rgb = frames_map.get(mid_t)
@@ -818,13 +935,26 @@ def _track_dynamic_subtitles(
         if py1 - py0 < 16:
             continue
         strip_rgb = rgb[py0:py1, :]
-        det = _detect_sub_in_strip_numpy(strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr)
+
+        # Fast pixel-diff skip when subtitle strip has not changed between adjacent probes
+        det: Optional[Dict[str, Any]] = None
+        cur_sig = None
+        try:
+            import cv2
+            import numpy as np
+            cur_sig = cv2.resize(cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2GRAY), (96, 40), interpolation=cv2.INTER_AREA)
+            if prev_sig is not None and float(np.mean(cv2.absdiff(prev_sig, cur_sig))) < 2.6:
+                det = dict(prev_det) if prev_det is not None else None
+            else:
+                det = _detect_sub_in_strip_numpy(strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr)
+        except Exception:
+            det = _detect_sub_in_strip_numpy(strip_rgb, strip_y0, strip_y1, use_easyocr=use_easyocr)
+
+        if cur_sig is not None:
+            prev_sig = cur_sig
+            prev_det = dict(det) if det is not None else None
+
         if det is not None:
-            # Ensure dynamic mask never shrinks narrower than the safe bottom_sub anchor band
-            dx1 = min(ax, float(det.get("x_percent") or ax))
-            dx2 = max(ax + aw, float(det.get("x_percent") or 0.0) + float(det.get("width_percent") or 0.0))
-            det["x_percent"] = round(max(0.0, dx1), 3)
-            det["width_percent"] = round(min(1.0 - det["x_percent"], dx2 - det["x_percent"]), 3)
             tracks.append({
                 "start_sec": round(ws, 2),
                 "end_sec": round(we, 2),
@@ -871,8 +1001,9 @@ def detect_subtitle_band(
 
     discovery: Optional[Dict[str, Any]] = None
     gemini_saw_clean = False
+    is_dynamic_tight = (tmode == "dynamic_sub_only")
     if eng == "easyocr" and use_easyocr:
-        discovery = _detect_with_easyocr(frames)
+        discovery = _detect_with_easyocr(frames, preserve_tight_width=is_dynamic_tight)
 
     if discovery is None and use_gemini:
         probe_indices = [min(len(frames) - 1, len(frames) // 2)]
@@ -903,7 +1034,7 @@ def detect_subtitle_band(
                 gemini_saw_clean = True
 
     if discovery is None and eng != "easyocr" and use_easyocr:
-        easy_res = _detect_with_easyocr(frames)
+        easy_res = _detect_with_easyocr(frames, preserve_tight_width=is_dynamic_tight)
         if easy_res is not None:
             discovery = easy_res
 
@@ -978,9 +1109,9 @@ def detect_subtitle_band(
             use_easyocr=use_easyocr,
         )
 
-    # Summary boxes: clamp slim 1-line subtitle height [0.055 .. max_sub_height_percent] (trim from top so bottom sub stays covered)
+    # Summary boxes: in static mode clamp slim height; in dynamic mode allow 2-3 line tracks to keep full height
     max_h = max(0.055, min(0.22, float(max_sub_height_percent or 0.09)))
-    min_h = 0.055
+    min_h = 0.032 if tmode == "dynamic_sub_only" else 0.055
 
     def _clamp_sub_box_height(box_in: Dict[str, Any]) -> Dict[str, Any]:
         nb = dict(box_in)
@@ -988,11 +1119,12 @@ def detect_subtitle_band(
             return nb
         by = float(nb.get("y_percent") or 0.0)
         bh = float(nb.get("height_percent") or min_h)
+        line_cnt = int(nb.get("line_count") or 1)
+        eff_cap = max_h if (tmode == "static_sub_only" or line_cnt <= 1) else 0.28
         y_bot = min(0.99, by + bh)
-        if bh > max_h:
-            # Undo bottom padding overhang near frame bottom so trimming upward stays over actual glyphs
-            trim_bot = max(by + max_h, y_bot - 0.024) if y_bot > 0.91 else y_bot
-            bh = max_h
+        if bh > eff_cap:
+            trim_bot = max(by + eff_cap, y_bot - 0.012) if y_bot > 0.91 else y_bot
+            bh = eff_cap
             by = max(0.0, trim_bot - bh)
         elif bh < min_h:
             bh = min(min_h, 1.0 - by)
@@ -1037,21 +1169,26 @@ def detect_subtitle_band(
         ey1 = min(float(t["y_percent"]) for t in dynamic_tracks)
         ex2 = max(float(t["x_percent"]) + float(t["width_percent"]) for t in dynamic_tracks)
         ey2 = max(float(t["y_percent"]) + float(t["height_percent"]) for t in dynamic_tracks)
-        eh = min(max_h, max(min_h, ey2 - ey1))
-        if (ey2 - ey1) > max_h:
-            trim_ey2 = max(ey1 + max_h, ey2 - 0.024) if ey2 > 0.91 else ey2
-            ey1 = max(0.0, trim_ey2 - max_h)
+        eh = min(0.28 if tmode == "dynamic_sub_only" else max_h, max(min_h, ey2 - ey1))
+        if (ey2 - ey1) > eh:
+            trim_ey2 = max(ey1 + eh, ey2 - 0.012) if ey2 > 0.91 else ey2
+            ey1 = max(0.0, trim_ey2 - eh)
         summary_boxes = [{
             "x_percent": round(ex1, 3),
             "y_percent": round(ey1, 3),
             "width_percent": round(min(1.0 - ex1, ex2 - ex1), 3),
             "height_percent": round(min(1.0 - ey1, eh), 3),
             "region": "bottom_sub",
+            "line_count": max(int(t.get("line_count") or 1) for t in dynamic_tracks),
             "sample_text": dynamic_tracks[0].get("sample_text") or anchor_box.get("sample_text") or "",
             "confidence": round(max(float(t.get("confidence") or 0.8) for t in dynamic_tracks), 2),
         }]
 
-    out = _summarize_boxes_result(summary_boxes, str(discovery.get("source") or "easyocr"))
+    out = _summarize_boxes_result(
+        summary_boxes,
+        str(discovery.get("source") or "easyocr"),
+        preserve_tight_width=(tmode == "dynamic_sub_only"),
+    )
     out["dynamic_mask_tracks"] = dynamic_tracks
     out["ignored_watermarks_count"] = ignored_wm
     out["tracking_mode"] = tmode
@@ -1328,12 +1465,14 @@ def _scan_masked_preview_for_leaked_subtitles(
             has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
             if not has_cjk:
                 continue
-            # Bottom dialogue subtitles sit in [0.60..0.92]; text higher up (e.g. chest apron tags at 0.55) is scene text
-            if src_box["y_percent"] < 0.60:
+            # Bottom/mid dialogue subtitles sit in [0.50..0.92] (allowing up to 2-3 stacked lines)
+            if src_box["y_percent"] < 0.50:
                 continue
             src_box["sample_text"] = t_clean[:40]
             src_box["confidence"] = round(c_val, 2)
             src_box["has_cjk"] = has_cjk
+            if pv.get("ts") is not None:
+                src_box["ts"] = float(pv["ts"])
             frame_hits.append(src_box)
 
         # Reject dense multi-line product/packaging/label text dumps spanning >20% vertically on a single close-up shot
@@ -1618,6 +1757,59 @@ def qa_verify_and_refine_subtitle_mask(
             break
 
         # Build healed bottom_sub union box over leaked glyphs (+ existing valid bottom_sub if compatible)
+        if cand_tracks and cur_tracks:
+            # Dynamic mode: heal overlapping dynamic tracks tightly without blowing up width to 0.88 or wiping per-frame tracks
+            tracks_updated = False
+            for leak in all_leaks:
+                lx1 = max(0.02, float(leak["x_percent"]) - 0.012)
+                lx2 = min(0.98, float(leak["x_percent"]) + float(leak["width_percent"]) + 0.012)
+                ly1 = max(0.45, float(leak["y_percent"]) - 0.005)
+                ly2 = min(0.95, float(leak["y_percent"]) + float(leak["height_percent"]) + 0.006)
+                leak_ts = leak.get("ts")
+                matched = False
+                for tr in cur_tracks:
+                    ts0 = float(tr.get("start_sec") or 0.0) - 0.08
+                    ts1 = float(tr.get("end_sec") or 0.0) + 0.08
+                    if leak_ts is not None and not (ts0 <= float(leak_ts) <= ts1):
+                        continue
+                    ty1 = float(tr.get("y_percent") or 0.76)
+                    th = float(tr.get("height_percent") or 0.08)
+                    if abs((ty1 + th * 0.5) - ((ly1 + ly2) * 0.5)) <= 0.22:
+                        tx1 = min(float(tr.get("x_percent") or lx1), lx1)
+                        tx2 = max(float(tr.get("x_percent") or lx1) + float(tr.get("width_percent") or 0.2), lx2)
+                        ny1 = min(ty1, ly1)
+                        ny2 = max(ty1 + th, ly2)
+                        nh = min(0.28, max(0.032, ny2 - ny1))
+                        if ny2 - ny1 > nh:
+                            ny1 = max(0.45, ny2 - nh)
+                        tr["x_percent"] = round(max(0.02, tx1), 3)
+                        tr["y_percent"] = round(ny1, 3)
+                        tr["width_percent"] = round(min(0.96, max(0.10, tx2 - tx1)), 3)
+                        tr["height_percent"] = round(nh, 3)
+                        tr["line_count"] = max(int(tr.get("line_count") or 1), 2 if nh >= 0.09 else 1)
+                        matched = True
+                        tracks_updated = True
+                if not matched and leak_ts is not None and any(abs((float(tr.get("y_percent") or 0.76)) - ly1) <= 0.28 for tr in cur_tracks):
+                    cur_tracks.append({
+                        "start_sec": round(max(0.0, float(leak_ts) - 0.5), 3),
+                        "end_sec": round(float(leak_ts) + 0.5, 3),
+                        "x_percent": round(lx1, 3),
+                        "y_percent": round(ly1, 3),
+                        "width_percent": round(min(0.96, max(0.10, lx2 - lx1)), 3),
+                        "height_percent": round(min(0.28, max(0.032, ly2 - ly1)), 3),
+                        "region": "bottom_sub",
+                        "line_count": 2 if (ly2 - ly1) >= 0.09 else 1,
+                        "sample_text": str(leak.get("sample_text") or "")[:40],
+                    })
+                    tracks_updated = True
+            cur_tracks.sort(key=lambda t: (float(t.get("start_sec") or 0.0), float(t.get("end_sec") or 0.0)))
+            if tracks_updated:
+                healed = True
+                reasons.append(f"healed_dynamic_tracks={len(cur_tracks)}")
+                if log_cb:
+                    log_cb(f"🛠️ [AI QA] Tự ôm sát thêm {len(all_leaks)} vùng chữ lộ vào dynamic tracks (giữ tracking từng câu).")
+                continue
+
         valid_bottom_existing = [
             b for b in cur_boxes
             if str(b.get("region") or "bottom_sub") == "bottom_sub"
@@ -1631,13 +1823,13 @@ def qa_verify_and_refine_subtitle_mask(
             if abs((float(b["y_percent"]) + float(b["height_percent"]) * 0.5) - ((leak_y1 + leak_y2) * 0.5)) <= 0.10
         ]
         merge_pool = compatible_existing + all_leaks
-        mx1 = max(0.02, min(float(b["x_percent"]) for b in merge_pool) - 0.04)
-        mx2 = min(0.98, max(float(b["x_percent"]) + float(b["width_percent"]) for b in merge_pool) + 0.04)
-        my1 = max(0.48, min(float(b["y_percent"]) for b in merge_pool) - 0.012)
-        my2 = min(0.95, max(float(b["y_percent"]) + float(b["height_percent"]) for b in merge_pool) + 0.014)
+        mx1 = max(0.02, min(float(b["x_percent"]) for b in merge_pool) - 0.02)
+        mx2 = min(0.98, max(float(b["x_percent"]) + float(b["width_percent"]) for b in merge_pool) + 0.02)
+        my1 = max(0.48, min(float(b["y_percent"]) for b in merge_pool) - 0.008)
+        my2 = min(0.95, max(float(b["y_percent"]) + float(b["height_percent"]) for b in merge_pool) + 0.010)
 
         raw_h = my2 - my1
-        cap_h = max(eff_max_h, min(0.16, raw_h + 0.01))
+        cap_h = max(eff_max_h, min(0.24, raw_h + 0.01))
         final_h = max(0.08, min(cap_h, raw_h))
         if final_h < raw_h:
             # Anchor near bottom of leaked subtitle strokes so descenders stay covered
@@ -1672,6 +1864,7 @@ def qa_verify_and_refine_subtitle_mask(
         "passed": True,
         "healed": healed,
         "mask_boxes": cur_boxes,
+        "dynamic_mask_tracks": cur_tracks,
         "clear_dynamic_tracks": clear_dyn,
         "clear_all_masks": bool(healed and not cur_boxes),
         "mask_x_percent": float(top_box["x_percent"]) if top_box else None,

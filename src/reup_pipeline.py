@@ -2990,22 +2990,36 @@ def _ms_to_ass_time(ms: int) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs // 10:02d}"
 
 
-def _wrap_2_lines(text: str, max_chars: int = 34) -> str:
-    words = text.split()
-    if not words:
+def _wrap_n_lines(text: str, n_lines: int = 2, max_chars: int = 34) -> str:
+    """Wrap Vietnamese dialogue evenly into 1..3 balanced ASS lines separated by `\\N`."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
         return ""
-    lines = ["", ""]
-    idx = 0
-    for w in words:
-        cand = w if not lines[idx] else f"{lines[idx]} {w}"
-        if len(cand) <= max_chars or not lines[idx]:
-            lines[idx] = cand
-        elif idx == 0:
-            idx = 1
-            lines[idx] = w
+    n_target = max(1, min(3, int(n_lines or 1)))
+    words = clean.split()
+    if n_target == 1 or len(words) <= 1 or len(clean) <= max(12, max_chars):
+        return clean
+
+    # Use greedy balanced partitioning so multi-line boxes stay rectangular and readable
+    target_per_line = max(10, min(int(max_chars or 28), int(round(len(clean) / float(n_target))) + 3))
+    lines: List[str] = []
+    cur: List[str] = []
+    for idx, w in enumerate(words):
+        cand = " ".join(cur + [w]) if cur else w
+        rem_lines = n_target - len(lines) - 1
+        rem_words = len(words) - idx
+        if rem_lines > 0 and cur and (len(cand) > target_per_line or rem_words <= rem_lines):
+            lines.append(" ".join(cur))
+            cur = [w]
         else:
-            lines[idx] = f"{lines[idx]} {w}"
+            cur.append(w)
+    if cur:
+        lines.append(" ".join(cur))
     return "\\N".join(l for l in lines if l)
+
+
+def _wrap_2_lines(text: str, max_chars: int = 34) -> str:
+    return _wrap_n_lines(text, n_lines=2, max_chars=max_chars)
 
 
 def _hex_to_ass_color(hex_color: str, default_ass: str = "&H00FFFFFF") -> str:
@@ -3279,6 +3293,124 @@ def _build_kinetic_dialogue_text(text: str, start_ms: int, end_ms: int, max_line
     return line_prefix + "\\N".join(out_lines)
 
 
+def _estimate_track_line_count(tr: Dict[str, Any]) -> int:
+    """Estimate number of stacked subtitle lines (1..3) covered by a dynamic OCR mask track."""
+    raw_lc = tr.get("line_count")
+    if raw_lc is not None:
+        try:
+            return max(1, min(3, int(raw_lc)))
+        except Exception:
+            pass
+    h = float(tr.get("height_percent") or 0.0)
+    if h >= 0.175:
+        return 3
+    if h >= 0.115:
+        return 2
+    return 1
+
+
+def _partition_segment_by_tracks(
+    text: str,
+    start_ms: int,
+    end_ms: int,
+    tracks: List[Tuple[int, int, Dict[str, Any]]],
+) -> List[Tuple[int, int, str, Optional[Dict[str, Any]]]]:
+    """Split a long speech segment at overlapping dynamic track cuts (frame/line changes)."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return []
+    s_ms = max(0, int(start_ms))
+    e_ms = max(s_ms + 250, int(end_ms))
+    overlapping = [
+        (max(s_ms, ts), min(e_ms, te), tr)
+        for ts, te, tr in tracks
+        if te > s_ms and ts < e_ms
+    ]
+    if not overlapping:
+        return [(s_ms, e_ms, clean, None)]
+
+    # Build contiguous sub-windows covering [s_ms, e_ms] cut cleanly at track boundaries
+    raw_windows: List[Tuple[int, int, Optional[Dict[str, Any]]]] = []
+    cursor = s_ms
+    for ts, te, tr in overlapping:
+        if ts - cursor >= 240:
+            raw_windows.append((cursor, ts, None))
+        elif raw_windows and ts > cursor:
+            # Absorb tiny <240ms unmasked micro-gap into preceding window
+            ps, _pe, ptr = raw_windows[-1]
+            raw_windows[-1] = (ps, ts, ptr)
+        else:
+            ts = cursor
+        win_s = max(cursor, ts)
+        if te > win_s:
+            raw_windows.append((win_s, te, tr))
+            cursor = te
+    if e_ms - cursor >= 240:
+        raw_windows.append((cursor, e_ms, None))
+    elif raw_windows and e_ms > cursor:
+        ps, _pe, ptr = raw_windows[-1]
+        raw_windows[-1] = (ps, e_ms, ptr)
+    elif not raw_windows:
+        raw_windows.append((s_ms, e_ms, None))
+
+    # Merge tiny (<260ms) windows with neighboring identical-line-count track if possible
+    windows: List[Tuple[int, int, Optional[Dict[str, Any]]]] = []
+    for ws, we, tr in raw_windows:
+        if windows and (we - ws) < 260:
+            ps, _pe, ptr = windows[-1]
+            windows[-1] = (ps, we, ptr or tr)
+        else:
+            windows.append((ws, we, tr))
+
+    if len(windows) <= 1:
+        ws, we, tr = windows[0]
+        return [(ws, we, clean, tr)]
+
+    words = clean.split()
+    total_dur = max(1, sum(max(1, we - ws) for ws, we, _ in windows))
+    out: List[Tuple[int, int, str, Optional[Dict[str, Any]]]] = []
+    w_cursor = 0
+    for idx, (ws, we, tr) in enumerate(windows):
+        rem_wins = len(windows) - 1 - idx
+        if idx == len(windows) - 1:
+            take = len(words) - w_cursor
+        else:
+            share = int(round(len(words) * ((we - ws) / float(total_dur))))
+            take = max(1, min(len(words) - w_cursor - rem_wins, share))
+            if w_cursor >= len(words):
+                take = 0
+        slice_txt = " ".join(words[w_cursor:w_cursor + take]).strip()
+        w_cursor += take
+        if slice_txt:
+            out.append((ws, max(ws + 200, we), slice_txt, tr))
+    return out or [(s_ms, e_ms, clean, windows[0][2])]
+
+
+def _emit_1line_events(
+    events: List[str],
+    vtxt: str,
+    s_ms: int,
+    e_ms: int,
+    *,
+    dmode: str,
+    max_chars: int,
+    kinetic: bool,
+    pos_prefix: str = "",
+) -> None:
+    """Emit standard 1-line progressive/karaoke/static ASS dialogue events."""
+    chunks = _split_single_line_chunks(vtxt, s_ms, e_ms, max_chars=max_chars)
+    for chunk_txt, cs_ms, ce_ms in chunks:
+        if dmode == "progressive_1line":
+            for ev_s, ev_e, ev_txt in _build_progressive_1line_events(chunk_txt, cs_ms, ce_ms, kinetic_pop=kinetic):
+                events.append(f"Dialogue: 0,{_ms_to_ass_time(ev_s)},{_ms_to_ass_time(ev_e)},Sub,,0,0,0,,{pos_prefix}{ev_txt}")
+            continue
+        elif dmode == "karaoke_1line":
+            payload = _build_karaoke_1line_dialogue(chunk_txt, cs_ms, ce_ms)
+        else:
+            payload = chunk_txt
+        events.append(f"Dialogue: 0,{_ms_to_ass_time(cs_ms)},{_ms_to_ass_time(ce_ms)},Sub,,0,0,0,,{pos_prefix}{payload}")
+
+
 def write_reup_ass_subtitles(
     segments: List[Dict],
     ass_path: str,
@@ -3296,8 +3428,17 @@ def write_reup_ass_subtitles(
     subtitle_display_mode: str = "progressive_1line",
     subtitle_max_chars_per_line: int = 30,
     video_title_mode: str = "off",
+    dynamic_mask_tracks: Optional[List[Dict[str, Any]]] = None,
+    src_w: int = 1080,
+    src_h: int = 1920,
+    out_w: int = 1080,
+    out_h: int = 1920,
+    frame_mode: str = "white_bg",
+    crop_ratio: float = 1.0,
+    mirror_video: bool = False,
+    subtitle_position_mode: str = "auto_by_aspect",
 ) -> str:
-    """Xuất file phụ đề ASS sắc nét, tùy biến vị trí/cỡ chữ/màu/căn lề theo Reup Settings."""
+    """Xuất file phụ đề ASS sắc nét, hỗ trợ thích ứng 1/2/3 dòng đè chuẩn lên từng khung che OCR động."""
     prim = _hex_to_ass_color(subtitle_color, "&H00FFFFFF")
     outl = _hex_to_ass_color(subtitle_outline_color, "&H00000000")
     font_sz = max(24, min(int(subtitle_font_size or 58), 120))
@@ -3316,7 +3457,7 @@ def write_reup_ass_subtitles(
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
-        "PlayResX: 1080\n"
+        f"PlayResX: {int(out_w or 1080)}\n"
         f"PlayResY: {play_res_y}\n"
         f"WrapStyle: {wrap_style}\n\n"
         "[V4+ Styles]\n"
@@ -3338,6 +3479,21 @@ def write_reup_ass_subtitles(
         safe_title = _wrap_2_lines(video_title.upper(), 28)
         events.append(f"Dialogue: 1,0:00:00.00,{_ms_to_ass_time(title_end_ms)},Title,,0,0,0,,{safe_title}")
 
+    eff_pos_mode = _resolve_subtitle_position_mode(
+        src_w, src_h, out_w, out_h, frame_mode, subtitle_position_mode
+    )
+    sorted_tracks: List[Tuple[int, int, Dict[str, Any]]] = []
+    if eff_pos_mode == "at_old_sub" and dynamic_mask_tracks:
+        for tr in dynamic_mask_tracks:
+            if not isinstance(tr, dict):
+                continue
+            if tr.get("start_sec") is None or tr.get("end_sec") is None:
+                continue
+            ts_ms = max(0, int(round(float(tr["start_sec"]) * 1000.0)))
+            te_ms = max(ts_ms + 80, int(round(float(tr["end_sec"]) * 1000.0)))
+            sorted_tracks.append((ts_ms, te_ms, tr))
+        sorted_tracks.sort(key=lambda x: (x[0], x[1]))
+
     if subtitles_enabled:
         for s in segments:
             s_ms = int(s.get("start_ms") or 0)
@@ -3345,18 +3501,66 @@ def write_reup_ass_subtitles(
             vtxt = str(s.get("vi_text") or "").strip()
             if not vtxt:
                 continue
-            if dmode in ("progressive_1line", "karaoke_1line", "static_1line"):
-                chunks = _split_single_line_chunks(vtxt, s_ms, e_ms, max_chars=max_chars)
-                for chunk_txt, cs_ms, ce_ms in chunks:
-                    if dmode == "progressive_1line":
-                        for ev_s, ev_e, ev_txt in _build_progressive_1line_events(chunk_txt, cs_ms, ce_ms, kinetic_pop=kinetic):
-                            events.append(f"Dialogue: 0,{_ms_to_ass_time(ev_s)},{_ms_to_ass_time(ev_e)},Sub,,0,0,0,,{ev_txt}")
+
+            if sorted_tracks:
+                sub_wins = _partition_segment_by_tracks(vtxt, s_ms, e_ms, sorted_tracks)
+                for ws, we, wtxt, tr in sub_wins:
+                    if tr is None:
+                        if dmode in ("progressive_1line", "karaoke_1line", "static_1line"):
+                            _emit_1line_events(events, wtxt, ws, we, dmode=dmode, max_chars=max_chars, kinetic=kinetic)
+                        else:
+                            payload = _build_kinetic_dialogue_text(wtxt, ws, we, 34) if kinetic else _wrap_2_lines(wtxt, 34)
+                            events.append(f"Dialogue: 0,{_ms_to_ass_time(ws)},{_ms_to_ass_time(we)},Sub,,0,0,0,,{payload}")
                         continue
-                    elif dmode == "karaoke_1line":
-                        payload = _build_karaoke_1line_dialogue(chunk_txt, cs_ms, ce_ms)
+
+                    bx, by, bw, bh = _compute_subtitle_mask_rect(
+                        src_w, src_h, int(out_w or 1080), int(play_res_y or 1920),
+                        frame_mode, crop_ratio,
+                        float(tr.get("y_percent") or 0.76),
+                        float(tr.get("height_percent") or 0.08),
+                        mask_x_percent=float(tr.get("x_percent") if tr.get("x_percent") is not None else 0.04),
+                        mask_width_percent=float(tr.get("width_percent") if tr.get("width_percent") is not None else 0.92),
+                        mirror_video=mirror_video,
+                    )
+                    eff_lines = _estimate_track_line_count(tr)
+                    cx = int(round(bx + bw / 2.0))
+                    cy = int(round(by + bh / 2.0))
+                    cx_clamped = max(int((out_w or 1080) * 0.24), min(int((out_w or 1080) * 0.76), cx))
+                    cy_clamped = max(int((play_res_y or 1920) * 0.08), min(int((play_res_y or 1920) * 0.94), cy))
+
+                    if eff_lines >= 2:
+                        # Stacked 2-3 Chinese lines: keep block inside tall frosted mask box, then auto-revert after
+                        max_c_fit = max(14, min(max_chars, int(max(bw, (out_w or 1080) * 0.45) / max(12.0, font_sz * 0.44))))
+                        wrapped_multi = _wrap_n_lines(wtxt, n_lines=eff_lines, max_chars=max_c_fit)
+                        actual_lines = max(1, len(wrapped_multi.split("\\N")))
+                        max_fs_h = max(22, int((bh * 0.88) / (actual_lines * 1.15)))
+                        widest = max((len(ln) for ln in wrapped_multi.split("\\N")), default=1)
+                        fit_w = max(bw * 0.94, (out_w or 1080) * 0.44)
+                        max_fs_w = max(22, int(fit_w / max(1.0, widest * 0.50)))
+                        eff_fs = max(22, min(font_sz, max_fs_h, max_fs_w))
+                        fad = "{\\fad(45,60)}" if kinetic else ""
+                        events.append(
+                            f"Dialogue: 0,{_ms_to_ass_time(ws)},{_ms_to_ass_time(we)},Sub,,0,0,0,,"
+                            f"{{\\an5\\pos({cx_clamped},{cy_clamped})\\fs{eff_fs}}}{fad}{wrapped_multi}"
+                        )
                     else:
-                        payload = chunk_txt
-                    events.append(f"Dialogue: 0,{_ms_to_ass_time(cs_ms)},{_ms_to_ass_time(ce_ms)},Sub,,0,0,0,,{payload}")
+                        # Single line (or returned to 1 line after multi-line): standard 1-line mode centered on box
+                        if dmode in ("progressive_1line", "karaoke_1line", "static_1line"):
+                            _emit_1line_events(
+                                events, wtxt, ws, we,
+                                dmode=dmode, max_chars=max_chars, kinetic=kinetic,
+                                pos_prefix=f"{{\\an5\\pos({cx_clamped},{cy_clamped})}}",
+                            )
+                        else:
+                            payload = _build_kinetic_dialogue_text(wtxt, ws, we, 34) if kinetic else _wrap_2_lines(wtxt, 34)
+                            events.append(
+                                f"Dialogue: 0,{_ms_to_ass_time(ws)},{_ms_to_ass_time(we)},Sub,,0,0,0,,"
+                                f"{{\\an5\\pos({cx_clamped},{cy_clamped})}}{payload}"
+                            )
+                continue
+
+            if dmode in ("progressive_1line", "karaoke_1line", "static_1line"):
+                _emit_1line_events(events, vtxt, s_ms, e_ms, dmode=dmode, max_chars=max_chars, kinetic=kinetic)
             else:
                 if kinetic:
                     payload = _build_kinetic_dialogue_text(vtxt, s_ms, e_ms, 34)
@@ -3457,6 +3661,29 @@ def _compute_subtitle_mask_rect(
     return band_x, band_y, band_w, band_h
 
 
+def _resolve_subtitle_position_mode(
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    frame_mode: str = "white_bg",
+    subtitle_position_mode: str = "auto_by_aspect",
+) -> str:
+    """Resolve `auto_by_aspect` into `at_old_sub` or `below_video`."""
+    pos_mode = str(subtitle_position_mode or "auto_by_aspect").strip().lower()
+    if pos_mode not in ("auto_by_aspect", "at_old_sub", "below_video"):
+        pos_mode = "auto_by_aspect"
+    if pos_mode == "auto_by_aspect":
+        _, fg_y0, _, fg_h = compute_canvas_layout(src_w, src_h, out_w, out_h, frame_mode)
+        fg_bottom_pct = (fg_y0 + fg_h) / float(out_h or 1920)
+        is_landscape_or_boxed = (
+            frame_mode not in ("fill_crop", "crop_fill", "ratio_4x5")
+            and ((src_w > src_h * 1.05) or fg_bottom_pct < 0.86)
+        )
+        pos_mode = "below_video" if is_landscape_or_boxed else "at_old_sub"
+    return pos_mode
+
+
 def compute_effective_subtitle_layout(
     src_w: int,
     src_h: int,
@@ -3483,17 +3710,9 @@ def compute_effective_subtitle_layout(
     - `below_video`: Keeps mask boxes on top of original video text, placing new subtitles cleanly below
       the foreground video area (or using user's `subtitle_y_percent` if already below the video).
     """
-    pos_mode = str(subtitle_position_mode or "auto_by_aspect").strip().lower()
-    if pos_mode not in ("auto_by_aspect", "at_old_sub", "below_video"):
-        pos_mode = "auto_by_aspect"
-    if pos_mode == "auto_by_aspect":
-        _, fg_y0, _, fg_h = compute_canvas_layout(src_w, src_h, out_w, out_h, frame_mode)
-        fg_bottom_pct = (fg_y0 + fg_h) / float(out_h or 1920)
-        is_landscape_or_boxed = (
-            frame_mode not in ("fill_crop", "crop_fill", "ratio_4x5")
-            and ((src_w > src_h * 1.05) or fg_bottom_pct < 0.86)
-        )
-        pos_mode = "below_video" if is_landscape_or_boxed else "at_old_sub"
+    pos_mode = _resolve_subtitle_position_mode(
+        src_w, src_h, out_w, out_h, frame_mode, subtitle_position_mode
+    )
 
     if pos_mode == "at_old_sub":
         valid_boxes = [
@@ -3558,8 +3777,8 @@ def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, o
 
     w = max(32, int(width))
     h = max(32, int(height))
-    pad_x = max(6, min(int(round((feather_px or 16) * 0.65)), w // 5))
-    pad_y = max(2, min(int(round((feather_px or 16) * 0.22)), h // 6))
+    pad_x = max(4, min(int(round((feather_px or 16) * 0.35)), w // 7))
+    pad_y = max(2, min(int(round((feather_px or 16) * 0.20)), h // 7))
     # Keep a solid opaque center (>=55% width/height) so underlying text is 100% hidden
     if (w - 2 * pad_x) < int(w * 0.55):
         pad_x = max(3, int(w * 0.18))
@@ -3568,9 +3787,9 @@ def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, o
 
     mask = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(mask)
-    rad = max(8, min(pad_x, max(6, pad_y * 2), 22))
+    rad = max(6, min(pad_x + 2, max(5, pad_y * 2), 14))
     draw.rounded_rectangle([pad_x, pad_y, max(pad_x + 4, w - pad_x - 1), max(pad_y + 4, h - pad_y - 1)], radius=rad, fill=255)
-    blur_r = max(3.5, min(float(max(pad_x, pad_y * 2)) * 0.58, 9.5))
+    blur_r = max(2.8, min(float(max(pad_x, pad_y * 2)) * 0.50, 6.5))
     mask = mask.filter(ImageFilter.GaussianBlur(radius=blur_r))
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     mask.save(out_path, format="PNG")
@@ -3821,8 +4040,8 @@ def render_reup_video(
             os.makedirs(mask_dir, exist_ok=True)
             resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], int, int, int, int]] = []
             size_counts: Dict[Tuple[int, int], int] = {}
-            exp_x_pad = max(8, min(feather_px, 22))
-            exp_y_pad = max(7, min(int(round(feather_px * 0.68)), 14))
+            exp_x_pad = max(4, min(int(round(feather_px * 0.40)), 8))
+            exp_y_pad = max(3, min(int(round(feather_px * 0.30)), 6))
             for box in raw_boxes:
                 bx, by, bw, bh = _compute_subtitle_mask_rect(
                     src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
@@ -4517,10 +4736,13 @@ def run_reup_pipeline(
                 dynamic_tracks = []
                 render_boxes = []
                 layout_boxes = []
-            elif qa_res.get("healed") and qa_res.get("mask_boxes"):
-                detected_boxes = list(qa_res["mask_boxes"])
+            elif qa_res.get("healed") and (qa_res.get("mask_boxes") or qa_res.get("dynamic_mask_tracks")):
+                if qa_res.get("mask_boxes"):
+                    detected_boxes = list(qa_res["mask_boxes"])
                 if qa_res.get("clear_dynamic_tracks"):
                     dynamic_tracks = []
+                elif qa_res.get("dynamic_mask_tracks"):
+                    dynamic_tracks = list(qa_res["dynamic_mask_tracks"])
                 render_boxes = dynamic_tracks or detected_boxes
                 layout_boxes = detected_boxes or dynamic_tracks
                 if qa_res.get("mask_y_percent") is not None:
@@ -4550,6 +4772,8 @@ def run_reup_pipeline(
         except Exception as qa_exc:
             _emit_log(f"⚠️ [AI QA] Bỏ qua bước kiểm tra phụ ({qa_exc})")
 
+    _, scaled_render_boxes, _, _ = scale_timeline_for_video_speed([], render_boxes, video_speed=eff_speed)
+    scaled_dyn_tracks = [b for b in scaled_render_boxes if "start_sec" in b and "end_sec" in b]
     ass_path = os.path.join(work_dir, "reup_subs.ass")
     write_reup_ass_subtitles(
         enriched_segs,
@@ -4566,6 +4790,15 @@ def run_reup_pipeline(
         subtitle_display_mode=str(cfg.get("subtitle_display_mode") or "progressive_1line"),
         subtitle_max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 30),
         video_title_mode=str(cfg.get("video_title_mode") or "off"),
+        dynamic_mask_tracks=scaled_dyn_tracks,
+        src_w=int(vinfo.get("width") or 1080),
+        src_h=int(vinfo.get("height") or 1920),
+        out_w=out_w,
+        out_h=out_h,
+        frame_mode=frame_mode,
+        crop_ratio=crop_ratio,
+        mirror_video=mirror_video,
+        subtitle_position_mode=str(cfg.get("subtitle_position_mode") or "auto_by_aspect"),
     )
     if not output_filename:
         p_slug = str(profile_slug or "default").strip() or "default"
@@ -4602,7 +4835,6 @@ def run_reup_pipeline(
         manual_logo_path=str(cfg.get("logo_path") or ""),
         manual_text=str(cfg.get("watermark_text") or ""),
     )
-    _, scaled_render_boxes, _, _ = scale_timeline_for_video_speed([], render_boxes, video_speed=eff_speed)
     render_reup_video(
         source_video=source_video,
         mixed_audio_wav=mixed_wav,

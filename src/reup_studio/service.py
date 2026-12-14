@@ -944,10 +944,19 @@ def run_render_stage(
                     use_easyocr=True,
                     log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
                 )
-                if qa_res.get("healed") and qa_res.get("mask_boxes"):
-                    healed_boxes = list(qa_res["mask_boxes"])
-                    render_boxes = healed_boxes
-                    layout_boxes = healed_boxes
+                if qa_res.get("healed") and qa_res.get("clear_all_masks"):
+                    render_boxes = []
+                    layout_boxes = []
+                elif qa_res.get("healed") and (qa_res.get("mask_boxes") or qa_res.get("dynamic_mask_tracks")):
+                    healed_boxes = list(qa_res.get("mask_boxes") or layout_boxes or [])
+                    if qa_res.get("clear_dynamic_tracks"):
+                        healed_tracks = []
+                    elif qa_res.get("dynamic_mask_tracks"):
+                        healed_tracks = list(qa_res["dynamic_mask_tracks"])
+                    else:
+                        healed_tracks = [b for b in render_boxes if "start_sec" in b]
+                    render_boxes = healed_tracks or healed_boxes
+                    layout_boxes = healed_boxes or healed_tracks
                     if qa_res.get("mask_y_percent") is not None:
                         cfg["mask_y_percent"] = float(qa_res["mask_y_percent"])
                         cfg["mask_height_percent"] = float(qa_res["mask_height_percent"])
@@ -975,6 +984,8 @@ def run_render_stage(
             except Exception as qa_exc:
                 job_store.append_log(job_id, f"⚠️ [AI QA] Bỏ qua bước kiểm tra phụ ({qa_exc})", work_root=work_root)
 
+        _, scaled_render_boxes, _, _ = reup_pipeline.scale_timeline_for_video_speed([], render_boxes, video_speed=eff_speed)
+        scaled_dyn_tracks = [b for b in scaled_render_boxes if "start_sec" in b and "end_sec" in b]
         ass_path = os.path.join(work_dir, "reup_subs.ass")
         reup_pipeline.write_reup_ass_subtitles(
             enriched_segs,
@@ -991,6 +1002,15 @@ def run_render_stage(
             subtitle_display_mode=str(cfg.get("subtitle_display_mode") or "progressive_1line"),
             subtitle_max_chars_per_line=int(cfg.get("subtitle_max_chars_per_line") or 30),
             video_title_mode=str(cfg.get("video_title_mode") or "off"),
+            dynamic_mask_tracks=scaled_dyn_tracks,
+            src_w=src_w,
+            src_h=src_h,
+            out_w=out_w,
+            out_h=out_h,
+            frame_mode=frame_mode,
+            crop_ratio=crop_ratio,
+            mirror_video=bool(cfg.get("mirror_video", False)),
+            subtitle_position_mode=eff_sub_pos_mode,
         )
 
         profile_slug = str(job.get("profile_slug") or "default").strip() or "default"
@@ -1024,14 +1044,14 @@ def run_render_stage(
             manual_logo_path=str(cfg.get("logo_path") or ""),
             manual_text=str(cfg.get("watermark_text") or ""),
         )
-        _, scaled_render_boxes, _, _ = reup_pipeline.scale_timeline_for_video_speed([], render_boxes, video_speed=eff_speed)
+        eff_mask_old_sub = bool(cfg.get("mask_old_sub", True) and (eff_mask_mode == "manual" or bool(scaled_render_boxes)))
         reup_pipeline.render_reup_video(
             source_video=source_video,
             mixed_audio_wav=mixed_wav,
             ass_path=ass_path,
             output_mp4=out_mp4,
             frame_mode=frame_mode,
-            mask_old_sub=bool(cfg.get("mask_old_sub", True)),
+            mask_old_sub=eff_mask_old_sub,
             anti_reup=eff_anti_reup,
             mirror_video=bool(cfg.get("mirror_video", False)),
             duration_sec=dur_sec,
