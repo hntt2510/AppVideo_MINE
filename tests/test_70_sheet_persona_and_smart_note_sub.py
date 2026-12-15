@@ -381,3 +381,210 @@ def test_run_reup_pipeline_accepts_profile_name_and_real_module_routes_to_reup_s
         if getattr(app_ui, "_creator_reup_executor", None) is not None:
             app_ui._creator_reup_executor.shutdown(wait=True)
             app_ui._creator_reup_executor = None
+
+
+def test_profile_reup_settings_never_overrides_global_max_workers(tmp_path, monkeypatch):
+    import reup_settings
+
+    rs_path = tmp_path / "reup_settings.json"
+    rps_path = tmp_path / "reup_profile_settings.json"
+    monkeypatch.setenv("REUP_SETTINGS_PATH", str(rs_path))
+    monkeypatch.setenv("REUP_PROFILE_SETTINGS_PATH", str(rps_path))
+
+    reup_settings.save_reup_settings({"max_workers": 2})
+    rps_path.write_text(
+        json.dumps({"san_anh_bo_bien": {"max_workers": 3, "subtitle_font_size": 42}}),
+        encoding="utf-8",
+    )
+
+    loaded = reup_settings.load_profile_reup_settings("san_anh_bo_bien")
+    assert loaded["max_workers"] == 2
+    assert loaded["subtitle_font_size"] == 42
+
+    saved = reup_settings.save_profile_reup_settings(
+        "san_anh_bo_bien",
+        {"max_workers": 3, "subtitle_font_size": 44},
+    )
+    assert saved["max_workers"] == 2
+    assert saved["subtitle_font_size"] == 44
+    raw_stored = json.loads(rps_path.read_text(encoding="utf-8"))
+    assert "max_workers" not in raw_stored["san_anh_bo_bien"]
+
+
+def test_global_reup_executor_caps_concurrency_across_pages_and_entry_points(tmp_path, monkeypatch):
+    import threading
+    import time
+    import app_ui
+    import reup_pipeline
+    import reup_studio
+    import vault_manager
+    import video_lifecycle_store as vls
+    from test_18_creator_reup_phase1 import _build_douyin_v1_payload
+
+    app_ui.reset_creator_reup_runtime_for_tests(data_dir=str(tmp_path / "cr"))
+    work_root = tmp_path / "reup_work"
+    final_dir = tmp_path / "final"
+    prof_path = tmp_path / "vault_profiles.json"
+    rs_path = tmp_path / "reup_settings.json"
+    rps_path = tmp_path / "reup_profile_settings.json"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("REUP_STUDIO_WORK_DIR", str(work_root))
+    monkeypatch.setenv("REUP_SETTINGS_PATH", str(rs_path))
+    monkeypatch.setenv("REUP_PROFILE_SETTINGS_PATH", str(rps_path))
+    monkeypatch.setattr(app_ui, "FINAL_DIR", str(final_dir))
+    monkeypatch.setattr(app_ui, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(reup_pipeline, "REUP_WORK_DIR", str(work_root))
+    monkeypatch.setattr(reup_pipeline, "FINAL_DIR", str(final_dir))
+    monkeypatch.setattr(vault_manager, "DEFAULT_PROFILES_PATH", prof_path)
+    monkeypatch.setattr(vls, "DEFAULT_REGISTRY_PATH", tmp_path / "lifecycle.json")
+    monkeypatch.setattr(vls, "_load_db_registry_payload", lambda: None)
+    monkeypatch.setattr(vls, "_save_db_registry_payload", lambda *_a, **_kw: None)
+
+    # Simulate divergent per-profile max_workers=3 while global is strictly 2
+    rps_path.write_text(
+        json.dumps({
+            "ngon_nhu_me_nau": {"max_workers": 3},
+            "san_anh_bo_bien": {"max_workers": 3},
+        }),
+        encoding="utf-8",
+    )
+
+    state_lock = threading.Lock()
+    stats = {"active": 0, "peak": 0, "done": 0, "started_order": []}
+    first_two_active = threading.Event()
+    release_first_batch = threading.Event()
+    all_seven_done = threading.Event()
+
+    def _mock_prepare(job_id, custom_cookies="", creator_store=None, **_kw):
+        with state_lock:
+            stats["active"] += 1
+            stats["peak"] = max(stats["peak"], stats["active"])
+            job_obj = reup_studio.get_job(job_id, work_root=work_root) or {}
+            stats["started_order"].append((job_id, job_obj.get("profile_slug") or "direct"))
+            if len(stats["started_order"]) >= 2:
+                first_two_active.set()
+        release_first_batch.wait(timeout=8)
+        time.sleep(0.05)
+        return {"job_id": job_id, "status": "prepared"}
+
+    def _mock_render(job_id, creator_store=None, **_kw):
+        try:
+            time.sleep(0.03)
+            return {"job_id": job_id, "status": "done"}
+        finally:
+            with state_lock:
+                stats["active"] -= 1
+                stats["done"] += 1
+                if stats["done"] >= 7:
+                    all_seven_done.set()
+
+    monkeypatch.setattr(reup_studio, "run_prepare_stage", _mock_prepare)
+    monkeypatch.setattr(reup_studio, "run_render_stage", _mock_render)
+    monkeypatch.setattr(reup_studio.service, "run_prepare_stage", _mock_prepare)
+    monkeypatch.setattr(reup_studio.service, "run_render_stage", _mock_render)
+
+    client = app_ui.app.test_client()
+    assert client.post("/api/reup/queue/config", json={"max_workers": 2}).status_code == 200
+
+    keys_a = []
+    items_a = []
+    for i in range(1, 4):
+        vid = f"762148664010870100{i}"
+        keys_a.append(f"douyin:{vid}")
+        items_a.append({
+            "video_id": vid, "creator_id": "c_a", "creator_name": "Ngon Như Mẹ Nấu",
+            "video_url": f"https://www.douyin.com/video/{vid}", "content_type": "video",
+            "title": f"Mon {i}", "likes": 25000, "duration_seconds": 30, "published_at": "2026-12-15 22:00",
+        })
+    p_a = _build_douyin_v1_payload(creator_id="c_a", items=items_a)
+    p_a["creator"]["creator_name"] = "Ngon Như Mẹ Nấu"
+    assert client.post("/api/creator_reup/import_json", json={"json_text": json.dumps(p_a), "file_name": "a.json", "reference_time": "2026-12-15T22:30:00+07:00"}).status_code == 200
+    assert client.post("/api/creator_reup/videos/rights", json={"video_keys": keys_a, "rights_status": "approved_for_reup"}).status_code == 200
+
+    keys_b = []
+    items_b = []
+    for i in range(1, 4):
+        vid = f"769151735664514900{i}"
+        keys_b.append(f"douyin:{vid}")
+        items_b.append({
+            "video_id": vid, "creator_id": "c_b", "creator_name": "Săn Ảnh Bờ Biển",
+            "video_url": f"https://www.douyin.com/video/{vid}", "content_type": "video",
+            "title": f"Bien {i}", "likes": 25000, "duration_seconds": 30, "published_at": "2026-12-15 22:00",
+        })
+    p_b = _build_douyin_v1_payload(creator_id="c_b", items=items_b)
+    p_b["creator"]["creator_name"] = "Săn Ảnh Bờ Biển"
+    assert client.post("/api/creator_reup/import_json", json={"json_text": json.dumps(p_b), "file_name": "b.json", "reference_time": "2026-12-15T22:30:00+07:00"}).status_code == 200
+    assert client.post("/api/creator_reup/videos/rights", json={"video_keys": keys_b, "rights_status": "approved_for_reup"}).status_code == 200
+
+    direct_job = reup_studio.create_job(
+        "https://www.douyin.com/video/7699999999999999999",
+        profile_slug="hay_ho_moi_ngay",
+        profile_name="Hay Ho Mỗi Ngày",
+        work_root=work_root,
+    )
+
+    try:
+        # Enqueue Page A (3 jobs), immediately enqueue Page B (3 jobs) AND 1 direct Studio job
+        ra = client.post("/api/creator_reup/run_selected", json={"video_keys": keys_a, "profile_slug": "ngon_nhu_me_nau"})
+        assert ra.status_code == 200, ra.get_json()
+        assert first_two_active.wait(timeout=5)
+        time.sleep(0.15)  # Give pool ample time if it were broken and starting extra slots
+
+        rb = client.post("/api/creator_reup/run_selected", json={"video_keys": keys_b, "profile_slug": "san_anh_bo_bien"})
+        assert rb.status_code == 200, rb.get_json()
+        reup_studio.start_job_async(direct_job["job_id"], work_root=work_root)
+
+        time.sleep(0.25)  # Page B & direct job MUST still be waiting while Page A occupies 2/2 slots!
+        with state_lock:
+            assert stats["active"] == 2, f"Expected strictly 2 active slots, got {stats}"
+            assert stats["peak"] == 2, f"Exceeded global max_workers=2: {stats}"
+            assert all(slug == "ngon_nhu_me_nau" for _, slug in stats["started_order"][:2])
+            assert len(stats["started_order"]) == 2
+
+        release_first_batch.set()
+        assert all_seven_done.wait(timeout=15), f"Timed out waiting for all 7 jobs: {stats}"
+        assert stats["peak"] == 2, f"Peak exceeded global cap 2: {stats}"
+        assert len(stats["started_order"]) == 7
+
+        # Verify dynamic resize 1 -> 3 via single global gate without leaking executors
+        reup_studio.set_max_workers(1)
+        dyn_lock = threading.Lock()
+        dyn = {"active": 0, "peak_1": 0, "done": 0}
+        hold_1 = threading.Event()
+        one_running = threading.Event()
+        all_dyn_done = threading.Event()
+
+        def _dyn_task(idx):
+            with dyn_lock:
+                dyn["active"] += 1
+                if idx == 0:
+                    dyn["peak_1"] = max(dyn["peak_1"], dyn["active"])
+                one_running.set()
+            if idx == 0:
+                hold_1.wait(timeout=5)
+            time.sleep(0.05)
+            with dyn_lock:
+                dyn["active"] -= 1
+                dyn["done"] += 1
+                if dyn["done"] >= 3:
+                    all_dyn_done.set()
+
+        ex = reup_studio.service._get_executor()
+        for idx in range(3):
+            ex.submit(_dyn_task, idx)
+        assert one_running.wait(timeout=5)
+        time.sleep(0.15)
+        with dyn_lock:
+            assert dyn["active"] == 1
+        hold_1.set()
+        reup_studio.set_max_workers(3)
+        assert all_dyn_done.wait(timeout=10)
+        assert dyn["peak_1"] == 1
+    finally:
+        release_first_batch.set()
+        reup_studio.set_max_workers(2)
+        if getattr(app_ui, "_creator_reup_executor", None) is not None:
+            app_ui._creator_reup_executor.shutdown(wait=True)
+            app_ui._creator_reup_executor = None

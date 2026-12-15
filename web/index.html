@@ -16777,7 +16777,13 @@
             ]);
             const sData = await sRes.json();
             if (sData.success && sData.settings) {
+              const globalWorkers = Number(this.reupSettings.max_workers || 2);
               this.reupSettings = { ...this.reupSettings, ...sData.settings };
+              if (targetProf !== '__global__') {
+                this.reupSettings.max_workers = globalWorkers;
+              } else if (sData.settings.max_workers !== undefined) {
+                this.reupSettings.max_workers = Math.max(1, Math.min(3, Number(sData.settings.max_workers || 2)));
+              }
               if (sData.settings.voice) this.reup.voice = sData.settings.voice;
               if (sData.settings.translation_mode) this.reup.translationMode = sData.settings.translation_mode;
               if (sData.settings.frame_mode) this.reup.frameMode = sData.settings.frame_mode;

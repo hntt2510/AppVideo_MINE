@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import os
 import shutil
@@ -12,43 +13,150 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import job_store
 
-_POOL_LOCK = threading.Lock()
-_REUP_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
+MAX_HARD_WORKERS = 3
+_POOL_COND = threading.Condition()
+_RAW_EXECUTOR: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _REUP_MAX_WORKERS: Optional[int] = None
+_ACTIVE_WORKERS: int = 0
+_WAIT_DEQUE: "collections.deque[Dict[str, Any]]" = collections.deque()
+_POOL_EPOCH: int = 0
+
+
+def _read_configured_max_workers() -> int:
+    try:
+        import reup_settings
+        return max(1, min(MAX_HARD_WORKERS, int(reup_settings.load_reup_settings().get("max_workers") or 2)))
+    except Exception:
+        return 2
 
 
 def get_max_workers() -> int:
     global _REUP_MAX_WORKERS
-    with _POOL_LOCK:
+    with _POOL_COND:
         if _REUP_MAX_WORKERS is None:
-            try:
-                import reup_settings
-                _REUP_MAX_WORKERS = max(1, min(3, int(reup_settings.load_reup_settings().get("max_workers") or 2)))
-            except Exception:
-                _REUP_MAX_WORKERS = 2
+            _REUP_MAX_WORKERS = _read_configured_max_workers()
         return _REUP_MAX_WORKERS
 
 
+def get_active_workers() -> int:
+    with _POOL_COND:
+        return _ACTIVE_WORKERS
+
+
 def set_max_workers(count: int) -> int:
-    global _REUP_EXECUTOR, _REUP_MAX_WORKERS
-    n = max(1, min(3, int(count or 2)))
-    with _POOL_LOCK:
-        if n != _REUP_MAX_WORKERS:
-            _REUP_MAX_WORKERS = n
-            if _REUP_EXECUTOR is not None:
-                _REUP_EXECUTOR.shutdown(wait=False)
-                _REUP_EXECUTOR = None
-        if _REUP_EXECUTOR is None:
-            _REUP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=n, thread_name_prefix="ReupWorker")
+    global _REUP_MAX_WORKERS
+    n = max(1, min(MAX_HARD_WORKERS, int(count or 2)))
+    with _POOL_COND:
+        _REUP_MAX_WORKERS = n
+        _POOL_COND.notify_all()
+    _get_executor()
     return n
 
 
-def _get_executor() -> concurrent.futures.ThreadPoolExecutor:
-    global _REUP_EXECUTOR
-    cur_max = get_max_workers()
-    with _POOL_LOCK:
+class _GlobalReupExecutor:
+    """Single global FIFO gated executor shared across all Reup Pages & entry points."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        global _RAW_EXECUTOR, _REUP_MAX_WORKERS
+        ticket: Dict[str, Any] = {"cancelled": False}
+        with _POOL_COND:
+            if _REUP_MAX_WORKERS is None:
+                _REUP_MAX_WORKERS = _read_configured_max_workers()
+            if _RAW_EXECUTOR is None or getattr(_RAW_EXECUTOR, "_shutdown", False):
+                _RAW_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=MAX_HARD_WORKERS,
+                    thread_name_prefix="ReupWorker",
+                )
+            raw_ex = _RAW_EXECUTOR
+            epoch = _POOL_EPOCH
+            _WAIT_DEQUE.append(ticket)
+
+        def _gated_runner():
+            global _ACTIVE_WORKERS
+            acquired = False
+            try:
+                with _POOL_COND:
+                    while True:
+                        if ticket["cancelled"] or _POOL_EPOCH != epoch:
+                            try:
+                                _WAIT_DEQUE.remove(ticket)
+                            except ValueError:
+                                pass
+                            _POOL_COND.notify_all()
+                            return None
+                        while _WAIT_DEQUE and _WAIT_DEQUE[0].get("cancelled"):
+                            _WAIT_DEQUE.popleft()
+                        cur_limit = _REUP_MAX_WORKERS if _REUP_MAX_WORKERS is not None else 2
+                        if (
+                            _WAIT_DEQUE
+                            and _WAIT_DEQUE[0] is ticket
+                            and _ACTIVE_WORKERS < cur_limit
+                        ):
+                            _WAIT_DEQUE.popleft()
+                            _ACTIVE_WORKERS += 1
+                            acquired = True
+                            _POOL_COND.notify_all()
+                            break
+                        _POOL_COND.wait(timeout=0.5)
+                return fn(*args, **kwargs)
+            finally:
+                if acquired:
+                    with _POOL_COND:
+                        _ACTIVE_WORKERS = max(0, _ACTIVE_WORKERS - 1)
+                        _POOL_COND.notify_all()
+
+        fut = raw_ex.submit(_gated_runner)
+
+        def _on_done(f):
+            if f.cancelled():
+                with _POOL_COND:
+                    ticket["cancelled"] = True
+                    try:
+                        _WAIT_DEQUE.remove(ticket)
+                    except ValueError:
+                        pass
+                    _POOL_COND.notify_all()
+
+        fut.add_done_callback(_on_done)
+        return fut
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        global _RAW_EXECUTOR, _ACTIVE_WORKERS, _POOL_EPOCH
+        with _POOL_COND:
+            _POOL_EPOCH += 1
+            for t in _WAIT_DEQUE:
+                t["cancelled"] = True
+            _WAIT_DEQUE.clear()
+            raw_ex = _RAW_EXECUTOR
+            _RAW_EXECUTOR = None
+            if not wait:
+                _ACTIVE_WORKERS = 0
+            _POOL_COND.notify_all()
+        if raw_ex is not None:
+            try:
+                raw_ex.shutdown(wait=wait, cancel_futures=cancel_futures)
+            except TypeError:
+                raw_ex.shutdown(wait=wait)
+        if wait:
+            with _POOL_COND:
+                _ACTIVE_WORKERS = 0
+
+
+_REUP_EXECUTOR: _GlobalReupExecutor = _GlobalReupExecutor()
+
+
+def _get_executor() -> _GlobalReupExecutor:
+    global _REUP_EXECUTOR, _RAW_EXECUTOR, _REUP_MAX_WORKERS
+    with _POOL_COND:
+        if _REUP_MAX_WORKERS is None:
+            _REUP_MAX_WORKERS = _read_configured_max_workers()
         if _REUP_EXECUTOR is None:
-            _REUP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=cur_max, thread_name_prefix="ReupWorker")
+            _REUP_EXECUTOR = _GlobalReupExecutor()
+        if _RAW_EXECUTOR is None or getattr(_RAW_EXECUTOR, "_shutdown", False):
+            _RAW_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=MAX_HARD_WORKERS,
+                thread_name_prefix="ReupWorker",
+            )
         return _REUP_EXECUTOR
 
 

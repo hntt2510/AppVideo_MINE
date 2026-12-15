@@ -382,7 +382,10 @@ def load_profile_reup_settings(
     prof_ov = overrides.get(pkey)
     if not isinstance(prof_ov, dict) or not prof_ov:
         return base
-    return merge_with_defaults({**base, **prof_ov})
+    merged = merge_with_defaults({**base, **prof_ov})
+    # max_workers is strictly global across all Pages so switching/queuing Pages cannot multiply threads
+    merged["max_workers"] = base["max_workers"]
+    return merged
 
 
 def save_profile_reup_settings(
@@ -399,8 +402,11 @@ def save_profile_reup_settings(
     base = load_reup_settings(settings_path)
     overrides = _read_all_profile_overrides(profile_settings_path)
     prev_ov = overrides.get(pkey) if isinstance(overrides.get(pkey), dict) else {}
-    cleaned = merge_with_defaults({**base, **prev_ov, **(new_settings or {})})
-    overrides[pkey] = cleaned
+    raw_new = dict(new_settings or {})
+    raw_new.pop("max_workers", None)
+    cleaned = merge_with_defaults({**base, **prev_ov, **raw_new})
+    cleaned["max_workers"] = base["max_workers"]
+    overrides[pkey] = {k: v for k, v in cleaned.items() if k != "max_workers"}
     _write_all_profile_overrides(overrides, profile_settings_path)
     return cleaned
 

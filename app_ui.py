@@ -17390,7 +17390,13 @@ HTML_TEMPLATE = """
             ]);
             const sData = await sRes.json();
             if (sData.success && sData.settings) {
+              const globalWorkers = Number(this.reupSettings.max_workers || 2);
               this.reupSettings = { ...this.reupSettings, ...sData.settings };
+              if (targetProf !== '__global__') {
+                this.reupSettings.max_workers = globalWorkers;
+              } else if (sData.settings.max_workers !== undefined) {
+                this.reupSettings.max_workers = Math.max(1, Math.min(3, Number(sData.settings.max_workers || 2)));
+              }
               if (sData.settings.voice) this.reup.voice = sData.settings.voice;
               if (sData.settings.translation_mode) this.reup.translationMode = sData.settings.translation_mode;
               if (sData.settings.frame_mode) this.reup.frameMode = sData.settings.frame_mode;
@@ -21701,6 +21707,14 @@ def api_reup_settings():
     pslug = str(body.get("profile_slug") or request.args.get("profile_slug") or "").strip()
     clean_body = {k: v for k, v in body.items() if k != "profile_slug"}
     saved = rs_mod.save_profile_reup_settings(pslug, clean_body)
+    if (not pslug or pslug in ("__global__", "global", "all")) and "max_workers" in clean_body:
+        try:
+            import reup_studio
+            w_val = max(1, min(3, int(saved.get("max_workers") or 2)))
+            reup_studio.set_max_workers(w_val)
+            _set_creator_reup_max_workers(w_val)
+        except Exception:
+            pass
     customized = sorted(rs_mod.list_profile_reup_settings().keys())
     return jsonify({
         "success": True,
@@ -22164,19 +22178,16 @@ def _get_reup_queue_max_workers() -> int:
 
 def _get_creator_reup_executor(max_workers: int = None):
     global _creator_reup_executor, _creator_reup_executor_workers
-    target = max(1, min(3, int(max_workers or _get_reup_queue_max_workers())))
+    import reup_studio
+
     with _creator_reup_executor_lock:
-        if _creator_reup_executor is None:
-            _creator_reup_executor_workers = target
-            _creator_reup_executor = _ReupExecutor(max_workers=target, thread_name_prefix="ReupWorker")
-        elif _creator_reup_executor_workers != target:
-            old_ex = _creator_reup_executor
-            _creator_reup_executor_workers = target
-            _creator_reup_executor = _ReupExecutor(max_workers=target, thread_name_prefix="ReupWorker")
-            try:
-                old_ex.shutdown(wait=False)
-            except Exception:
-                pass
+        if max_workers is not None:
+            target = max(1, min(3, int(max_workers or 2)))
+            reup_studio.set_max_workers(target)
+        else:
+            target = reup_studio.get_max_workers()
+        _creator_reup_executor_workers = target
+        _creator_reup_executor = reup_studio.service._get_executor()
         return _creator_reup_executor
 
 
@@ -22569,8 +22580,12 @@ def api_creator_reup_run_selected():
 
     rs_snap_cfg = load_mod("reup_settings", "reup_settings.py").load_reup_settings()
     body_rs = body.get("reup_settings") if isinstance(body.get("reup_settings"), dict) else {}
-    max_workers = max(1, min(3, int(body_rs.get("max_workers") or rs_snap_cfg.get("max_workers") or _get_reup_queue_max_workers())))
-    executor = _get_creator_reup_executor(max_workers)
+    if "max_workers" in body_rs and body_rs.get("max_workers") is not None:
+        max_workers = max(1, min(3, int(body_rs.get("max_workers") or 2)))
+        executor = _get_creator_reup_executor(max_workers)
+    else:
+        max_workers = max(1, min(3, int(rs_snap_cfg.get("max_workers") or _get_reup_queue_max_workers())))
+        executor = _get_creator_reup_executor(max_workers)
     local_custom_cookies = runtime_auth["custom_cookies"]
     local_browser_cookies = runtime_auth["browser_cookies"]
 
@@ -22580,14 +22595,19 @@ def api_creator_reup_run_selected():
         pinfo = job_profile_map.get(job_id) or {"profile_slug": "default", "profile_name": "Reup Chung", "creator_name": "", "title": job.get("title") or job["video_key"]}
         pslug = pinfo["profile_slug"]
 
-        if job_id in _creator_reup_cancelled_jobs or sj_id in _creator_reup_cancelled_jobs:
+        import reup_studio
+        cur_sj_pre = reup_studio.get_job(sj_id) or {}
+        if (
+            job_id in _creator_reup_cancelled_jobs
+            or sj_id in _creator_reup_cancelled_jobs
+            or str(cur_sj_pre.get("status") or "").lower() == "cancelled"
+        ):
             store.cancel_unfinished_jobs([job_id], status="cancelled", reason="Đã hủy trong Hàng đợi Reup.")
             _mirror_studio_job(job_id, {"status": "cancelled", "step": "cancelled", "error": "Đã hủy trước khi chạy.", "message": "Đã hủy trước khi chạy."})
             return
 
         reup_mod = load_mod("reup_pipeline", "reup_pipeline.py")
         import reup_settings as rs_mod
-        import reup_studio
 
         def _append_sj_log(msg, progress=None, step_msg=None):
             try:
