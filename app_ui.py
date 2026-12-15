@@ -1345,9 +1345,9 @@ HTML_TEMPLATE = """
               </div>
             </div>
             <div class="shrink-0 flex flex-wrap gap-1.5 text-[11px]">
-              <button v-for="flt in [{id:'all',lbl:'Tất cả'},{id:'running',lbl:'Đang chạy'},{id:'done',lbl:'Hoàn thành'},{id:'failed',lbl:'Lỗi'}]"
+              <button v-for="flt in [{id:'all',lbl:'Tất cả'},{id:'running',lbl:'Đang chạy'},{id:'waiting_ocr_review',lbl:'⏸️ Chờ duyệt OCR' + (waitingOcrReviewCount ? ' (' + waitingOcrReviewCount + ')' : '')},{id:'done',lbl:'Hoàn thành'},{id:'failed',lbl:'Lỗi'}]"
                 :key="flt.id" type="button" @click="reupJobStatusFilter = flt.id"
-                :class="['px-2.5 py-1 rounded-full font-semibold cursor-pointer border transition', reupJobStatusFilter === flt.id ? 'datta-btn-teal border-transparent' : 'border-slate-500/30 opacity-80 hover:opacity-100']">
+                :class="['px-2.5 py-1 rounded-full font-semibold cursor-pointer border transition', reupJobStatusFilter === flt.id ? (flt.id === 'waiting_ocr_review' ? 'bg-amber-500 text-slate-950 border-transparent' : 'datta-btn-teal border-transparent') : (flt.id === 'waiting_ocr_review' && waitingOcrReviewCount ? 'border-amber-400/60 text-amber-300 bg-amber-500/10' : 'border-slate-500/30 opacity-80 hover:opacity-100')]">
                 {{ flt.lbl }}
               </button>
             </div>
@@ -1390,6 +1390,11 @@ HTML_TEMPLATE = """
                 <span>{{ allFilteredReupJobsSelected ? 'Bỏ chọn' : 'Chọn tất cả' }} ({{ filteredReupJobs.length }})</span>
               </button>
               <div class="flex flex-wrap items-center gap-1.5">
+                <button v-if="selectedWaitingOcrReviewCount > 0 || waitingOcrReviewCount > 0" type="button" @click="bulkApproveOcrJobs()" :disabled="!selectedWaitingOcrReviewCount || reupBulkBusy"
+                  class="px-2 py-1 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  title="Duyệt khung OCR và chạy tiếp hàng loạt các Job đang chọn">
+                  ✅ Duyệt OCR ({{ selectedWaitingOcrReviewCount }})
+                </button>
                 <button type="button" @click="bulkRetryReupJobs()" :disabled="!selectedReupJobsCount || reupBulkBusy"
                   class="px-2 py-1 rounded-lg bg-amber-600/85 hover:bg-amber-500 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
                   🔄 Chạy lại ({{ selectedReupJobsCount }})
@@ -1410,23 +1415,33 @@ HTML_TEMPLATE = """
               <div v-for="j in filteredReupJobs" :key="j.job_id" @click="selectReupJob(j.job_id)"
                 :class="['p-3 rounded-xl border cursor-pointer transition sage-card-interactive',
                   selectedReupJob && selectedReupJob.job_id === j.job_id ? 'border-[#789575] bg-[#789575]/15' :
-                  ((selectedReupJobIds || []).includes(j.job_id) ? 'border-amber-500/60 bg-amber-500/10' : 'border-slate-500/25 hover:border-[#789575]/60')]">
+                  (j.status === 'waiting_ocr_review' ? 'border-amber-400/65 bg-amber-500/10' :
+                  ((selectedReupJobIds || []).includes(j.job_id) ? 'border-amber-500/60 bg-amber-500/10' : 'border-slate-500/25 hover:border-[#789575]/60'))]">
                 <div class="flex items-center justify-between gap-2">
                   <div class="flex items-center gap-1.5 min-w-0">
                     <input type="checkbox" :value="j.job_id" v-model="selectedReupJobIds" @click.stop
                       class="w-3.5 h-3.5 rounded accent-[#789575] cursor-pointer shrink-0" title="Chọn Job này">
                     <span class="text-[11px] font-bold px-2 py-0.5 rounded sage-badge">{{ j.platform }}</span>
                     <span v-if="j.profile_name || j.profile_slug" class="text-[10px] px-1.5 py-0.5 rounded border border-[#789575]/40 truncate max-w-[110px]">👤 {{ j.profile_name || j.profile_slug }}</span>
+                    <button v-if="['queued','preparing'].includes(j.status)" type="button" @click.stop="toggleQueueJobOcrCheck(j)"
+                      :class="['text-[10px] px-1.5 py-0.5 rounded border font-semibold cursor-pointer shrink-0 transition',
+                        j.require_ocr_check ? 'bg-amber-500/25 text-amber-300 border-amber-400/70' : 'border-slate-500/35 opacity-70 hover:opacity-100']"
+                      :title="j.require_ocr_check ? 'Đang gắn tag 🔍 Check OCR (tải & quét xong sẽ dừng cho bạn duyệt). Bấm để tắt.' : 'Bấm để gắn tag 🔍 Check OCR (dừng sau khi tải & quét xong)'">
+                      🔍{{ j.require_ocr_check ? ' Check OCR' : '' }}
+                    </button>
                   </div>
                   <div class="flex items-center gap-1.5 shrink-0">
                     <span v-if="j.status === 'done' && j.drive_url" class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 font-semibold" title="Đã lên Google Drive">☁️</span>
                     <span v-else-if="j.status === 'done' && j.drive_status === 'failed'" class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 font-semibold" :title="j.drive_error || 'Lỗi đẩy Drive'">⚠️ Drive</span>
                     <span v-else-if="j.status === 'done'" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-500/20 text-slate-300 border border-slate-500/30 font-semibold" title="Chưa đẩy lên Google Drive">💾</span>
                     <span :class="['text-[11px] font-semibold inline-flex items-center gap-1',
-                      j.status === 'done' ? 'text-emerald-400' : (j.status === 'failed' || j.status === 'cancelled' ? 'text-rose-400' : 'text-sky-400')]">
+                      j.status === 'done' ? 'text-emerald-400' : (j.status === 'waiting_ocr_review' ? 'text-amber-300' : (j.status === 'failed' || j.status === 'cancelled' ? 'text-rose-400' : 'text-sky-400'))]">
                       <i v-if="['queued','preparing','rendering'].includes(j.status)" class="fa-solid fa-spinner fa-spin text-[10px]"></i>
-                      {{ j.status === 'done' ? 'Hoàn thành' : (j.status === 'failed' ? 'Lỗi' : (j.status === 'cancelled' ? 'Đã hủy' : (j.status + ' (' + (j.progress || 0) + '%)'))) }}
+                      {{ j.status === 'done' ? 'Hoàn thành' : (j.status === 'waiting_ocr_review' ? '⏸️ Chờ duyệt OCR' : (j.status === 'failed' ? 'Lỗi' : (j.status === 'cancelled' ? 'Đã hủy' : (j.status + ' (' + (j.progress || 0) + '%)')))) }}
                     </span>
+                    <button v-if="j.status === 'waiting_ocr_review'" type="button" @click.stop="approveReupJobOcr(j, false)"
+                      class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold cursor-pointer"
+                      title="Duyệt khung OCR hiện tại và chạy tiếp Dịch thoại -> Render">✅ Tiếp tục</button>
                     <button v-if="['failed','cancelled'].includes(j.status)" type="button" @click.stop="retryReupJob(j)"
                       class="px-1.5 py-0.5 rounded bg-amber-600/85 hover:bg-amber-500 text-white text-[10px] font-bold cursor-pointer"
                       title="Chạy lại đúng Job này (không tạo bản trùng)">🔄</button>
@@ -1493,26 +1508,48 @@ HTML_TEMPLATE = """
                   </div>
                 </div>
 
+                <!-- Hộp Điểm dừng Duyệt OCR (hiện rõ khi Job gắn tag 🔍 Check OCR đang tạm dừng) -->
+                <div v-if="selectedReupJob.status === 'waiting_ocr_review'"
+                  class="p-2.5 rounded-xl border border-amber-400/60 bg-amber-500/15 space-y-2 text-xs">
+                  <div class="font-bold text-amber-300 flex items-center justify-between gap-2">
+                    <span>⏸️ Đang dừng kiểm tra khung OCR (chưa Dịch thoại &amp; Render)</span>
+                  </div>
+                  <div class="text-[11px] opacity-90">
+                    Kiểm tra xem khung mờ đã ôm gọn chữ Trung chưa (kéo tay ở chế độ ✋ Thủ công hoặc bấm quét lại nếu cần), rồi chọn:
+                  </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                    <button type="button" @click="approveSelectedJobOcr(false)" :disabled="isApprovingOcr"
+                      class="py-1.5 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-50">
+                      {{ isApprovingOcr ? '⏳ Đang tiếp tục...' : '✅ Duyệt khung & Chạy tiếp' }}
+                    </button>
+                    <button type="button" @click="approveSelectedJobOcr(true)" :disabled="isApprovingOcr"
+                      class="py-1.5 px-2.5 rounded-lg border border-slate-400/50 bg-slate-800/80 hover:bg-slate-700 text-slate-100 font-semibold cursor-pointer disabled:opacity-50"
+                      title="Không che sub gốc bài này và chạy thẳng Dịch thoại -> Render">
+                      🚫 Không che sub &amp; Chạy tiếp
+                    </button>
+                  </div>
+                </div>
+
                 <!-- Stage Preview Tỷ Lệ 9:16 Lớn (340x604) Khớp Pixel FFmpeg -->
                 <div ref="reupPreviewStage"
                   class="relative rounded-xl overflow-hidden border border-slate-500/40 bg-black aspect-[9/16] w-full max-w-[340px] mx-auto select-none touch-none shadow-lg">
                   <template v-if="selectedReupJob.preview_frame || selectedReupJob.source_video || selectedReupJob.output_filename">
                     <!-- Blur Backdrop khi preview là video gốc ngang -->
                     <img v-if="!selectedReupJob.preview_is_rendered && reupPreviewFgRect.h < 98.5"
-                      :src="'/api/reup/jobs/' + encodeURIComponent(selectedReupJob.job_id) + '/preview_frame?t=' + reupPreviewBust"
+                      :src="reupPreviewImgUrl"
                       @error="$event.target.style.display='none'"
                       class="absolute inset-0 w-full h-full object-cover blur-md scale-110 opacity-70 pointer-events-none">
                     <!-- Foreground Video Frame (khớp tọa độ FFmpeg 1:1) -->
                     <div :style="{ left: reupPreviewFgRect.x + '%', top: reupPreviewFgRect.y + '%', width: reupPreviewFgRect.w + '%', height: reupPreviewFgRect.h + '%' }"
                       class="absolute overflow-hidden">
-                      <img :src="'/api/reup/jobs/' + encodeURIComponent(selectedReupJob.job_id) + '/preview_frame?t=' + reupPreviewBust"
+                      <img :src="reupPreviewImgUrl"
                         @error="$event.target.style.display='none'"
                         class="w-full h-full object-cover pointer-events-none">
 
-                      <!-- Multi-box AI OCR overlay khi chế độ AI OCR đang bật (hiển thị tối đa 3 vùng đại diện gọn) -->
+                      <!-- Multi-box AI OCR overlay khi chế độ AI OCR đang bật (khớp frame mẫu đang chọn) -->
                       <template v-if="reupSettings.subtitle_cover_mode !== 'none' && (selectedReupJob.mask_mode || 'auto_ocr') !== 'manual'">
-                        <template v-if="(selectedReupJob.mask_boxes || []).length">
-                          <div v-for="(box, bIdx) in (selectedReupJob.mask_boxes || []).slice(0, 3)" :key="'ocrb-' + bIdx"
+                        <template v-if="reupPreviewOverlayBoxes.length">
+                          <div v-for="(box, bIdx) in reupPreviewOverlayBoxes" :key="'ocrb-' + bIdx"
                             :style="{ left: ((box.x_percent || 0.03) * 100) + '%', width: ((box.width_percent || 0.94) * 100) + '%', top: ((box.y_percent || 0.72) * 100) + '%', height: ((box.height_percent || 0.14) * 100) + '%' }"
                             :title="box.sample_text || ('AI OCR #' + (bIdx + 1))"
                             :class="['absolute pointer-events-none flex items-center justify-center text-[10px] font-bold text-white px-1 text-center',
@@ -1564,6 +1601,21 @@ HTML_TEMPLATE = """
                     </div>
                   </template>
                   <div v-else class="w-full h-full flex items-center justify-center text-xs text-slate-400 px-3 text-center">Chưa có preview frame</div>
+                </div>
+
+                <!-- Thanh chuyển nhanh Ảnh mẫu có chữ (giúp soi đúng frame 1 dòng / 2-3 dòng) -->
+                <div v-if="(selectedReupJob.ocr_sample_frames || []).length" class="flex flex-wrap items-center gap-1 text-[10px]">
+                  <span class="opacity-75 font-semibold mr-0.5">Ảnh mẫu OCR:</span>
+                  <button type="button" @click="selectReupPreviewSample(-1)"
+                    :class="['px-2 py-0.5 rounded border font-semibold cursor-pointer transition', reupPreviewSampleIdx === -1 ? 'datta-btn-teal border-transparent' : 'border-slate-500/35 opacity-80']">
+                    Chính
+                  </button>
+                  <button v-for="(sf, sIdx) in selectedReupJob.ocr_sample_frames" :key="'osmp-' + sIdx"
+                    type="button" @click="selectReupPreviewSample(sIdx)"
+                    :class="['px-2 py-0.5 rounded border font-semibold cursor-pointer transition', reupPreviewSampleIdx === sIdx ? 'datta-btn-teal border-transparent' : 'border-slate-500/35 opacity-80']"
+                    :title="sf.sample_text || ('Frame tại ' + sf.time_sec + 's')">
+                    #{{ sIdx + 1 }} ({{ sf.time_sec }}s{{ sf.line_count >= 2 ? ' • ' + sf.line_count + ' dòng' : '' }})
+                  </button>
                 </div>
 
                 <!-- Công cụ nhanh dưới Preview Frame -->
@@ -8894,6 +8946,11 @@ HTML_TEMPLATE = """
                   <i class="fa-solid fa-bolt"></i>
                   <span>Chạy Reup Tự Động ({{ reupHubDetected.count }})</span>
                 </button>
+                <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-amber-400/45 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer select-none"
+                  title="Nếu bật, Job sẽ tải &amp; quét AI OCR sớm (~15s) rồi dừng để bạn duyệt khung che trước khi Dịch thoại &amp; Render">
+                  <input type="checkbox" v-model="reupHubRequireOcrCheck" class="accent-amber-400">
+                  <span>🔍 Gắn tag Check OCR</span>
+                </label>
                 <button type="button" @click="crawlReupLinks()" :disabled="reup.isCrawling"
                   class="px-3 py-2 rounded-lg border text-xs font-semibold cursor-pointer">
                   <i class="fa-solid fa-magnifying-glass mr-1"></i>Kiểm tra Info
@@ -9027,6 +9084,11 @@ HTML_TEMPLATE = """
             </select>
             <button type="button" @click="toggleSelectAllPassedCreatorVideos()" class="px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer">Chọn trang này</button>
             <button type="button" @click="bulkUpdateCreatorRights('approved_for_reup')" class="px-3 py-1.5 rounded-lg border font-semibold cursor-pointer">Duyệt đã chọn</button>
+            <button type="button" @click="bulkToggleCreatorOcrCheck()" :disabled="!(creatorCrawler.selectedKeys || []).length"
+              class="px-3 py-1.5 rounded-lg border border-amber-400/50 bg-amber-500/10 text-amber-300 font-semibold cursor-pointer disabled:opacity-40"
+              title="Bật/tắt tag 🔍 Check OCR cho các video đang tick (dừng sau khi tải &amp; quét OCR để kiểm tra khung che)">
+              🔍 Tag Check OCR
+            </button>
             <button type="button" @click="runSelectedCreatorVideos()" class="px-3 py-1.5 rounded-lg datta-btn-teal cursor-pointer">
               ➕ Reup Đã Chọn ({{ (creatorCrawler.selectedKeys || []).length }})
             </button>
@@ -9155,6 +9217,7 @@ HTML_TEMPLATE = """
                     :class="v.rights_status === 'approved_for_reup' ? 'bg-emerald-500/15 text-emerald-700' : (v.rights_status === 'rejected' ? 'bg-rose-500/15 text-rose-500' : 'bg-amber-500/15 text-amber-700')">
                     {{ v.rights_status === 'approved_for_reup' ? '✅ Đã duyệt' : (v.rights_status === 'rejected' ? '⛔ Đã loại' : '⏳ Chờ duyệt') }}
                   </span>
+                  <span v-if="v.ocr_check_required" class="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-300 border border-amber-400/60 font-semibold" title="Sẽ dừng sau khi tải &amp; quét OCR để kiểm tra khung che">🔍 Check OCR</span>
                   <span v-if="v.dedup_status && v.dedup_status !== 'new'" class="px-1.5 py-0.5 rounded sage-badge font-semibold">
                     {{ v.dedup_status === 'duplicate_processed' ? '✅ Đã Reup' : (v.dedup_status === 'duplicate_in_queue' ? '⏳ Trong hàng đợi' : ('♻️ ' + v.dedup_status)) }}
                   </span>
@@ -9168,6 +9231,10 @@ HTML_TEMPLATE = """
               </div>
               <span v-else class="text-[10px] opacity-50">—</span>
               <div class="flex items-center gap-1.5">
+                <button type="button" @click="toggleCreatorVideoOcrCheck(v)"
+                  :class="['px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition',
+                    v.ocr_check_required ? 'bg-amber-500/25 text-amber-300 border-amber-400/70' : 'border-slate-500/30 opacity-80 hover:border-amber-400/60']"
+                  :title="v.ocr_check_required ? 'Đang bật tag 🔍 Check OCR (dừng duyệt khung trước render). Bấm để tắt.' : 'Gắn tag 🔍 Check OCR cho video này'">🔍 Check OCR</button>
                 <button type="button" @click="updateCreatorVideoRights(v.video_key, 'approved_for_reup')" class="px-2.5 py-1 rounded-lg border border-slate-500/30 text-[11px] font-semibold cursor-pointer hover:border-[#789575]">Duyệt</button>
                 <button v-if="v.dedup_status === 'duplicate_processed'" type="button" @click="reprocessSingleCreatorVideo(v)" class="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold cursor-pointer hover:bg-amber-500/20">♻️ Reup lại</button>
                 <button v-else-if="v.dedup_status === 'duplicate_in_queue'" type="button" disabled class="px-2.5 py-1 rounded-lg border border-slate-500/30 text-[11px] opacity-50 cursor-not-allowed">⏳ Đang chạy</button>
@@ -9554,6 +9621,9 @@ HTML_TEMPLATE = """
           reupPollTimer: null,
           reupSegmentsDirty: false,
           reupPreviewBust: Date.now(),
+          reupPreviewSampleIdx: -1,
+          reupHubRequireOcrCheck: false,
+          isApprovingOcr: false,
           showMarketTechTools: false,
           reupHubInput: '',
           sharedReupCookiesText: '',
@@ -10176,6 +10246,31 @@ HTML_TEMPLATE = """
         },
         reupActiveQueuedCount() {
           return (this.reupJobs || []).filter(j => ['queued', 'preparing', 'rendering'].includes(String(j.status || '').toLowerCase())).length;
+        },
+        waitingOcrReviewCount() {
+          return (this.reupJobs || []).filter(j => String(j.status || '').toLowerCase() === 'waiting_ocr_review').length;
+        },
+        selectedWaitingOcrReviewCount() {
+          const sel = new Set(this.selectedReupJobIds || []);
+          return (this.reupJobs || []).filter(j => sel.has(j.job_id) && String(j.status || '').toLowerCase() === 'waiting_ocr_review').length;
+        },
+        reupPreviewImgUrl() {
+          const job = this.selectedReupJob;
+          if (!job || !job.job_id) return '';
+          const sIdx = Number(this.reupPreviewSampleIdx ?? -1);
+          const samples = Array.isArray(job.ocr_sample_frames) ? job.ocr_sample_frames : [];
+          const qsSample = (sIdx >= 0 && sIdx < samples.length) ? `&sample=${sIdx}` : '';
+          return '/api/reup/jobs/' + encodeURIComponent(job.job_id) + '/preview_frame?t=' + this.reupPreviewBust + qsSample;
+        },
+        reupPreviewOverlayBoxes() {
+          const job = this.selectedReupJob;
+          if (!job) return [];
+          const sIdx = Number(this.reupPreviewSampleIdx ?? -1);
+          const samples = Array.isArray(job.ocr_sample_frames) ? job.ocr_sample_frames : [];
+          if (sIdx >= 0 && sIdx < samples.length && Array.isArray(samples[sIdx]?.mask_boxes) && samples[sIdx].mask_boxes.length) {
+            return samples[sIdx].mask_boxes.slice(0, 3);
+          }
+          return (job.mask_boxes || []).slice(0, 3);
         },
         allFilteredReupJobsSelected() {
           const list = this.filteredReupJobs || [];
@@ -14047,6 +14142,59 @@ HTML_TEMPLATE = """
             this.notify('Lỗi cập nhật quyền hàng loạt: ' + e, 'error');
           }
         },
+        async toggleCreatorVideoOcrCheck(videoObj) {
+          if (!videoObj || !videoObj.video_key) return;
+          const nextVal = !Boolean(videoObj.ocr_check_required);
+          try {
+            const res = await fetch('/api/creator_reup/videos/ocr_check', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ video_keys: [videoObj.video_key], ocr_check_required: nextVal })
+            });
+            const data = await res.json();
+            if (data.ok) {
+              videoObj.ocr_check_required = nextVal;
+              this.notify(
+                nextVal
+                  ? '🔍 Đã gắn tag Check OCR — video này sẽ dừng duyệt khung sau khi tải & quét OCR!'
+                  : '✅ Đã gỡ tag Check OCR — video sẽ chạy thẳng tự động.',
+                'success'
+              );
+            } else {
+              this.notify(data.error || 'Không cập nhật được tag Check OCR.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi cập nhật tag Check OCR: ' + e, 'error');
+          }
+        },
+        async bulkToggleCreatorOcrCheck() {
+          const keys = (this.creatorCrawler.selectedKeys || []).slice();
+          if (!keys.length) return;
+          const selectedObjs = (this.creatorCrawler.videos || []).filter(v => keys.includes(v.video_key));
+          const allTagged = selectedObjs.length > 0 && selectedObjs.every(v => Boolean(v.ocr_check_required));
+          const nextVal = !allTagged;
+          try {
+            const res = await fetch('/api/creator_reup/videos/ocr_check', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ video_keys: keys, ocr_check_required: nextVal })
+            });
+            const data = await res.json();
+            if (data.ok) {
+              selectedObjs.forEach(v => { v.ocr_check_required = nextVal; });
+              this.notify(
+                nextVal
+                  ? `🔍 Đã gắn tag Check OCR cho ${data.updated || keys.length} video.`
+                  : `✅ Đã gỡ tag Check OCR cho ${data.updated || keys.length} video.`,
+                'success'
+              );
+            } else {
+              this.notify(data.error || 'Không cập nhật được tag Check OCR hàng loạt.', 'error');
+            }
+          } catch (e) {
+            this.notify('Lỗi gắn tag Check OCR: ' + e, 'error');
+          }
+        },
         toggleSelectAllPassedCreatorVideos() {
           const eligible = (this.creatorCrawler.videos || [])
             .filter(v => !v.dedup_status || v.dedup_status === 'new')
@@ -15016,6 +15164,121 @@ HTML_TEMPLATE = """
             this.notify('Lỗi quét AI OCR: ' + e, 'error');
           } finally {
             this.isDetectingJobOcr = false;
+          }
+        },
+        selectReupPreviewSample(idx) {
+          this.reupPreviewSampleIdx = Number(idx);
+          this.reupPreviewBust = Date.now();
+        },
+        async toggleQueueJobOcrCheck(job) {
+          if (!job || !job.job_id) return;
+          const nextVal = !Boolean(job.require_ocr_check);
+          try {
+            const res = await fetch('/api/reup/jobs/' + encodeURIComponent(job.job_id) + '/ocr_check', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ require_ocr_check: nextVal })
+            });
+            const data = await res.json();
+            if (data.success && data.job) {
+              job.require_ocr_check = Boolean(data.job.require_ocr_check);
+              if (this.selectedReupJob && this.selectedReupJob.job_id === job.job_id) {
+                this.selectedReupJob.require_ocr_check = job.require_ocr_check;
+              }
+              this.notify(
+                job.require_ocr_check
+                  ? '🔍 Đã bật điểm dừng Check OCR cho Job này.'
+                  : '✅ Đã tắt điểm dừng Check OCR cho Job này.',
+                'success'
+              );
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi đổi tag Check OCR: ' + (e.message || e), 'error');
+          }
+        },
+        async approveReupJobOcr(job, disableMask = false) {
+          if (!job || !job.job_id || this.isApprovingOcr) return;
+          this.isApprovingOcr = true;
+          try {
+            const payload = {
+              disable_mask: Boolean(disableMask),
+              custom_cookies: (this.reup.customCookiesText || '').trim(),
+              auto_render: true
+            };
+            if (this.selectedReupJob && this.selectedReupJob.job_id === job.job_id) {
+              payload.mask_mode = this.selectedReupJob.mask_mode || this.reupSettings.mask_mode || 'auto_ocr';
+              payload.mask_boxes = this.selectedReupJob.mask_boxes || [];
+              payload.manual_mask_boxes = this.selectedReupJob.manual_mask_boxes || [];
+              payload.subtitle_position_mode = this.selectedReupJob.subtitle_position_mode || this.reupSettings.subtitle_position_mode || 'auto_by_aspect';
+              payload.subtitle_y_percent = this.selectedReupJob.subtitle_y_percent ?? this.reupSettings.subtitle_y_percent ?? 0.76;
+              payload.subtitle_font_size = this.selectedReupJob.subtitle_font_size ?? this.reupSettings.subtitle_font_size ?? 44;
+              payload.sync_to_settings = Boolean(this.reupSettings.auto_sync_manual_mask_to_settings);
+              payload.override_settings = this.reupSettings;
+            }
+            const res = await fetch('/api/reup/jobs/' + encodeURIComponent(job.job_id) + '/approve_ocr', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (data.success && data.job) {
+              this.reupMaskDirty = false;
+              if (this.selectedReupJob && this.selectedReupJob.job_id === job.job_id) {
+                this.selectedReupJob = data.job;
+              }
+              await this.loadReupJobs();
+              this.startReupPolling();
+              this.notify(
+                disableMask
+                  ? '🚫 Đã tắt che sub cho video này & tiếp tục Dịch thoại -> Render!'
+                  : '✅ Đã duyệt khung OCR — đang chạy Dịch thoại -> TTS -> Render!',
+                'success'
+              );
+            } else {
+              this.notify('⚠️ ' + (data.error || 'Không thể duyệt OCR cho Job này'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi duyệt OCR: ' + (e.message || e), 'error');
+          } finally {
+            this.isApprovingOcr = false;
+          }
+        },
+        async approveSelectedJobOcr(disableMask = false) {
+          if (!this.selectedReupJob) return;
+          await this.approveReupJobOcr(this.selectedReupJob, disableMask);
+        },
+        async bulkApproveOcrJobs() {
+          const sel = new Set(this.selectedReupJobIds || []);
+          const jids = (this.reupJobs || [])
+            .filter(j => sel.has(j.job_id) && String(j.status || '').toLowerCase() === 'waiting_ocr_review')
+            .map(j => j.job_id);
+          if (!jids.length || this.reupBulkBusy) {
+            this.notify('Chưa chọn Job nào đang ở trạng thái ⏸️ Chờ duyệt OCR.', 'warning');
+            return;
+          }
+          this.reupBulkBusy = true;
+          try {
+            const res = await fetch('/api/reup/jobs/bulk_approve_ocr', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                job_ids: jids,
+                custom_cookies: (this.reup.customCookiesText || '').trim(),
+                auto_render: true
+              })
+            });
+            const data = await res.json();
+            if (data.success) {
+              await this.loadReupJobs();
+              this.startReupPolling();
+              this.notify(`✅ Đã duyệt khung OCR & chạy tiếp ${data.approved_count || jids.length} Job!`, 'success');
+            } else {
+              this.notify('❌ ' + (data.error || 'Lỗi duyệt OCR hàng loạt'), 'error');
+            }
+          } catch (e) {
+            this.notify('❌ Lỗi duyệt OCR hàng loạt: ' + (e.message || e), 'error');
+          } finally {
+            this.reupBulkBusy = false;
           }
         },
         async deleteVaultProfile(vault, slug) {
@@ -16047,7 +16310,22 @@ HTML_TEMPLATE = """
                 if (updated) {
                   const prevSt = String(this.selectedReupJob.status || '');
                   const nextSt = String(updated.status || '');
+                  const prevPf = String(this.selectedReupJob.preview_frame || '');
+                  const prevIsRen = Boolean(this.selectedReupJob.preview_is_rendered);
+                  const prevSamplesCnt = Array.isArray(this.selectedReupJob.ocr_sample_frames) ? this.selectedReupJob.ocr_sample_frames.length : 0;
+                  const nextSamplesCnt = Array.isArray(updated.ocr_sample_frames) ? updated.ocr_sample_frames.length : 0;
                   const freshLogs = Array.isArray(updated.logs) ? updated.logs.slice() : [];
+                  if (
+                    (!prevPf && updated.preview_frame) ||
+                    (prevIsRen !== Boolean(updated.preview_is_rendered)) ||
+                    (prevSamplesCnt !== nextSamplesCnt) ||
+                    (prevSt !== nextSt && ['waiting_ocr_review', 'ready_for_edit', 'done'].includes(nextSt))
+                  ) {
+                    this.reupPreviewBust = Date.now();
+                    if (prevIsRen !== Boolean(updated.preview_is_rendered)) {
+                      this.reupPreviewSampleIdx = -1;
+                    }
+                  }
                   if (this.isMaskDragging || this.reupMaskDirty || (this.reupSegmentsDirty && prevSt === nextSt)) {
                     this.selectedReupJob.status = updated.status;
                     this.selectedReupJob.step = updated.step;
@@ -16055,6 +16333,10 @@ HTML_TEMPLATE = """
                     this.selectedReupJob.message = updated.message;
                     this.selectedReupJob.progress = updated.progress;
                     this.selectedReupJob.error = updated.error || '';
+                    this.selectedReupJob.require_ocr_check = Boolean(updated.require_ocr_check);
+                    if (updated.preview_frame) this.selectedReupJob.preview_frame = updated.preview_frame;
+                    if (updated.source_video) this.selectedReupJob.source_video = updated.source_video;
+                    if (Array.isArray(updated.ocr_sample_frames)) this.selectedReupJob.ocr_sample_frames = updated.ocr_sample_frames;
                     if (updated.output_filename) this.selectedReupJob.output_filename = updated.output_filename;
                     if (updated.drive_url) this.selectedReupJob.drive_url = updated.drive_url;
                     if (updated.drive_folder_url) this.selectedReupJob.drive_folder_url = updated.drive_folder_url;
@@ -16067,10 +16349,14 @@ HTML_TEMPLATE = """
                   }
                 } else {
                   this.selectedReupJob = data.jobs.length ? data.jobs[0] : null;
+                  this.reupPreviewSampleIdx = -1;
+                  this.reupPreviewBust = Date.now();
                 }
               } else if (data.jobs.length && this.currentTab === 'reup_editor') {
                 this.selectedReupJob = data.jobs[0];
                 this.reupSegmentsDirty = false;
+                this.reupPreviewSampleIdx = -1;
+                this.reupPreviewBust = Date.now();
               }
               const hasActiveReup = (data.jobs || []).some(j => ['queued', 'preparing', 'rendering'].includes(String(j.status || '').toLowerCase()));
               if ((hasActiveReup || this.currentTab === 'reup_editor') && !this.reupPollTimer) {
@@ -16086,6 +16372,7 @@ HTML_TEMPLATE = """
             if (data.success && data.job) {
               this.selectedReupJob = data.job;
               this.reupSegmentsDirty = false;
+              this.reupPreviewSampleIdx = -1;
               this.reupPreviewBust = Date.now();
               if (['queued', 'preparing', 'rendering'].includes(String(data.job.status || '').toLowerCase()) && !this.reupPollTimer) {
                 this.startReupPolling();
@@ -16108,6 +16395,7 @@ HTML_TEMPLATE = """
               body: JSON.stringify({
                 urls: list,
                 auto_render: autoRender,
+                require_ocr_check: Boolean(opts.requireOcrCheck),
                 title: opts.title || '',
                 creator_video_key: opts.creatorVideoKey || '',
                 profile_slug: profSlug,
@@ -16550,6 +16838,10 @@ HTML_TEMPLATE = """
         },
         async renderSelectedReupJob() {
           if (!this.selectedReupJob) return;
+          if (String(this.selectedReupJob.status || '').toLowerCase() === 'waiting_ocr_review') {
+            await this.approveSelectedJobOcr(false);
+            return;
+          }
           if ((this.selectedReupJob.segments || []).length > 0 || this.reupSegmentsDirty) {
             await this.saveReupJobSegments();
           }
@@ -16782,7 +17074,10 @@ HTML_TEMPLATE = """
             this.notify('Link Profile Douyin/Bilibili vui lòng dùng nút Crawl Kênh & Lưu Kho phía trên.', 'error');
             return;
           }
-          await this._submitReupJobs(urls, { autoRender: true });
+          await this._submitReupJobs(urls, {
+            autoRender: true,
+            requireOcrCheck: Boolean(this.reupHubRequireOcrCheck)
+          });
         }
       }
     }).mount('#app');
@@ -19656,6 +19951,7 @@ def api_reup_jobs():
         return jsonify({"success": False, "error": "Danh sách link Reup trống."}), 400
 
     auto_render = bool(body.get("auto_render", True))
+    require_ocr_check = bool(body.get("require_ocr_check", False))
     custom_prompt = str(body.get("custom_prompt") or "")
     browser_cookies = str(body.get("browser_cookies") or "")
     custom_cookies = str(body.get("custom_cookies") or "")
@@ -19689,6 +19985,7 @@ def api_reup_jobs():
             settings_snapshot=snap,
             title=title_hint,
             creator_video_key=creator_vkey,
+            require_ocr_check=require_ocr_check,
             profile_slug=resolved_pslug,
             profile_name=prof_obj.get("name") or resolved_pslug,
             creator_name=cname,
@@ -19731,10 +20028,12 @@ def api_reup_jobs_bulk_delete():
         _creator_reup_cancelled_jobs.add(jid)
     res = reup_studio.bulk_delete_jobs(job_ids)
     unlock_vks = list(res.get("unlock_video_keys") or [])
-    deleted_cr_ids = [
-        jid[len("reup_"):] for jid in (res.get("deleted_ids") or [])
-        if str(jid).startswith("reup_crjob_")
-    ]
+    deleted_cr_ids = list(res.get("creator_job_ids") or [])
+    for jid in (res.get("deleted_ids") or []):
+        if str(jid).startswith("reup_crjob_"):
+            cr_tail = jid[len("reup_"):]
+            if cr_tail not in deleted_cr_ids:
+                deleted_cr_ids.append(cr_tail)
     if unlock_vks or deleted_cr_ids:
         try:
             st = get_creator_reup_runtime()["store"]
@@ -19755,12 +20054,14 @@ def api_reup_job_detail(job_id: str):
     if request.method == "DELETE":
         existing = reup_studio.get_job(job_id)
         _creator_reup_cancelled_jobs.add(job_id)
-        if existing and str(existing.get("status") or "").strip().lower() in ("queued", "preparing", "rendering"):
+        if existing and str(existing.get("status") or "").strip().lower() in ("queued", "preparing", "waiting_ocr_review", "rendering"):
             reup_studio.cancel_job(job_id)
         ok = reup_studio.delete_job(job_id)
         if ok and existing and str(existing.get("status") or "").strip().lower() != "done":
             c_vk = str(existing.get("creator_video_key") or "").strip()
-            cr_id = job_id[len("reup_"):] if str(job_id).startswith("reup_crjob_") else ""
+            cr_id = str(existing.get("creator_job_id") or "").strip() or (
+                job_id[len("reup_"):] if str(job_id).startswith("reup_crjob_") else ""
+            )
             if c_vk or cr_id:
                 try:
                     st = get_creator_reup_runtime()["store"]
@@ -19898,6 +20199,70 @@ def api_reup_job_detect_ocr(job_id: str):
     if not updated:
         return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
     return jsonify({"success": True, "job": updated})
+
+
+@app.route("/api/reup/jobs/<job_id>/ocr_check", methods=["PUT"])
+def api_reup_job_ocr_check(job_id: str):
+    """Bật/tắt tag điểm dừng 🔍 Check OCR trực tiếp trên 1 Job trong Hàng đợi."""
+    import reup_studio
+
+    body = request.get_json(silent=True) or {}
+    required = bool(body.get("require_ocr_check", True))
+    updated = reup_studio.set_job_ocr_check(job_id, required=required)
+    if not updated:
+        return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
+    return jsonify({"success": True, "job": updated})
+
+
+@app.route("/api/reup/jobs/<job_id>/approve_ocr", methods=["POST"])
+def api_reup_job_approve_ocr(job_id: str):
+    """Duyệt khung che OCR (hoặc tắt che) và tiếp tục chạy Dịch thoại -> TTS -> Render."""
+    import reup_studio
+
+    body = request.get_json(silent=True) or {}
+    res = reup_studio.approve_ocr_and_continue(
+        job_id,
+        disable_mask=bool(body.get("disable_mask", False)),
+        mask_mode=body.get("mask_mode"),
+        mask_boxes=body.get("mask_boxes"),
+        manual_mask_boxes=body.get("manual_mask_boxes"),
+        subtitle_position_mode=body.get("subtitle_position_mode"),
+        subtitle_y_percent=body.get("subtitle_y_percent"),
+        subtitle_font_size=body.get("subtitle_font_size"),
+        sync_to_settings=bool(body.get("sync_to_settings", False)),
+        override_settings=body.get("override_settings") if isinstance(body.get("override_settings"), dict) else None,
+        custom_cookies=str(body.get("custom_cookies") or ""),
+        auto_render=bool(body.get("auto_render", True)),
+        async_exec=True,
+    )
+    if res.get("error") == "not_found":
+        return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
+    if res.get("skipped"):
+        return jsonify({
+            "success": False,
+            "skipped": True,
+            "error": "Job này đang chạy hoặc đang trong hàng đợi.",
+            "job": res.get("job"),
+        }), 409
+    return jsonify({"success": True, **res})
+
+
+@app.route("/api/reup/jobs/bulk_approve_ocr", methods=["POST"])
+def api_reup_jobs_bulk_approve_ocr():
+    """Duyệt hàng loạt các Job đang dừng ở bước Chờ duyệt OCR."""
+    import reup_studio
+
+    body = request.get_json(silent=True) or {}
+    job_ids = [str(x).strip() for x in (body.get("job_ids") or []) if str(x).strip()]
+    if not job_ids:
+        return jsonify({"success": False, "error": "Chưa chọn Job nào để duyệt OCR."}), 400
+    res = reup_studio.bulk_approve_ocr(
+        job_ids,
+        disable_mask=bool(body.get("disable_mask", False)),
+        custom_cookies=str(body.get("custom_cookies") or ""),
+        auto_render=bool(body.get("auto_render", True)),
+    )
+    return jsonify({"success": True, **res})
 
 
 @app.route("/api/vault/profiles/sync_accounts", methods=["POST"])
@@ -20515,7 +20880,9 @@ def api_reup_job_cancel(job_id: str):
         return jsonify({"success": False, "error": "Không tìm thấy Job Reup."}), 404
     _creator_reup_cancelled_jobs.add(job_id)
     c_vk = str(job.get("creator_video_key") or "").strip()
-    cr_id = job_id[len("reup_"):] if str(job_id).startswith("reup_crjob_") else ""
+    cr_id = str(job.get("creator_job_id") or "").strip() or (
+        job_id[len("reup_"):] if str(job_id).startswith("reup_crjob_") else ""
+    )
     if c_vk or cr_id:
         try:
             st = get_creator_reup_runtime()["store"]
@@ -20598,11 +20965,22 @@ def api_reup_job_render(job_id: str):
 
 @app.route("/api/reup/jobs/<job_id>/preview_frame", methods=["GET"])
 def api_reup_job_preview_frame(job_id: str):
-    """Trả ảnh frame gốc để căn vùng che sub & sub mới (tự phục hồi từ video nếu bị thiếu)."""
+    """Trả ảnh frame gốc (hoặc ảnh mẫu OCR theo ?sample=idx) để căn vùng che sub & sub mới."""
     import reup_studio
     job = reup_studio.get_job(job_id)
     if not job:
         return ("Not Found", 404)
+    sample_raw = request.args.get("sample")
+    if sample_raw is not None and str(sample_raw).strip() != "":
+        try:
+            s_idx = int(sample_raw)
+            samples = job.get("ocr_sample_frames") or []
+            if 0 <= s_idx < len(samples):
+                sfp = str((samples[s_idx] or {}).get("file_path") or "").strip()
+                if sfp and os.path.exists(sfp):
+                    return send_from_directory(os.path.dirname(sfp), os.path.basename(sfp), mimetype="image/jpeg")
+        except (TypeError, ValueError):
+            pass
     pf = job.get("preview_frame") or ""
     if not pf or not os.path.exists(pf):
         pf = reup_studio.extract_preview_frame_if_missing(job_id)
@@ -21135,6 +21513,19 @@ def api_creator_reup_video_rights():
         return jsonify({"ok": False, "error": str(exc)}), 400
 
 
+@app.route("/api/creator_reup/videos/ocr_check", methods=["POST"])
+def api_creator_reup_video_ocr_check():
+    """Gắn hoặc gỡ tag 🔍 Check OCR cho 1 hoặc nhiều video trong Kho Video Creator."""
+    body = request.get_json(silent=True) or {}
+    video_keys = body.get("video_keys") or []
+    required = bool(body.get("ocr_check_required", True))
+    if not video_keys:
+        return jsonify({"ok": False, "error": "Thiếu danh sách video_keys."}), 400
+    rt = get_creator_reup_runtime()
+    res = rt["store"].set_videos_ocr_check(video_keys, required=required)
+    return jsonify({"ok": True, **res, "summary": rt["store"].get_summary()})
+
+
 from concurrent.futures import ThreadPoolExecutor as _ReupExecutor
 
 _creator_reup_run_lock = threading.Lock()
@@ -21179,14 +21570,14 @@ def _lookup_creator_video_meta(store, video_key: str):
     try:
         with store._connect() as conn:
             row = conn.execute(
-                "SELECT title, creator_name, creator_id, COALESCE(target_profile_slug, '') AS target_profile_slug FROM creator_videos WHERE video_key = ?",
+                "SELECT title, creator_name, creator_id, COALESCE(target_profile_slug, '') AS target_profile_slug, COALESCE(ocr_check_required, 0) AS ocr_check_required FROM creator_videos WHERE video_key = ?",
                 (video_key,),
             ).fetchone()
             if row:
                 return dict(row)
     except Exception:
         pass
-    return {"title": "", "creator_name": "", "creator_id": "", "target_profile_slug": ""}
+    return {"title": "", "creator_name": "", "creator_id": "", "target_profile_slug": "", "ocr_check_required": 0}
 
 
 @app.route("/api/creator_reup/run_selected", methods=["POST"])
@@ -21331,6 +21722,7 @@ def api_creator_reup_run_selected():
             }
 
             try:
+                req_ocr = bool(meta_row.get("ocr_check_required")) or bool(body.get("require_ocr_check", False))
                 sj = reup_studio.create_job(
                     c_job["source_url"],
                     auto_render=True,
@@ -21340,12 +21732,23 @@ def api_creator_reup_run_selected():
                     settings_snapshot=eff_rs,
                     title=c_title,
                     creator_video_key=str(c_job.get("video_key") or ""),
+                    creator_job_id=str(c_job.get("job_id") or ""),
+                    require_ocr_check=req_ocr,
                     profile_slug=pslug,
                     profile_name=pname,
                     creator_name=c_name,
                     target_account_ids=list(prof_obj.get("account_ids") or []),
                 )
                 studio_job_map[c_job["job_id"]] = sj["job_id"]
+                try:
+                    store.update_reup_job_stage(
+                        c_job["job_id"],
+                        job_stage="queued",
+                        work_dir=sj.get("work_dir"),
+                        studio_job_id=sj["job_id"],
+                    )
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -21529,9 +21932,6 @@ def api_creator_reup_run_selected():
         sj_id = studio_job_map.get(job_id) or f"reup_{job_id}"
         pinfo = job_profile_map.get(job_id) or {"profile_slug": "default", "profile_name": "Reup Chung", "creator_name": "", "title": job.get("title") or job["video_key"]}
         pslug = pinfo["profile_slug"]
-        pname = pinfo["profile_name"]
-        cname = pinfo["creator_name"]
-        vtitle = pinfo["title"]
 
         if job_id in _creator_reup_cancelled_jobs or sj_id in _creator_reup_cancelled_jobs:
             store.cancel_unfinished_jobs([job_id], status="cancelled", reason="Đã hủy trong Hàng đợi Reup.")
@@ -21541,7 +21941,6 @@ def api_creator_reup_run_selected():
         reup_mod = load_mod("reup_pipeline", "reup_pipeline.py")
         import reup_settings as rs_mod
         import reup_studio
-        from creator_reup.storage import verify_local_mp4_output
 
         def _append_sj_log(msg, progress=None, step_msg=None):
             try:
@@ -21550,109 +21949,40 @@ def api_creator_reup_run_selected():
                 pass
 
         try:
-            _append_sj_log(f"🚀 Bắt đầu Job Reup ({pslug}) | Nguồn: {job['source_url']}", progress=12, step_msg="Đang kiểm tra & tải video nguồn...")
-            _mirror_studio_job(job_id, {"status": "preparing", "step": "downloading", "progress": 15, "message": "Đang tải & xử lý video Reup..."})
+            _append_sj_log(f"🚀 Bắt đầu Job Reup ({pslug}) | Nguồn: {job['source_url']}", progress=10, step_msg="Đang kiểm tra & tải video nguồn...")
+            _mirror_studio_job(job_id, {"status": "preparing", "step": "downloading", "progress": 12, "message": "Đang tải video nguồn..."})
             ok_start, _started_job, pre_err = store.reverify_and_start_job(job_id)
             if not ok_start:
                 if pre_err == "job_not_found" and job.get("source_url"):
-                    _append_sj_log("⚠️ Bản ghi DB tạm không thấy (do đồng bộ) — vẫn tiếp tục render trực tiếp.", progress=16, step_msg="Đang tải & xử lý video Reup...")
+                    _append_sj_log("⚠️ Bản ghi DB tạm không thấy (do đồng bộ) — vẫn tiếp tục xử lý trực tiếp.", progress=12, step_msg="Đang tải video nguồn...")
                 else:
                     _append_sj_log(f"⛔ Bị chặn trước khi chạy: {pre_err}", progress=0, step_msg=f"Bị chặn: {pre_err}")
                     _mirror_studio_job(job_id, {"status": "failed", "step": "blocked", "error": pre_err, "message": f"Bị chặn: {pre_err}"})
                     return
 
             merged_rs = dict(pinfo.get("effective_settings") or rs_mod.merge_with_defaults({**rs_mod.load_profile_reup_settings(pslug), **body_rs, **explicit_body_cfg}))
-            job_work_dir = os.path.join(getattr(reup_mod, "REUP_WORK_DIR", os.path.join(BASE_DIR, "output", "reup_work")), sj_id)
+            cur_sj = reup_studio.get_job(sj_id) or {}
+            job_work_dir = str(cur_sj.get("work_dir") or "").strip() or os.path.join(getattr(reup_mod, "REUP_WORK_DIR", os.path.join(BASE_DIR, "output", "reup_work")), sj_id)
             os.makedirs(job_work_dir, exist_ok=True)
-            _mirror_studio_job(job_id, {"work_dir": job_work_dir, "settings_snapshot": merged_rs})
-            res = reup_mod.run_reup_pipeline(
-                source_url=job["source_url"],
-                voice=str(merged_rs.get("voice") or safe_job_cfg["voice"]),
-                translation_mode=str(merged_rs.get("translation_mode") or safe_job_cfg["translation_mode"]),
-                frame_mode=str(merged_rs.get("frame_mode") or safe_job_cfg["frame_mode"]),
-                mask_old_sub=bool(merged_rs.get("mask_old_sub", safe_job_cfg["mask_old_sub"])),
-                anti_reup=bool(merged_rs.get("anti_reup", safe_job_cfg["anti_reup"])),
-                mirror_video=bool(merged_rs.get("mirror_video", safe_job_cfg["mirror_video"])),
-                original_volume=float(merged_rs.get("original_volume", safe_job_cfg["original_volume"])),
-                custom_prompt=safe_job_cfg["custom_prompt"] or str(merged_rs.get("custom_prompt_default") or ""),
-                browser_cookies=local_browser_cookies,
-                bgm_choice=str(merged_rs.get("bgm_choice") or safe_job_cfg["bgm_choice"]),
+            _mirror_studio_job(job_id, {
+                "work_dir": job_work_dir,
+                "settings_snapshot": merged_rs,
+                "creator_job_id": job_id,
+            })
+
+            prep_job = reup_studio.run_prepare_stage(
+                sj_id,
                 custom_cookies=local_custom_cookies,
-                output_filename="",
-                work_dir=job_work_dir,
-                profile_slug=pslug,
-                reup_settings=merged_rs,
-                log_cb=_append_sj_log,
+                creator_store=store,
             )
-            vid_fname = res.get("video_filename") or f"reup/{pslug}/{sj_id}/{sj_id}.mp4"
-            out_path = str(res.get("video_path") or os.path.join(FINAL_DIR, vid_fname))
+            prep_status = str((prep_job or {}).get("status") or "").strip().lower()
+            if prep_status == "waiting_ocr_review":
+                return
+            if prep_status == "cancelled" or job_id in _creator_reup_cancelled_jobs or sj_id in _creator_reup_cancelled_jobs:
+                store.cancel_unfinished_jobs([job_id], status="cancelled", reason="Đã hủy trong Hàng đợi Reup.")
+                return
 
-            # Ensure meta.json sits alongside video for Vault & Drive uploader
-            try:
-                meta_p = os.path.join(os.path.dirname(out_path), "meta.json")
-                meta_data = {}
-                if os.path.exists(meta_p):
-                    with open(meta_p, "r", encoding="utf-8") as mf:
-                        meta_data = json.load(mf)
-                meta_data.update({
-                    "title": res.get("video_title") or res.get("title") or meta_data.get("title") or vtitle,
-                    "source": "reup",
-                    "vault": "reup",
-                    "profile_slug": pslug,
-                    "profile_name": pname,
-                    "creator_name": cname,
-                    "video_file": os.path.basename(vid_fname),
-                    "duration_sec": res.get("duration_sec") or meta_data.get("duration_sec") or 0,
-                })
-                with open(meta_p, "w", encoding="utf-8") as mf:
-                    json.dump(meta_data, mf, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
-
-            mp4_ok, mp4_err = verify_local_mp4_output(out_path)
-            updated_job = store.update_reup_job_status(
-                job_id,
-                status="completed",
-                output_filename=vid_fname,
-                output_path=out_path,
-                caption=res.get("caption", ""),
-            )
-            if (updated_job and updated_job["status"] == "completed") or (updated_job is None and mp4_ok):
-                _mirror_studio_job(job_id, {
-                    "status": "done",
-                    "step": "done",
-                    "progress": 100,
-                    "message": "Hoàn thành xuất video Reup!",
-                    "title": res.get("video_title") or vtitle,
-                    "output_filename": vid_fname,
-                    "video_path": out_path,
-                    "source_video": res.get("source_video") or "",
-                    "preview_frame": res.get("preview_frame") or "",
-                    "duration_sec": float(res.get("duration_sec") or 0.0),
-                    "segments": res.get("segments") or [],
-                    "detected_subtitle_band": res.get("detected_subtitle_band") or {},
-                    "mask_boxes": res.get("mask_boxes") or [],
-                    "dynamic_mask_tracks": res.get("dynamic_mask_tracks") or [],
-                    "work_dir": res.get("work_dir") or job_work_dir,
-                    "caption": res.get("caption", ""),
-                    "profile_slug": pslug,
-                    "profile_name": pname,
-                    "creator_name": cname,
-                    "error": "",
-                })
-                _push_creator_drive_and_mirror(
-                    job_id,
-                    out_path or vid_fname,
-                    title=res.get("title") or vtitle,
-                    profile_slug=pslug,
-                    profile_name=pname,
-                    creator_name=cname,
-                    log_cb=_append_sj_log,
-                )
-            else:
-                err_msg = (updated_job or {}).get("error_message") or (f"MP4 output verification failed: {mp4_err}" if not mp4_ok else "MP4 output verification failed")
-                _append_sj_log(f"❌ Lỗi xuất MP4: {err_msg}", step_msg=err_msg)
-                _mirror_studio_job(job_id, {"status": "failed", "step": "render_failed", "error": err_msg, "message": err_msg})
+            reup_studio.run_render_stage(sj_id, creator_store=store)
         except Exception as exc:
             err_txt = str(exc)
             _append_sj_log(f"❌ Lỗi: {err_txt}", step_msg=f"Lỗi: {err_txt}")

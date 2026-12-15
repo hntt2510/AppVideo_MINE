@@ -375,6 +375,7 @@ class CreatorReupStore:
             self._ensure_column(conn, "creator_videos", "episode_number", "INTEGER")
             self._ensure_column(conn, "creator_videos", "episode_label", "TEXT")
             self._ensure_column(conn, "creator_videos", "below_floor_kept_for_series", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "creator_videos", "ocr_check_required", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "creator_reup_jobs", "secondary_video_key", "TEXT")
             self._ensure_column(conn, "creator_reup_jobs", "job_stage", "TEXT")
             self._ensure_column(conn, "creator_reup_jobs", "work_dir", "TEXT")
@@ -383,6 +384,7 @@ class CreatorReupStore:
             self._ensure_column(conn, "creator_reup_jobs", "progress_percent", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "creator_reup_jobs", "progress_message", "TEXT")
             self._ensure_column(conn, "creator_reup_jobs", "log_path", "TEXT")
+            self._ensure_column(conn, "creator_reup_jobs", "studio_job_id", "TEXT")
             self._ensure_column(conn, "creator_raw_files", "result_json", "TEXT")
             conn.executescript(
                 """
@@ -1445,6 +1447,7 @@ class CreatorReupStore:
         d["below_floor_kept_for_series"] = bool(
             d.get("below_floor_kept_for_series") or raw_item.get("below_floor_kept_for_series") is True
         )
+        d["ocr_check_required"] = bool(d.get("ocr_check_required"))
         return d
 
     def query_videos(
@@ -1702,6 +1705,24 @@ class CreatorReupStore:
                 (status, str(rights_note or "").strip(), now, *clean_keys),
             )
             return {"updated": int(cur.rowcount or 0), "rights_status": status}
+
+    def set_videos_ocr_check(
+        self,
+        video_keys: List[str],
+        required: bool = True,
+    ) -> Dict[str, Any]:
+        """Toggle `ocr_check_required` tag on one or more Creator videos."""
+        clean_keys = [str(k).strip() for k in (video_keys or []) if str(k).strip()]
+        if not clean_keys:
+            return {"updated": 0, "ocr_check_required": bool(required)}
+        val = 1 if required else 0
+        placeholders = ",".join("?" for _ in clean_keys)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE creator_videos SET ocr_check_required = ? WHERE video_key IN ({placeholders})",
+                (val, *clean_keys),
+            )
+            return {"updated": int(cur.rowcount or 0), "ocr_check_required": bool(required)}
 
     def _supersede_completed_jobs_conn(
         self,
@@ -2062,8 +2083,9 @@ class CreatorReupStore:
         progress_percent: Optional[int] = None,
         progress_message: Optional[str] = None,
         log_path: Optional[str] = None,
+        studio_job_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Update execution stage (`downloading`/`processing`/`downloaded`) and per-job progress."""
+        """Update execution stage (`downloading`/`waiting_ocr_review`/`processing`/`downloaded`) and per-job progress."""
         now = utc_now_iso()
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM creator_reup_jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -2079,10 +2101,22 @@ class CreatorReupStore:
                     progress_percent = COALESCE(?, progress_percent),
                     progress_message = COALESCE(?, progress_message),
                     log_path = COALESCE(?, log_path),
+                    studio_job_id = COALESCE(?, studio_job_id),
                     updated_at = ?
                 WHERE job_id = ?
                 """,
-                (job_stage, work_dir, source_local_path, worker_id, progress_percent, progress_message, log_path, now, job_id),
+                (
+                    job_stage,
+                    work_dir,
+                    source_local_path,
+                    worker_id,
+                    progress_percent,
+                    progress_message,
+                    log_path,
+                    studio_job_id,
+                    now,
+                    job_id,
+                ),
             )
             updated = conn.execute("SELECT * FROM creator_reup_jobs WHERE job_id = ?", (job_id,)).fetchone()
             return self._row_to_job(updated) if updated else None
@@ -2506,7 +2540,7 @@ class CreatorReupStore:
         """Recover orphaned queued/running jobs left behind after crash or unexpected shutdown."""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT job_id FROM creator_reup_jobs WHERE status IN ('queued', 'running')"
+                "SELECT job_id FROM creator_reup_jobs WHERE status IN ('queued', 'running') AND COALESCE(job_stage, '') != 'waiting_ocr_review'"
             ).fetchall()
             orphan_ids = [r["job_id"] for r in rows]
         if not orphan_ids:

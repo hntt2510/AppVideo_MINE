@@ -1259,12 +1259,22 @@ def detect_subtitle_band(
         discovery = _detect_with_pillow_heuristic(frames)
 
     if not discovery or not discovery.get("detected"):
+        sample_meta = _extract_ocr_sample_frames(
+            video_path,
+            work_dir,
+            duration_sec=float(duration_sec or 0.0),
+            dynamic_tracks=[],
+            summary_boxes=[],
+            ffmpeg_exe=ffmpeg_exe,
+            fallback_frames=frames,
+        )
         return {
             "detected": False,
             "source": (discovery or {}).get("source") or "none_found",
             "mask_boxes": [],
             "dynamic_mask_tracks": [],
             "ignored_watermarks_count": 0,
+            "ocr_sample_frames": sample_meta,
         }
 
     raw_boxes = list(discovery.get("mask_boxes") or [])
@@ -1297,12 +1307,22 @@ def detect_subtitle_band(
             raw_boxes = sub_cands
 
     if not raw_boxes:
+        sample_meta = _extract_ocr_sample_frames(
+            video_path,
+            work_dir,
+            duration_sec=float(duration_sec or 0.0),
+            dynamic_tracks=[],
+            summary_boxes=[],
+            ffmpeg_exe=ffmpeg_exe,
+            fallback_frames=frames,
+        )
         return {
             "detected": False,
             "source": discovery.get("source") or "watermark_only",
             "mask_boxes": [],
             "dynamic_mask_tracks": [],
             "ignored_watermarks_count": ignored_wm,
+            "ocr_sample_frames": sample_meta,
         }
 
     # Pick widest/most confident subtitle anchor for temporal tracking
@@ -1404,7 +1424,157 @@ def detect_subtitle_band(
     out["dynamic_mask_tracks"] = dynamic_tracks
     out["ignored_watermarks_count"] = ignored_wm
     out["tracking_mode"] = tmode
+    out["ocr_sample_frames"] = _extract_ocr_sample_frames(
+        video_path,
+        work_dir,
+        duration_sec=float(duration_sec or 0.0),
+        dynamic_tracks=dynamic_tracks,
+        summary_boxes=list(out.get("mask_boxes") or summary_boxes),
+        ffmpeg_exe=ffmpeg_exe,
+        fallback_frames=frames,
+    )
     return out
+
+
+def _extract_ocr_sample_frames(
+    video_path: str,
+    work_dir: str,
+    *,
+    duration_sec: float = 0.0,
+    dynamic_tracks: Optional[List[Dict[str, Any]]] = None,
+    summary_boxes: Optional[List[Dict[str, Any]]] = None,
+    ffmpeg_exe: str = "ffmpeg",
+    fallback_frames: Optional[List[Path]] = None,
+    max_samples: int = 4,
+) -> List[Dict[str, Any]]:
+    """Extract up to 4 representative source frames at subtitled timestamps for early UI inspection."""
+    import shutil
+
+    samples_dir = Path(work_dir) / "ocr_samples"
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    for old in samples_dir.glob("sample_*.jpg"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+    dur = max(0.0, float(duration_sec or 0.0))
+    tracks = [t for t in (dynamic_tracks or []) if isinstance(t, dict)]
+    boxes = [b for b in (summary_boxes or []) if isinstance(b, dict)]
+
+    # Build (time_sec, sample_boxes, line_count, sample_text) candidates
+    candidates: List[Tuple[float, List[Dict[str, Any]], int, str]] = []
+    if tracks:
+        ordered = sorted(tracks, key=lambda t: float(t.get("start_sec") or 0.0))
+
+        def _track_tuple(tr: Dict[str, Any]) -> Tuple[float, List[Dict[str, Any]], int, str]:
+            s_t = float(tr.get("start_sec") or 0.0)
+            e_t = float(tr.get("end_sec") or (s_t + 0.5))
+            mid = round(max(0.05, (s_t + e_t) * 0.5), 2)
+            b_clean = {
+                "x_percent": float(tr.get("x_percent") or 0.04),
+                "y_percent": float(tr.get("y_percent") or 0.72),
+                "width_percent": float(tr.get("width_percent") or 0.92),
+                "height_percent": float(tr.get("height_percent") or 0.08),
+                "region": str(tr.get("region") or "bottom_sub"),
+                "line_count": int(tr.get("line_count") or 1),
+                "sample_text": str(tr.get("sample_text") or ""),
+            }
+            return (mid, [b_clean], int(tr.get("line_count") or 1), str(tr.get("sample_text") or ""))
+
+        def _add_candidate(cand: Tuple[float, List[Dict[str, Any]], int, str]) -> None:
+            t_val = cand[0]
+            if any(abs(t_val - c[0]) < 0.9 for c in candidates):
+                return
+            candidates.append(cand)
+
+        one_liners = [t for t in ordered if int(t.get("line_count") or 1) <= 1]
+        multi_liners = [t for t in ordered if int(t.get("line_count") or 1) >= 2]
+        if one_liners:
+            _add_candidate(_track_tuple(one_liners[min(len(one_liners) - 1, max(0, len(one_liners) // 4))]))
+        elif ordered:
+            _add_candidate(_track_tuple(ordered[0]))
+        if multi_liners:
+            _add_candidate(_track_tuple(multi_liners[0]))
+        for frac in (0.52, 0.80, 0.15, 0.92):
+            if len(candidates) >= max_samples:
+                break
+            idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * frac))))
+            _add_candidate(_track_tuple(ordered[idx]))
+    else:
+        eff_dur = dur if dur > 0.5 else 4.0
+        fracs = (0.20, 0.45, 0.72, 0.88) if boxes else (0.22, 0.52, 0.80)
+        for frac in fracs:
+            ts = round(max(0.1, min(eff_dur - 0.1, eff_dur * frac)), 2)
+            if candidates and any(abs(ts - c[0]) < 0.7 for c in candidates):
+                continue
+            lc = max((int(b.get("line_count") or 1) for b in boxes), default=1) if boxes else 0
+            stxt = str(boxes[0].get("sample_text") or "") if boxes else ""
+            candidates.append((ts, boxes, lc, stxt))
+            if len(candidates) >= max_samples:
+                break
+
+    if not candidates:
+        return []
+
+    ts_list = [c[0] for c in candidates[:max_samples]]
+    frames_map = _read_frames_at_timestamps(video_path, ts_list, max_width=1080)
+
+    saved: List[Dict[str, Any]] = []
+    for idx, (ts, c_boxes, lc, stxt) in enumerate(candidates[:max_samples]):
+        out_jpg = samples_dir / f"sample_{idx}.jpg"
+        ok_save = False
+        rgb = frames_map.get(ts)
+        if rgb is not None:
+            try:
+                from PIL import Image
+                Image.fromarray(rgb).save(out_jpg, format="JPEG", quality=88)
+                ok_save = out_jpg.is_file() and out_jpg.stat().st_size > 400
+            except Exception:
+                ok_save = False
+        if not ok_save:
+            try:
+                res = subprocess.run(
+                    [
+                        ffmpeg_exe or "ffmpeg",
+                        "-y",
+                        "-nostdin",
+                        "-ss",
+                        f"{ts:.2f}",
+                        "-i",
+                        str(video_path),
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "3",
+                        str(out_jpg),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                ok_save = res.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 400
+            except Exception:
+                ok_save = False
+        if not ok_save and fallback_frames:
+            fb = fallback_frames[min(idx, len(fallback_frames) - 1)]
+            if fb.is_file():
+                try:
+                    shutil.copyfile(fb, out_jpg)
+                    ok_save = out_jpg.is_file() and out_jpg.stat().st_size > 200
+                except Exception:
+                    ok_save = False
+        if ok_save:
+            saved.append({
+                "idx": idx,
+                "time_sec": round(float(ts), 2),
+                "file_path": str(out_jpg),
+                "file_name": out_jpg.name,
+                "line_count": int(lc or 0),
+                "sample_text": str(stxt or ""),
+                "mask_boxes": c_boxes,
+            })
+    return saved
 
 
 def _contains_cjk_or_text(text: str) -> bool:

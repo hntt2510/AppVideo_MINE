@@ -124,6 +124,8 @@ def create_job(
     settings_snapshot: Optional[Dict[str, Any]] = None,
     title: str = "",
     creator_video_key: str = "",
+    creator_job_id: str = "",
+    require_ocr_check: bool = False,
     profile_slug: str = "default",
     profile_name: str = "",
     creator_name: str = "",
@@ -146,6 +148,10 @@ def create_job(
         "platform": _detect_platform(source_url),
         "title": str(title or "").strip(),
         "creator_video_key": str(creator_video_key or "").strip(),
+        "creator_job_id": str(creator_job_id or "").strip(),
+        "require_ocr_check": bool(require_ocr_check),
+        "ocr_reviewed": False,
+        "ocr_sample_frames": [],
         "profile_slug": str(profile_slug or "default").strip() or "default",
         "profile_name": str(profile_name or "").strip(),
         "creator_name": str(creator_name or "").strip(),
@@ -161,7 +167,7 @@ def create_job(
         "subtitle_y_percent": float(snap.get("subtitle_y_percent") or 0.76),
         "subtitle_font_size": int(snap.get("subtitle_font_size") or 58),
         "hashtags": "",
-        "status": "queued",  # queued | preparing | ready_for_edit | rendering | done | failed | cancelled
+        "status": "queued",  # queued | preparing | waiting_ocr_review | ready_for_edit | rendering | done | failed | cancelled
         "step": "queued",
         "progress": 0,
         "message": "Đang chờ xử lý...",

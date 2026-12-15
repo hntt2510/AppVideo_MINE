@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import shutil
 import subprocess
+import sys
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -50,21 +52,118 @@ def _get_executor() -> concurrent.futures.ThreadPoolExecutor:
         return _REUP_EXECUTOR
 
 
-def cancel_job(job_id: str, *, work_root: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def _resolve_creator_store(creator_store: Optional[Any] = None) -> Optional[Any]:
+    if creator_store is not None:
+        return creator_store
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    app_mod = sys.modules.get("app_ui")
+    if app_mod is not None and hasattr(app_mod, "get_creator_reup_runtime"):
+        try:
+            return app_mod.get_creator_reup_runtime().get("store")
+        except Exception:
+            return None
+    return None
+
+
+def _sync_creator_job_state(
+    job: Optional[Dict[str, Any]],
+    *,
+    status: Optional[str] = None,
+    job_stage: Optional[str] = None,
+    source_local_path: Optional[str] = None,
+    output_filename: Optional[str] = None,
+    output_path: Optional[str] = None,
+    caption: Optional[str] = None,
+    error_message: Optional[str] = None,
+    progress_percent: Optional[int] = None,
+    progress_message: Optional[str] = None,
+    creator_store: Optional[Any] = None,
+) -> None:
+    """Keep linked `creator_reup_jobs` record in sync across early OCR checkpoint, render, and completion."""
+    if not isinstance(job, dict):
+        return
+    c_jid = str(job.get("creator_job_id") or "").strip()
+    if not c_jid:
+        return
+    store = _resolve_creator_store(creator_store)
+    if store is None:
+        return
+    try:
+        st_low = str(status or "").strip().lower()
+        if st_low in ("completed", "failed", "cancelled", "interrupted"):
+            store.update_reup_job_status(
+                c_jid,
+                status=st_low,
+                job_stage=job_stage,
+                work_dir=job.get("work_dir"),
+                source_local_path=source_local_path or job.get("source_video"),
+                output_filename=output_filename,
+                output_path=output_path,
+                caption=caption,
+                error_message=error_message,
+                progress_percent=progress_percent,
+                progress_message=progress_message,
+            )
+        else:
+            store.update_reup_job_stage(
+                c_jid,
+                job_stage=job_stage or "processing",
+                work_dir=job.get("work_dir"),
+                source_local_path=source_local_path or job.get("source_video"),
+                progress_percent=progress_percent,
+                progress_message=progress_message,
+                studio_job_id=job.get("job_id"),
+            )
+    except Exception:
+        pass
+
+
+def cancel_job(
+    job_id: str,
+    *,
+    work_root: Optional[str] = None,
+    creator_store: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
     job = job_store.get_job(job_id, work_root=work_root)
     if not job:
         return None
-    if str(job.get("status") or "").strip().lower() in ("queued", "preparing", "rendering"):
-        return job_store.update_job(
+    if str(job.get("status") or "").strip().lower() in ("queued", "preparing", "waiting_ocr_review", "rendering"):
+        upd = job_store.update_job(
             job_id,
             {"status": "cancelled", "step": "cancelled", "message": "Đã hủy chờ trong hàng đợi."},
             work_root=work_root,
         )
+        _sync_creator_job_state(
+            upd or job,
+            status="cancelled",
+            error_message="Đã hủy từ Hàng đợi Reup.",
+            creator_store=creator_store,
+        )
+        return upd
     return job
 
 
-def _on_reup_render_complete(job: Dict[str, Any], out_name: str, out_mp4: str, work_root: Optional[str]) -> None:
-    """Sync finished Reup Studio MP4 with lifecycle registry & optional auto Drive push."""
+def _on_reup_render_complete(
+    job: Dict[str, Any],
+    out_name: str,
+    out_mp4: str,
+    work_root: Optional[str],
+    *,
+    creator_store: Optional[Any] = None,
+) -> None:
+    """Sync finished Reup Studio MP4 with Creator store, lifecycle registry & optional auto Drive push."""
+    _sync_creator_job_state(
+        job,
+        status="completed",
+        job_stage="completed",
+        output_filename=out_name,
+        output_path=out_mp4,
+        caption=str(job.get("caption") or ""),
+        progress_percent=100,
+        progress_message="Hoàn thành xuất video Reup!",
+        creator_store=creator_store,
+    )
     job_id = str(job.get("job_id") or "")
     plat = str(job.get("platform") or "douyin").lower()
     vtype = f"reup_{plat}" if plat not in ("web", "") else "reup_douyin"
@@ -79,6 +178,8 @@ def _on_reup_render_complete(job: Dict[str, Any], out_name: str, out_mp4: str, w
                 "file_name": out_name,
                 "status": "rendered",
                 "video_type": vtype,
+                "vault": "reup",
+                "creator_name": str(job.get("creator_name") or ""),
                 "source_post_id": str(job.get("creator_video_key") or ""),
                 "post_url": str(job.get("source_url") or ""),
                 "title": str(job.get("title") or job_id),
@@ -303,7 +404,8 @@ def update_mask_config(
         updates["mask_boxes"] = _normalize_mask_boxes_payload(mask_boxes)
 
     if subtitle_position_mode is not None:
-        spm = "below_video" if str(subtitle_position_mode).strip().lower() == "below_video" else "at_old_sub"
+        raw_spm = str(subtitle_position_mode).strip().lower()
+        spm = raw_spm if raw_spm in ("auto_by_aspect", "below_video", "at_old_sub") else "at_old_sub"
         updates["subtitle_position_mode"] = spm
         snap["subtitle_position_mode"] = spm
         settings_patch["subtitle_position_mode"] = spm
@@ -385,34 +487,62 @@ def detect_job_ocr(
     snap["mask_mode"] = "auto_ocr"
     snap["auto_detect_sub_box"] = True
     dyn_tracks = list(det.get("dynamic_mask_tracks") or [])
+    ocr_samples = list(det.get("ocr_sample_frames") or [])
     if det.get("detected") and det.get("mask_y_percent") is not None:
         snap["mask_y_percent"] = float(det["mask_y_percent"])
         snap["mask_height_percent"] = float(det["mask_height_percent"])
+    upd_payload: Dict[str, Any] = {
+        "mask_mode": "auto_ocr",
+        "detected_subtitle_band": det,
+        "mask_boxes": list(det.get("mask_boxes") or []),
+        "dynamic_mask_tracks": dyn_tracks,
+        "ocr_sample_frames": ocr_samples,
+        "settings_snapshot": snap,
+    }
+    if ocr_samples and os.path.isfile(str(ocr_samples[0].get("file_path") or "")) and not job.get("preview_is_rendered"):
+        preview_jpg = os.path.join(work_dir, "preview_frame.jpg")
+        try:
+            shutil.copyfile(str(ocr_samples[0]["file_path"]), preview_jpg)
+            upd_payload["preview_frame"] = preview_jpg
+        except OSError:
+            pass
     job_store.append_log(
         job_id,
-        f"🎯 [OCR Tracking] source={det.get('source')} | {len(dyn_tracks)} đoạn động | bỏ qua {det.get('ignored_watermarks_count', 0)} logo góc",
+        f"🎯 [OCR Tracking] source={det.get('source')} | {len(dyn_tracks)} đoạn động | {len(ocr_samples)} ảnh mẫu | bỏ qua {det.get('ignored_watermarks_count', 0)} logo góc",
         work_root=work_root,
     )
     return job_store.update_job(
         job_id,
-        {
-            "mask_mode": "auto_ocr",
-            "detected_subtitle_band": det,
-            "mask_boxes": list(det.get("mask_boxes") or []),
-            "dynamic_mask_tracks": dyn_tracks,
-            "settings_snapshot": snap,
-        },
+        upd_payload,
         work_root=work_root,
     )
+
+
+def _sync_preview_with_ocr_sample(work_dir: str, ocr_samples: List[Dict[str, Any]], fallback_preview: str = "") -> str:
+    """Copy first representative OCR sample frame (containing subtitle) over preview_frame.jpg."""
+    if not ocr_samples or not work_dir:
+        return fallback_preview
+    first_fp = str((ocr_samples[0] or {}).get("file_path") or "").strip()
+    if not first_fp or not os.path.isfile(first_fp):
+        return fallback_preview
+    preview_jpg = os.path.join(work_dir, "preview_frame.jpg")
+    try:
+        if os.path.abspath(first_fp) != os.path.abspath(preview_jpg):
+            shutil.copyfile(first_fp, preview_jpg)
+        return preview_jpg
+    except OSError:
+        return fallback_preview
 
 
 def run_prepare_stage(
     job_id: str,
     *,
     custom_cookies: str = "",
+    resume_after_ocr: bool = False,
     work_root: Optional[str] = None,
+    creator_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Stage 1: Download source video, probe metadata, extract preview frame, transcribe/translate, and run Dynamic OCR."""
+    """Stage 1: Download + Early Preview + Early AI OCR (with optional check-OCR pause) -> Gemini Script."""
     import reup_pipeline
     import reup_settings
 
@@ -426,62 +556,255 @@ def run_prepare_stage(
     cfg = reup_settings.merge_with_defaults({**prof_cfg, **(job.get("settings_snapshot") or {})})
 
     try:
-        job_store.append_log(
-            job_id,
-            f"⚙️ [Prepare] Profile={job.get('profile_slug') or 'default'} | Tone={cfg.get('translation_mode')} | OCR={cfg.get('ocr_tracking_mode')}",
-            message="Đang tải video nguồn...",
-            progress=10,
-            work_root=work_root,
-        )
-        job_store.update_job(
-            job_id,
-            {"status": "preparing", "step": "downloading", "progress": 10, "message": "Đang tải video nguồn..."},
-            work_root=work_root,
-        )
-        source_video = reup_pipeline._find_valid_cached_source(work_dir)
-        if not source_video:
-            source_video = reup_pipeline.download_video_from_url(
-                job["source_url"],
-                work_dir,
-                browser_cookies=job.get("browser_cookies", ""),
-                custom_cookies=custom_cookies,
-                log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
-                progress_cb=lambda pct, smsg: job_store.update_job(job_id, {"progress": pct, "message": smsg}, work_root=work_root),
+        cur_job = job
+        source_video = ""
+        dur_sec = float(cur_job.get("duration_sec") or 0.0)
+        eff_mask_mode = str(
+            cur_job.get("mask_mode")
+            or cfg.get("mask_mode")
+            or ("auto_ocr" if cfg.get("auto_detect_sub_box", True) else "manual")
+        ).lower()
+
+        can_skip_phase1a = False
+        if resume_after_ocr:
+            cand_src = str(cur_job.get("source_video") or "").strip() or (reup_pipeline._find_valid_cached_source(work_dir) or "")
+            if cand_src and os.path.isfile(cand_src):
+                source_video = cand_src
+                can_skip_phase1a = True
+
+        if not can_skip_phase1a:
+            job_store.append_log(
+                job_id,
+                f"⚙️ [Prepare] Profile={cur_job.get('profile_slug') or 'default'} | Tone={cfg.get('translation_mode')} | OCR={cfg.get('ocr_tracking_mode')}",
+                message="Đang tải video nguồn...",
+                progress=10,
+                work_root=work_root,
+            )
+            job_store.update_job(
+                job_id,
+                {"status": "preparing", "step": "downloading", "progress": 10, "message": "Đang tải video nguồn..."},
+                work_root=work_root,
+            )
+            _sync_creator_job_state(
+                cur_job,
+                job_stage="downloading",
+                progress_percent=10,
+                progress_message="Đang tải video nguồn...",
+                creator_store=creator_store,
             )
 
-        vinfo = reup_pipeline.probe_video_info(source_video)
-        dur_sec = float(vinfo.get("duration") or 0.0)
-        job_store.append_log(
-            job_id,
-            f"🎬 [Nguồn OK] {vinfo.get('width', 0)}x{vinfo.get('height', 0)} | {dur_sec:.1f}s | audio={vinfo.get('has_audio')}",
-            work_root=work_root,
-        )
+            source_video = reup_pipeline._find_valid_cached_source(work_dir)
+            if not source_video:
+                cached_by_url = None
+                try:
+                    cached_by_url = reup_pipeline._find_cached_source_for_url(cur_job["source_url"])
+                except Exception:
+                    cached_by_url = None
+                if cached_by_url and os.path.isfile(cached_by_url):
+                    ext = os.path.splitext(cached_by_url)[1] or ".mp4"
+                    local_target = os.path.join(work_dir, f"source{ext}")
+                    if os.path.abspath(cached_by_url) != os.path.abspath(local_target):
+                        try:
+                            shutil.copyfile(cached_by_url, local_target)
+                            source_video = local_target
+                        except OSError:
+                            source_video = cached_by_url
+                    else:
+                        source_video = cached_by_url
+                    job_store.append_log(job_id, f"📦 [Cache] Tái sử dụng video nguồn đã tải sẵn ({os.path.basename(source_video)}).", work_root=work_root)
+                else:
+                    source_video = reup_pipeline.download_video_from_url(
+                        cur_job["source_url"],
+                        work_dir,
+                        browser_cookies=cur_job.get("browser_cookies", ""),
+                        custom_cookies=custom_cookies,
+                        log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
+                        progress_cb=lambda pct, smsg: job_store.update_job(job_id, {"progress": pct, "message": smsg}, work_root=work_root),
+                    )
+                    try:
+                        reup_pipeline._save_cached_source_for_url(
+                            cur_job["source_url"],
+                            source_video,
+                            verified_video_id=reup_pipeline._extract_platform_video_id(cur_job["source_url"]),
+                        )
+                    except Exception:
+                        pass
 
-        preview_jpg = os.path.join(work_dir, "preview_frame.jpg")
-        preview_path = _extract_preview_frame(reup_pipeline.get_ffmpeg_exe(), source_video, preview_jpg, dur_sec)
+            vinfo = reup_pipeline.probe_video_info(source_video)
+            dur_sec = float(vinfo.get("duration") or 0.0)
+            job_store.append_log(
+                job_id,
+                f"🎬 [Nguồn OK] {vinfo.get('width', 0)}x{vinfo.get('height', 0)} | {dur_sec:.1f}s | audio={vinfo.get('has_audio')}",
+                work_root=work_root,
+            )
+
+            preview_jpg = os.path.join(work_dir, "preview_frame.jpg")
+            preview_path = _extract_preview_frame(reup_pipeline.get_ffmpeg_exe(), source_video, preview_jpg, dur_sec)
+
+            # Publish source video + initial preview immediately after download finishes
+            cur_job = job_store.update_job(
+                job_id,
+                {
+                    "step": "downloaded",
+                    "progress": 20,
+                    "message": "Đã tải video xong — đang kiểm tra khung chữ...",
+                    "source_video": source_video,
+                    "source_width": int(vinfo.get("width") or 0),
+                    "source_height": int(vinfo.get("height") or 0),
+                    "preview_frame": preview_path,
+                    "preview_is_rendered": False,
+                    "duration_sec": dur_sec,
+                    "settings_snapshot": cfg,
+                },
+                work_root=work_root,
+            ) or cur_job
+            _sync_creator_job_state(
+                cur_job,
+                job_stage="downloaded",
+                source_local_path=source_video,
+                progress_percent=20,
+                progress_message="Đã tải video xong",
+                creator_store=creator_store,
+            )
+            if str(cur_job.get("status") or "").lower() == "cancelled":
+                return cur_job
+
+            # Early AI OCR right after download (skip completely when user disables mask or uses manual without check tag)
+            require_check = bool(cur_job.get("require_ocr_check", False))
+            eff_mask_mode = str(
+                cur_job.get("mask_mode")
+                or cfg.get("mask_mode")
+                or ("auto_ocr" if cfg.get("auto_detect_sub_box", True) else "manual")
+            ).lower()
+            skip_all_mask = (not bool(cfg.get("mask_old_sub", True))) or (str(cfg.get("subtitle_cover_mode", "blur_band")) == "none")
+            should_scan_ocr = (not skip_all_mask) and ((eff_mask_mode != "manual" and bool(cfg.get("auto_detect_sub_box", True))) or require_check)
+
+            if should_scan_ocr:
+                job_store.update_job(
+                    job_id,
+                    {"step": "ocr_scanning", "progress": 24, "message": "Đang quét AI OCR sớm để hiện khung che..."},
+                    work_root=work_root,
+                )
+                detected_band: Dict[str, Any] = {}
+                try:
+                    from .subtitle_detector import detect_subtitle_band
+                    detected_band = detect_subtitle_band(
+                        source_video,
+                        work_dir,
+                        duration_sec=dur_sec,
+                        ocr_engine=str(cfg.get("ocr_engine") or "auto"),
+                        ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
+                        segments=None,
+                        tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
+                        ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
+                        max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                    )
+                except Exception as det_exc:
+                    job_store.append_log(job_id, f"⚠️ AI OCR lỗi nhẹ ({det_exc})", work_root=work_root)
+                    detected_band = {}
+
+                ocr_samples = list(detected_band.get("ocr_sample_frames") or [])
+                best_preview = _sync_preview_with_ocr_sample(work_dir, ocr_samples, preview_path)
+                ocr_updates: Dict[str, Any] = {
+                    "progress": 28,
+                    "detected_subtitle_band": detected_band,
+                    "ocr_sample_frames": ocr_samples,
+                    "preview_frame": best_preview,
+                    "preview_is_rendered": False,
+                    "settings_snapshot": cfg,
+                }
+                if eff_mask_mode != "manual":
+                    if detected_band.get("detected") and detected_band.get("mask_y_percent") is not None:
+                        cfg["mask_y_percent"] = float(detected_band["mask_y_percent"])
+                        cfg["mask_height_percent"] = float(detected_band["mask_height_percent"])
+                        tracks_cnt = len(detected_band.get("dynamic_mask_tracks") or [])
+                        boxes_cnt = max(1, len(detected_band.get("mask_boxes") or []))
+                        job_store.append_log(
+                            job_id,
+                            f"🎯 [OCR Sớm] {detected_band.get('source')}: {tracks_cnt} đoạn sub động ({boxes_cnt} vùng tổng) • Y={int(cfg['mask_y_percent']*100)}% • {len(ocr_samples)} ảnh mẫu • bỏ qua {detected_band.get('ignored_watermarks_count', 0)} logo góc",
+                            work_root=work_root,
+                        )
+                    else:
+                        job_store.append_log(
+                            job_id,
+                            f"ℹ️ [OCR Sớm] Không thấy sub Trung cố định ({detected_band.get('source', 'none')}) — giữ khung sạch.",
+                            work_root=work_root,
+                        )
+                    ocr_updates["mask_boxes"] = list(detected_band.get("mask_boxes") or [])
+                    ocr_updates["dynamic_mask_tracks"] = list(detected_band.get("dynamic_mask_tracks") or [])
+                    ocr_updates["settings_snapshot"] = cfg
+                cur_job = job_store.update_job(job_id, ocr_updates, work_root=work_root) or cur_job
+
+            # Re-read live job state so tagging `Check OCR` while downloading still pauses cleanly!
+            cur_job = job_store.get_job(job_id, work_root=work_root) or cur_job
+            if str(cur_job.get("status") or "").lower() == "cancelled":
+                return cur_job
+
+            if bool(cur_job.get("require_ocr_check", False)) and not bool(cur_job.get("ocr_reviewed", False)):
+                pause_msg = "⏸️ Chờ duyệt khung che OCR trước khi Dịch thoại & Render."
+                job_store.append_log(
+                    job_id,
+                    "⏸️ [Điểm dừng Check OCR] Đã tải & quét khung OCR sớm. Hãy kiểm tra khung che trên Preview (hoặc chuyển Thủ công / Không che) rồi bấm ✅ Duyệt khung & Chạy tiếp.",
+                    message=pause_msg,
+                    progress=28,
+                    work_root=work_root,
+                )
+                paused_job = job_store.update_job(
+                    job_id,
+                    {
+                        "status": "waiting_ocr_review",
+                        "step": "waiting_ocr_review",
+                        "progress": 28,
+                        "message": pause_msg,
+                    },
+                    work_root=work_root,
+                )
+                _sync_creator_job_state(
+                    paused_job or cur_job,
+                    job_stage="waiting_ocr_review",
+                    source_local_path=source_video,
+                    progress_percent=28,
+                    progress_message=pause_msg,
+                    creator_store=creator_store,
+                )
+                return paused_job or cur_job
+
+        # Phase 1B: Reload fresh job/settings & extract/translate script via Gemini
+        cur_job = job_store.get_job(job_id, work_root=work_root) or cur_job
+        if str(cur_job.get("status") or "").lower() == "cancelled":
+            return cur_job
+        cfg = reup_settings.merge_with_defaults({**prof_cfg, **(cur_job.get("settings_snapshot") or {})})
+        if dur_sec <= 0.0 and source_video:
+            try:
+                vinfo2 = reup_pipeline.probe_video_info(source_video)
+                dur_sec = float(vinfo2.get("duration") or 0.0)
+            except Exception:
+                dur_sec = 0.0
 
         job_store.update_job(
             job_id,
             {
+                "status": "preparing",
                 "step": "transcribing",
-                "progress": 30,
+                "progress": 32,
                 "message": "Gemini AI đang bóc thoại & dịch theo Tone đã chọn...",
-                "source_video": source_video,
-                "source_width": int(vinfo.get("width") or 0),
-                "source_height": int(vinfo.get("height") or 0),
-                "preview_frame": preview_path,
-                "preview_is_rendered": False,
-                "duration_sec": dur_sec,
-                "settings_snapshot": cfg,
             },
             work_root=work_root,
+        )
+        _sync_creator_job_state(
+            cur_job,
+            job_stage="processing",
+            source_local_path=source_video,
+            progress_percent=32,
+            progress_message="Gemini AI đang bóc thoại & dịch...",
+            creator_store=creator_store,
         )
 
         script_data = reup_pipeline.extract_and_translate_segments(
             source_video,
             work_dir,
             translation_mode=str(cfg.get("translation_mode") or "review_phim"),
-            custom_prompt=str(job.get("custom_prompt") or cfg.get("custom_prompt_default") or ""),
+            custom_prompt=str(cur_job.get("custom_prompt") or cfg.get("custom_prompt_default") or ""),
             duration_sec=dur_sec,
             progress_cb=lambda pct, smsg: job_store.append_log(job_id, smsg, message=smsg, progress=pct, work_root=work_root),
             log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
@@ -507,12 +830,30 @@ def run_prepare_stage(
             segs.append(seg_entry)
         job_store.append_log(job_id, f"✍️ [AI Script OK] Bóc được {len(segs)} câu thoại.", work_root=work_root)
 
-        detected_band: Dict[str, Any] = {}
-        eff_mask_mode = str(job.get("mask_mode") or cfg.get("mask_mode") or ("auto_ocr" if cfg.get("auto_detect_sub_box", True) else "manual")).lower()
-        if cfg.get("mask_old_sub", True) and eff_mask_mode != "manual" and cfg.get("auto_detect_sub_box", True) and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none":
+        cur_job = job_store.get_job(job_id, work_root=work_root) or cur_job
+        eff_mask_mode = str(
+            cur_job.get("mask_mode")
+            or cfg.get("mask_mode")
+            or ("auto_ocr" if cfg.get("auto_detect_sub_box", True) else "manual")
+        ).lower()
+        pre_det = cur_job.get("detected_subtitle_band")
+        ocr_already_ran = isinstance(pre_det, dict) and ("detected" in pre_det)
+        ocr_samples_existing = list(cur_job.get("ocr_sample_frames") or [])
+        mask_boxes_out = list(cur_job.get("mask_boxes") or [])
+        dyn_tracks_out = list(cur_job.get("dynamic_mask_tracks") or [])
+        detected_band_out: Dict[str, Any] = dict(pre_det) if isinstance(pre_det, dict) else {}
+
+        if (
+            not ocr_already_ran
+            and not bool(cur_job.get("ocr_reviewed", False))
+            and cfg.get("mask_old_sub", True)
+            and eff_mask_mode != "manual"
+            and cfg.get("auto_detect_sub_box", True)
+            and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none"
+        ):
             try:
                 from .subtitle_detector import detect_subtitle_band
-                detected_band = detect_subtitle_band(
+                detected_band_out = detect_subtitle_band(
                     source_video,
                     work_dir,
                     duration_sec=dur_sec,
@@ -523,19 +864,19 @@ def run_prepare_stage(
                     ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
                     max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
                 )
-                if detected_band.get("detected") and detected_band.get("mask_y_percent") is not None:
-                    cfg["mask_y_percent"] = float(detected_band["mask_y_percent"])
-                    cfg["mask_height_percent"] = float(detected_band["mask_height_percent"])
-                    tracks_cnt = len(detected_band.get("dynamic_mask_tracks") or [])
-                    boxes_cnt = max(1, len(detected_band.get("mask_boxes") or []))
+                ocr_samples_existing = list(detected_band_out.get("ocr_sample_frames") or ocr_samples_existing)
+                mask_boxes_out = list(detected_band_out.get("mask_boxes") or [])
+                dyn_tracks_out = list(detected_band_out.get("dynamic_mask_tracks") or [])
+                if detected_band_out.get("detected") and detected_band_out.get("mask_y_percent") is not None:
+                    cfg["mask_y_percent"] = float(detected_band_out["mask_y_percent"])
+                    cfg["mask_height_percent"] = float(detected_band_out["mask_height_percent"])
                     job_store.append_log(
                         job_id,
-                        f"🎯 AI OCR ({detected_band.get('source')}): {tracks_cnt} đoạn sub động ({boxes_cnt} vùng tổng) • Y={int(cfg['mask_y_percent']*100)}% • bỏ qua {detected_band.get('ignored_watermarks_count', 0)} logo góc",
+                        f"🎯 AI OCR ({detected_band_out.get('source')}): {len(dyn_tracks_out)} đoạn sub động ({max(1, len(mask_boxes_out))} vùng tổng) • Y={int(cfg['mask_y_percent']*100)}% • bỏ qua {detected_band_out.get('ignored_watermarks_count', 0)} logo góc",
                         work_root=work_root,
                     )
             except Exception as det_exc:
                 job_store.append_log(job_id, f"⚠️ AI OCR lỗi nhẹ ({det_exc})", work_root=work_root)
-                detected_band = {}
 
         caption_txt = str(script_data.get("video_caption") or "").strip()
         hashtags_txt = str(script_data.get("hashtags") or "").strip()
@@ -546,7 +887,7 @@ def run_prepare_stage(
                 "step": "ready_for_edit",
                 "progress": 50,
                 "message": f"Đã bóc thoại {len(segs)} câu. Sẵn sàng biên tập hoặc render.",
-                "title": str(script_data.get("video_title") or job.get("title") or job_id),
+                "title": str(script_data.get("video_title") or cur_job.get("title") or job_id),
                 "original_audio_wav": str(script_data.get("original_audio_wav") or ""),
                 "segments": segs,
                 "caption": caption_txt,
@@ -555,9 +896,10 @@ def run_prepare_stage(
                 "bgm_mood": script_data.get("bgm_mood") or [],
                 "bgm_reason": str(script_data.get("bgm_reason") or "").strip(),
                 "mask_mode": eff_mask_mode,
-                "detected_subtitle_band": detected_band,
-                "mask_boxes": list(detected_band.get("mask_boxes") or []),
-                "dynamic_mask_tracks": list(detected_band.get("dynamic_mask_tracks") or []),
+                "detected_subtitle_band": detected_band_out,
+                "mask_boxes": mask_boxes_out,
+                "dynamic_mask_tracks": dyn_tracks_out,
+                "ocr_sample_frames": ocr_samples_existing,
                 "settings_snapshot": cfg,
                 "error": "",
             },
@@ -566,10 +908,16 @@ def run_prepare_stage(
         return updated or {}
     except Exception as exc:
         job_store.append_log(job_id, f"❌ [Prepare Lỗi] {exc}", message=f"Lỗi chuẩn bị: {exc}", work_root=work_root)
-        job_store.update_job(
+        failed_job = job_store.update_job(
             job_id,
             {"status": "failed", "step": "prepare_failed", "error": str(exc), "message": f"Lỗi chuẩn bị: {exc}"},
             work_root=work_root,
+        )
+        _sync_creator_job_state(
+            failed_job or job,
+            status="failed",
+            error_message=str(exc),
+            creator_store=creator_store,
         )
         raise
 
@@ -648,6 +996,7 @@ def run_render_stage(
     *,
     override_settings: Optional[Dict[str, Any]] = None,
     work_root: Optional[str] = None,
+    creator_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Stage 2: Synthesize TTS from edited segments, mix 3-channel audio + BGM + memes, and render MP4."""
     import reup_pipeline
@@ -1202,13 +1551,19 @@ def run_render_stage(
             },
             work_root=work_root,
         )
-        _on_reup_render_complete(updated or job, out_name, out_mp4, work_root)
+        _on_reup_render_complete(updated or job, out_name, out_mp4, work_root, creator_store=creator_store)
         return updated or {}
     except Exception as exc:
-        job_store.update_job(
+        failed_job = job_store.update_job(
             job_id,
             {"status": "failed", "step": "render_failed", "error": str(exc), "message": f"Lỗi render: {exc}"},
             work_root=work_root,
+        )
+        _sync_creator_job_state(
+            failed_job or job,
+            status="failed",
+            error_message=str(exc),
+            creator_store=creator_store,
         )
         raise
 
@@ -1218,21 +1573,246 @@ def start_job_async(
     *,
     custom_cookies: str = "",
     auto_render: bool = True,
+    resume_after_ocr: bool = False,
     work_root: Optional[str] = None,
+    creator_store: Optional[Any] = None,
 ) -> None:
-    """Enqueue Stage 1 (and Stage 2 if auto_render=True) on the configurable Reup Worker Pool."""
+    """Enqueue Stage 1 (and Stage 2 if auto_render=True and not paused at OCR review)."""
     def _worker():
         cur = job_store.get_job(job_id, work_root=work_root)
         if not cur or cur.get("status") == "cancelled":
             return
         try:
-            run_prepare_stage(job_id, custom_cookies=custom_cookies, work_root=work_root)
+            prep = run_prepare_stage(
+                job_id,
+                custom_cookies=custom_cookies,
+                resume_after_ocr=resume_after_ocr,
+                work_root=work_root,
+                creator_store=creator_store,
+            )
+            if prep and str(prep.get("status") or "").lower() in ("waiting_ocr_review", "cancelled"):
+                return
             if auto_render:
-                run_render_stage(job_id, work_root=work_root)
+                run_render_stage(job_id, work_root=work_root, creator_store=creator_store)
         except Exception:
             pass
 
     _get_executor().submit(_worker)
+
+
+def set_job_ocr_check(
+    job_id: str,
+    required: bool,
+    *,
+    work_root: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Enable or disable the pre-render OCR review checkpoint tag on an active/queued job."""
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return None
+    upd: Dict[str, Any] = {"require_ocr_check": bool(required)}
+    if required:
+        upd["ocr_reviewed"] = False
+    return job_store.update_job(job_id, upd, work_root=work_root)
+
+
+def approve_ocr_and_continue(
+    job_id: str,
+    *,
+    disable_mask: bool = False,
+    mask_mode: Optional[str] = None,
+    mask_boxes: Optional[List[Dict[str, Any]]] = None,
+    manual_mask_boxes: Optional[List[Dict[str, Any]]] = None,
+    subtitle_position_mode: Optional[str] = None,
+    subtitle_y_percent: Optional[float] = None,
+    subtitle_font_size: Optional[int] = None,
+    sync_to_settings: bool = False,
+    override_settings: Optional[Dict[str, Any]] = None,
+    custom_cookies: str = "",
+    auto_render: bool = True,
+    async_exec: bool = True,
+    work_root: Optional[str] = None,
+    creator_store: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Approve inspected OCR frame/mask (or disable masking) and continue to Script -> TTS -> Render."""
+    import reup_settings
+
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return {"ok": False, "job_id": job_id, "error": "not_found"}
+
+    cur_status = str(job.get("status") or "").strip().lower()
+    if cur_status in ("queued", "preparing", "rendering"):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "already_active",
+            "job_id": job_id,
+            "job": job,
+        }
+
+    if any(
+        x is not None
+        for x in (mask_mode, mask_boxes, manual_mask_boxes, subtitle_position_mode, subtitle_y_percent, subtitle_font_size)
+    ):
+        updated_mask = update_mask_config(
+            job_id,
+            mask_mode=mask_mode,
+            manual_mask_boxes=manual_mask_boxes,
+            mask_boxes=mask_boxes,
+            subtitle_position_mode=subtitle_position_mode,
+            subtitle_y_percent=subtitle_y_percent,
+            subtitle_font_size=subtitle_font_size,
+            sync_to_settings=sync_to_settings,
+            work_root=work_root,
+        )
+        if updated_mask:
+            job = updated_mask
+
+    pslug = str(job.get("profile_slug") or "default").strip() or "default"
+    snap = dict(job.get("settings_snapshot") or reup_settings.load_profile_reup_settings(pslug))
+    if isinstance(override_settings, dict) and override_settings:
+        snap = reup_settings.merge_with_defaults({**snap, **override_settings})
+
+    updates: Dict[str, Any] = {
+        "ocr_reviewed": True,
+        "auto_render": bool(auto_render),
+        "error": "",
+    }
+    if disable_mask:
+        snap["mask_old_sub"] = False
+        snap["subtitle_cover_mode"] = "none"
+        updates["mask_mode"] = "auto_ocr"
+        updates["mask_boxes"] = []
+        updates["dynamic_mask_tracks"] = []
+        updates["manual_mask_boxes"] = []
+        updates["detected_subtitle_band"] = {
+            "detected": False,
+            "source": "user_disabled_mask",
+            "mask_boxes": [],
+            "dynamic_mask_tracks": [],
+        }
+        log_line = "🚫 [Duyệt OCR] Đã tắt che sub cho video này — tiếp tục Dịch thoại → TTS → Render..."
+    else:
+        log_line = "✅ [Duyệt OCR] Khung che đạt chuẩn — tiếp tục Dịch thoại → TTS → Render..."
+
+    updates["settings_snapshot"] = snap
+    has_segs = has_ready_source_for_render(job)
+    if has_segs:
+        updates.update({
+            "status": "queued",
+            "step": "queued",
+            "progress": 55,
+            "message": "Đã duyệt khung che — xếp hàng render từ TTS...",
+        })
+    else:
+        updates.update({
+            "status": "queued",
+            "step": "queued_after_ocr",
+            "progress": 30,
+            "message": "Đã duyệt khung che OCR — xếp hàng Dịch thoại & Render...",
+        })
+
+    job_store.append_log(job_id, log_line, work_root=work_root)
+    updated_job = job_store.update_job(job_id, updates, work_root=work_root) or job
+    _sync_creator_job_state(
+        updated_job,
+        job_stage="processing",
+        progress_percent=int(updated_job.get("progress") or 30),
+        progress_message=str(updated_job.get("message") or ""),
+        creator_store=creator_store,
+    )
+
+    if async_exec:
+        if has_segs:
+            start_render_async(
+                job_id,
+                override_settings=override_settings,
+                work_root=work_root,
+                creator_store=creator_store,
+            )
+            mode = "render"
+        else:
+            start_job_async(
+                job_id,
+                custom_cookies=custom_cookies,
+                auto_render=bool(auto_render),
+                resume_after_ocr=True,
+                work_root=work_root,
+                creator_store=creator_store,
+            )
+            mode = "resume_prepare_and_render" if auto_render else "resume_prepare"
+    else:
+        if has_segs:
+            updated_job = run_render_stage(
+                job_id,
+                override_settings=override_settings,
+                work_root=work_root,
+                creator_store=creator_store,
+            )
+            mode = "render"
+        else:
+            updated_job = run_prepare_stage(
+                job_id,
+                custom_cookies=custom_cookies,
+                resume_after_ocr=True,
+                work_root=work_root,
+                creator_store=creator_store,
+            )
+            if auto_render and str((updated_job or {}).get("status") or "").lower() not in ("waiting_ocr_review", "cancelled"):
+                updated_job = run_render_stage(job_id, work_root=work_root, creator_store=creator_store)
+            mode = "resume_prepare_and_render" if auto_render else "resume_prepare"
+
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "mode": mode,
+        "job": updated_job,
+    }
+
+
+def bulk_approve_ocr(
+    job_ids: List[str],
+    *,
+    disable_mask: bool = False,
+    custom_cookies: str = "",
+    auto_render: bool = True,
+    work_root: Optional[str] = None,
+    creator_store: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Approve multiple jobs paused at OCR review and continue processing them in-place."""
+    approved_ids: List[str] = []
+    skipped_ids: List[str] = []
+    failed_ids: List[str] = []
+    results: List[Dict[str, Any]] = []
+
+    for jid in _dedupe_ids(job_ids):
+        res = approve_ocr_and_continue(
+            jid,
+            disable_mask=disable_mask,
+            custom_cookies=custom_cookies,
+            auto_render=auto_render,
+            async_exec=True,
+            work_root=work_root,
+            creator_store=creator_store,
+        )
+        results.append(res)
+        if res.get("ok"):
+            approved_ids.append(jid)
+        elif res.get("skipped"):
+            skipped_ids.append(jid)
+        else:
+            failed_ids.append(jid)
+
+    return {
+        "ok": True,
+        "approved_ids": approved_ids,
+        "approved_count": len(approved_ids),
+        "skipped_ids": skipped_ids,
+        "skipped_count": len(skipped_ids),
+        "failed_ids": failed_ids,
+        "results": results,
+    }
 
 
 def has_ready_source_for_render(job: Optional[Dict[str, Any]]) -> bool:
@@ -1321,6 +1901,11 @@ def retry_job(
         updates["detected_subtitle_band"] = {}
         updates["mask_boxes"] = []
         updates["dynamic_mask_tracks"] = []
+        if force_prepare:
+            updates["ocr_sample_frames"] = []
+            updates["ocr_reviewed"] = False
+    if cur_status == "waiting_ocr_review" and not force_prepare:
+        updates["ocr_reviewed"] = True
 
     bgm_low = str(merged_snap.get("bgm_choice") or "auto_ai").strip().lower()
     if is_rerender and (bgm_low in ("", "auto", "auto_ai", "random") or bgm_low.startswith("tag:")):
@@ -1411,6 +1996,9 @@ def recover_orphaned_jobs(*, work_root: Optional[str] = None) -> Dict[str, Any]:
         cvk = str(job.get("creator_video_key") or "").strip()
         if cvk:
             unlock_vks.append(cvk)
+        cjid = str(job.get("creator_job_id") or "").strip()
+        if cjid:
+            cr_job_ids.append(cjid)
         if jid.startswith("reup_crjob_"):
             cr_job_ids.append(jid[len("reup_"):])
     return {
@@ -1484,6 +2072,7 @@ def bulk_delete_jobs(
     deleted_ids: List[str] = []
     not_found_ids: List[str] = []
     unlock_video_keys: List[str] = []
+    creator_job_ids: List[str] = []
 
     for jid in _dedupe_ids(job_ids):
         job = job_store.get_job(jid, work_root=work_root)
@@ -1492,12 +2081,15 @@ def bulk_delete_jobs(
             continue
         st = str(job.get("status") or "").strip().lower()
         cvk = str(job.get("creator_video_key") or "").strip()
-        if st in ("queued", "preparing", "rendering"):
+        cjid = str(job.get("creator_job_id") or "").strip()
+        if st in ("queued", "preparing", "waiting_ocr_review", "rendering"):
             cancel_job(jid, work_root=work_root)
         if job_store.delete_job(jid, work_root=work_root):
             deleted_ids.append(jid)
             if cvk and st != "done" and cvk not in unlock_video_keys:
                 unlock_video_keys.append(cvk)
+            if cjid and st != "done" and cjid not in creator_job_ids:
+                creator_job_ids.append(cjid)
         else:
             not_found_ids.append(jid)
 
@@ -1507,6 +2099,7 @@ def bulk_delete_jobs(
         "deleted_count": len(deleted_ids),
         "not_found_ids": not_found_ids,
         "unlock_video_keys": unlock_video_keys,
+        "creator_job_ids": creator_job_ids,
     }
 
 
@@ -1594,6 +2187,7 @@ def start_render_async(
     *,
     override_settings: Optional[Dict[str, Any]] = None,
     work_root: Optional[str] = None,
+    creator_store: Optional[Any] = None,
 ) -> None:
     """Enqueue Stage 2 (TTS -> Mix -> Render) on the configurable Reup Worker Pool."""
     def _worker():
@@ -1601,7 +2195,12 @@ def start_render_async(
         if not cur or cur.get("status") == "cancelled":
             return
         try:
-            run_render_stage(job_id, override_settings=override_settings, work_root=work_root)
+            run_render_stage(
+                job_id,
+                override_settings=override_settings,
+                work_root=work_root,
+                creator_store=creator_store,
+            )
         except Exception:
             pass
 

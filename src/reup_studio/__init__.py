@@ -9,6 +9,8 @@ from .job_store import (
     update_segments,
 )
 from .service import (
+    approve_ocr_and_continue,
+    bulk_approve_ocr,
     bulk_delete_jobs,
     bulk_retry_jobs,
     cancel_job,
@@ -20,6 +22,7 @@ from .service import (
     retry_job,
     run_prepare_stage,
     run_render_stage,
+    set_job_ocr_check,
     set_max_workers,
     start_job_async,
     start_render_async,
@@ -28,6 +31,8 @@ from .service import (
 )
 
 __all__ = [
+    "approve_ocr_and_continue",
+    "bulk_approve_ocr",
     "bulk_delete_jobs",
     "bulk_retry_jobs",
     "cancel_job",
@@ -41,6 +46,7 @@ __all__ = [
     "list_jobs",
     "recover_orphaned_jobs",
     "retry_job",
+    "set_job_ocr_check",
     "set_max_workers",
     "update_job",
     "update_mask_config",
