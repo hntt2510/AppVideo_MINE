@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import job_store
 
@@ -877,6 +877,45 @@ def run_prepare_stage(
                     )
             except Exception as det_exc:
                 job_store.append_log(job_id, f"⚠️ AI OCR lỗi nhẹ ({det_exc})", work_root=work_root)
+        elif (
+            ocr_already_ran
+            and not bool(cur_job.get("ocr_reviewed", False))
+            and bool(detected_band_out.get("detected"))
+            and not bool(detected_band_out.get("tracked_with_segments"))
+            and len(segs) >= 2
+            and cfg.get("mask_old_sub", True)
+            and eff_mask_mode != "manual"
+            and cfg.get("auto_detect_sub_box", True)
+            and str(cfg.get("ocr_tracking_mode") or "static_sub_only").lower() == "dynamic_sub_only"
+            and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none"
+        ):
+            try:
+                from .subtitle_detector import retrack_dynamic_subtitles_with_segments
+                refined_band = retrack_dynamic_subtitles_with_segments(
+                    source_video,
+                    work_dir,
+                    detected_band_out,
+                    duration_sec=dur_sec,
+                    segments=segs,
+                    ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
+                    max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                )
+                if refined_band and refined_band.get("dynamic_mask_tracks"):
+                    detected_band_out = refined_band
+                    mask_boxes_out = list(refined_band.get("mask_boxes") or mask_boxes_out)
+                    dyn_tracks_out = list(refined_band.get("dynamic_mask_tracks") or [])
+                    if refined_band.get("ocr_sample_frames"):
+                        ocr_samples_existing = list(refined_band["ocr_sample_frames"])
+                    if refined_band.get("mask_y_percent") is not None:
+                        cfg["mask_y_percent"] = float(refined_band["mask_y_percent"])
+                        cfg["mask_height_percent"] = float(refined_band["mask_height_percent"])
+                    job_store.append_log(
+                        job_id,
+                        f"🎯 [OCR Pha 2] Đã căn khớp {len(dyn_tracks_out)} khung che 1:1 theo {len(segs)} câu thoại (bám sát chữ & bỏ khoảng lặng).",
+                        work_root=work_root,
+                    )
+            except Exception as ret_exc:
+                job_store.append_log(job_id, f"⚠️ [OCR Pha 2] Giữ khung OCR sớm ({ret_exc})", work_root=work_root)
 
         caption_txt = str(script_data.get("video_caption") or "").strip()
         hashtags_txt = str(script_data.get("hashtags") or "").strip()
@@ -2009,6 +2048,54 @@ def recover_orphaned_jobs(*, work_root: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+def change_job_profile(
+    job_id: str,
+    profile_slug: str,
+    *,
+    refresh_settings: bool = True,
+    work_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Re-assign a Reup job to a different Vault Profile / Channel and reload its profile settings snapshot."""
+    import reup_settings
+    import vault_manager
+
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return {"ok": False, "job_id": job_id, "error": "not_found"}
+
+    cur_status = str(job.get("status") or "").strip().lower()
+    if cur_status in ("queued", "preparing", "rendering"):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "already_active",
+            "job_id": job_id,
+            "job": job,
+        }
+
+    clean_slug = vault_manager.slugify_profile(str(profile_slug or "").strip() or "default", fallback="default")
+    prof_obj = vault_manager.get_profile("reup", clean_slug) or {"slug": clean_slug, "name": clean_slug, "account_ids": []}
+    pname = str(prof_obj.get("name") or clean_slug).strip() or clean_slug
+    acc_ids = list(prof_obj.get("account_ids") or [])
+
+    updates: Dict[str, Any] = {
+        "profile_slug": clean_slug,
+        "profile_name": pname,
+        "target_account_ids": acc_ids,
+    }
+    if refresh_settings:
+        updates["settings_snapshot"] = reup_settings.load_profile_reup_settings(clean_slug)
+
+    old_slug = str(job.get("profile_slug") or "default").strip()
+    job_store.append_log(
+        job_id,
+        f"👤 [Đổi Kênh] Chuyển từ `{old_slug}` → `{pname}` ({clean_slug}) & đồng bộ cài đặt Profile mới.",
+        work_root=work_root,
+    )
+    updated_job = job_store.update_job(job_id, updates, work_root=work_root) or job
+    return {"ok": True, "job_id": job_id, "profile_slug": clean_slug, "profile_name": pname, "job": updated_job}
+
+
 def _dedupe_ids(job_ids: List[str]) -> List[str]:
     seen = set()
     out: List[str] = []
@@ -2205,3 +2292,463 @@ def start_render_async(
             pass
 
     _get_executor().submit(_worker)
+
+
+def _resolve_wysiwyg_ass_font(size_px: int):
+    """Load Arial Bold matching libass ASS styling, with safe fallbacks."""
+    from PIL import ImageFont
+
+    candidates = [
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    try:
+        import watermark_helper
+        wh_font = watermark_helper.resolve_font_path(bold=True)
+        if wh_font:
+            candidates.insert(1, wh_font)
+    except Exception:
+        pass
+    sz = max(14, int(size_px or 44))
+    for p in candidates:
+        if p and os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, sz)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _resolve_wysiwyg_sample_vi_text(job: Dict[str, Any], sample_time: float, max_chars: int, dmode: str) -> List[str]:
+    """Pick rendered Vietnamese subtitle line(s) matching sample_time, or a realistic placeholder."""
+    import reup_pipeline
+
+    segs = [s for s in (job.get("segments") or []) if isinstance(s, dict) and str(s.get("vi_text") or "").strip()]
+    picked_text = ""
+    if segs:
+        best_dist = 1e9
+        for seg in segs:
+            s_sec = float(seg.get("start_ms") or 0) / 1000.0
+            e_sec = max(s_sec + 0.1, float(seg.get("end_ms") or 0) / 1000.0)
+            if s_sec - 0.1 <= sample_time <= e_sec + 0.1:
+                picked_text = str(seg.get("vi_text") or "").strip()
+                break
+            dist = min(abs(sample_time - s_sec), abs(sample_time - e_sec))
+            if dist < best_dist:
+                best_dist = dist
+                picked_text = str(seg.get("vi_text") or "").strip()
+    if not picked_text:
+        picked_text = "Phụ đề Việt hóa sắc nét đúng chuẩn render"
+
+    limit = max(16, min(46, int(max_chars or 30)))
+    mode = str(dmode or "progressive_1line").strip().lower()
+    if mode in ("progressive_1line", "karaoke_1line", "static_1line"):
+        chunks = reup_pipeline._split_single_line_chunks(picked_text, 0, 3000, max_chars=limit)
+        if chunks:
+            line = chunks[min(len(chunks) // 2, len(chunks) - 1)][0]
+            return [line] if line else [picked_text[:limit]]
+    wrapped = reup_pipeline._wrap_2_lines(picked_text, max_chars=limit)
+    lines = [ln.strip() for ln in str(wrapped or picked_text).split("\\N") if ln.strip()]
+    return lines[:2] if lines else [picked_text[:limit]]
+
+
+def _draw_wysiwyg_watermark(canvas, job: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    """Composite channel circular avatar + channel label + optional center watermark on Pillow canvas."""
+    from PIL import Image, ImageDraw
+
+    if not cfg.get("use_db_channel_watermark", True) and not str(cfg.get("watermark_text") or "").strip() and not str(cfg.get("logo_path") or "").strip():
+        return
+    try:
+        import watermark_helper
+        eff_logo, eff_text = watermark_helper.resolve_effective_watermark(
+            vault="reup",
+            profile_slug=str(job.get("profile_slug") or cfg.get("default_profile_slug") or "default"),
+            account_ids=job.get("target_account_ids") or [],
+            use_db=bool(cfg.get("use_db_channel_watermark", True)),
+            manual_logo_path=str(cfg.get("logo_path") or ""),
+            manual_text=str(cfg.get("watermark_text") or ""),
+        )
+    except Exception:
+        eff_logo, eff_text = "", str(cfg.get("watermark_text") or "").strip()
+
+    if not eff_logo and not eff_text:
+        return
+
+    out_w, out_h = canvas.size
+    overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    pos = str(cfg.get("watermark_position") or "top_right").strip().lower()
+    opacity = max(0.15, min(1.0, float(cfg.get("logo_opacity") if cfg.get("logo_opacity") is not None else 0.90)))
+    l_size = max(40, min(260, int(cfg.get("watermark_logo_size") or 120)))
+    t_size = max(20, min(96, int(cfg.get("watermark_text_size") or 56)))
+    margin_x, top_y, gap = 42, 120, 18
+
+    logo_img = None
+    if eff_logo and os.path.isfile(eff_logo):
+        src_logo = eff_logo
+        if bool(cfg.get("watermark_circle_logo", True)):
+            try:
+                import watermark_helper
+                circ = watermark_helper._make_circular_logo(eff_logo, l_size)
+                if circ and os.path.isfile(circ):
+                    src_logo = circ
+            except Exception:
+                pass
+        try:
+            with Image.open(src_logo) as lim:
+                logo_img = lim.convert("RGBA").resize((l_size, l_size), Image.Resampling.LANCZOS)
+        except Exception:
+            logo_img = None
+
+    font = _resolve_wysiwyg_ass_font(t_size)
+    center_font = _resolve_wysiwyg_ass_font(max(44, min(92, int(round(out_w * 0.068)))))
+    alpha_255 = int(round(opacity * 255))
+
+    if logo_img is not None:
+        if opacity < 0.99:
+            r, g, b, a = logo_img.split()
+            a = a.point(lambda v: int(v * opacity))
+            logo_img = Image.merge("RGBA", (r, g, b, a))
+        if "left" in pos:
+            lx = margin_x
+        elif "center" in pos:
+            lx = (out_w - l_size) // 2
+        else:
+            lx = out_w - margin_x - l_size
+        ly = (out_h - margin_x - l_size) if "bottom" in pos else top_y
+        overlay.alpha_composite(logo_img, (lx, ly))
+    else:
+        lx = margin_x if "left" in pos else (out_w - margin_x)
+        ly = (out_h - margin_x - l_size) if "bottom" in pos else top_y
+
+    if eff_text:
+        bbox = draw.textbbox((0, 0), eff_text, font=font)
+        tw = max(1, bbox[2] - bbox[0])
+        th = max(1, bbox[3] - bbox[1])
+        if logo_img is not None:
+            if "left" in pos:
+                tx = lx + l_size + gap
+            elif "right" in pos:
+                tx = lx - gap - tw
+            else:
+                tx = (out_w - tw) // 2
+            ty = ly + max(0, (l_size - th) // 2) - 4
+        else:
+            tx = margin_x if "left" in pos else (out_w - margin_x - tw)
+            ty = ly
+        draw.text((tx + 2, ty + 2), eff_text, font=font, fill=(0, 0, 0, int(alpha_255 * 0.55)))
+        draw.text((tx, ty), eff_text, font=font, fill=(255, 255, 255, alpha_255), stroke_width=2, stroke_fill=(0, 0, 0, int(alpha_255 * 0.72)))
+
+    if bool(cfg.get("watermark_center_enabled", True)) and eff_text:
+        c_op = max(0.05, min(0.65, float(cfg.get("watermark_center_opacity") or 0.22)))
+        c_alpha = int(round(c_op * 255))
+        draw.text(
+            (out_w // 2, out_h // 2),
+            eff_text,
+            font=center_font,
+            anchor="mm",
+            fill=(255, 255, 255, c_alpha),
+            stroke_width=2,
+            stroke_fill=(0, 0, 0, int(c_alpha * 0.55)),
+        )
+
+    composited = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+    canvas.paste(composited)
+
+
+def render_job_wysiwyg_preview(
+    job_id: str,
+    *,
+    sample_idx: int = -1,
+    preview_mode: str = "full",
+    show_ocr_boxes: bool = False,
+    override_cfg: Optional[Dict[str, Any]] = None,
+    work_root: Optional[str] = None,
+) -> Optional[bytes]:
+    """Render 1:1 WYSIWYG JPEG preview matching FFmpeg canvas, feathered mask, watermark, and ASS subtitle."""
+    import io
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+    import reup_pipeline
+    import reup_settings
+
+    job = job_store.get_job(job_id, work_root=work_root)
+    if not job:
+        return None
+
+    mode = str(preview_mode or "full").strip().lower()
+    if mode not in ("full", "mask_only", "raw"):
+        mode = "full"
+
+    prof_slug = str(job.get("profile_slug") or "").strip()
+    cfg = reup_settings.load_profile_reup_settings(prof_slug)
+    for k in (
+        "frame_mode", "mask_mode", "mask_old_sub", "subtitle_cover_mode",
+        "mask_blur_strength", "mask_feather_px", "mask_frost_opacity", "mask_bg_opacity",
+        "mask_x_percent", "mask_y_percent", "mask_width_percent", "mask_height_percent",
+        "subtitles_enabled", "subtitle_position_mode", "subtitle_y_percent",
+        "subtitle_font_size", "subtitle_max_chars_per_line", "subtitle_display_mode",
+        "subtitle_color", "subtitle_outline_color", "anti_reup", "zoom_percent", "mirror_video",
+        "use_db_channel_watermark", "watermark_text", "logo_path",
+    ):
+        if k in job and job[k] is not None:
+            cfg[k] = job[k]
+    if isinstance(override_cfg, dict):
+        for k, v in override_cfg.items():
+            if v is not None:
+                cfg[k] = v
+
+    samples = [s for s in (job.get("ocr_sample_frames") or []) if isinstance(s, dict)]
+    sample_obj = samples[sample_idx] if 0 <= sample_idx < len(samples) else None
+    img_path = ""
+    sample_time = max(0.5, float(job.get("duration_sec") or 4.0) * 0.25)
+    if sample_obj:
+        sfp = str(sample_obj.get("file_path") or "").strip()
+        if sfp and os.path.exists(sfp):
+            img_path = sfp
+            try:
+                sample_time = max(0.0, float(sample_obj.get("time_sec") or sample_time))
+            except (TypeError, ValueError):
+                pass
+    if not img_path:
+        pf = str(job.get("preview_frame") or "").strip()
+        if not pf or not os.path.exists(pf):
+            pf = extract_preview_frame_if_missing(job_id, work_root=work_root)
+        img_path = pf
+    if not img_path or not os.path.exists(img_path):
+        return None
+
+    with Image.open(img_path) as im:
+        src_img = im.convert("RGB")
+    src_w, src_h = src_img.size
+
+    frame_mode = str(cfg.get("frame_mode") or "blur_bg").strip().lower()
+    if frame_mode == "ratio_4x5":
+        out_w, out_h = 1080, 1350
+    elif frame_mode == "original":
+        out_w = 1080
+        out_h = max(480, int(round(1080.0 * src_h / max(1, src_w))) & ~1)
+    else:
+        out_w, out_h = 1080, 1920
+
+    anti_reup = bool(cfg.get("anti_reup", True))
+    zoom_pct = int(cfg.get("zoom_percent") or (102 if anti_reup else 100))
+    crop_ratio = max(0.85, min(1.0, 100.0 / float(zoom_pct))) if (anti_reup and zoom_pct > 100) else 1.0
+    mirror_video = bool(cfg.get("mirror_video", False))
+
+    fg_img = src_img
+    if mode != "raw":
+        if crop_ratio < 0.999:
+            cw = max(16, int(round(src_w * crop_ratio)))
+            ch = max(16, int(round(src_h * crop_ratio)))
+            cx0 = max(0, (src_w - cw) // 2)
+            cy0 = max(0, (src_h - ch) // 2)
+            fg_img = fg_img.crop((cx0, cy0, cx0 + cw, cy0 + ch))
+        if mirror_video:
+            fg_img = ImageOps.mirror(fg_img)
+
+    fg_x0, fg_y0, fg_w, fg_h = reup_pipeline.compute_canvas_layout(
+        fg_img.width, fg_img.height, out_w, out_h, frame_mode
+    )
+
+    if mode == "raw":
+        canvas = Image.new("RGB", (out_w, out_h), (8, 12, 16))
+        rw = max(2, int(round(fg_w)))
+        rh = max(2, int(round(fg_h)))
+        resized_fg = fg_img.resize((rw, rh), Image.Resampling.LANCZOS)
+        canvas.paste(resized_fg, (int(round(fg_x0)), int(round(fg_y0))))
+    elif frame_mode == "white_bg":
+        canvas = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+        rw = max(2, int(round(fg_w)))
+        rh = max(2, int(round(fg_h)))
+        canvas.paste(fg_img.resize((rw, rh), Image.Resampling.LANCZOS), (int(round(fg_x0)), int(round(fg_y0))))
+    elif frame_mode in ("fill_crop", "crop_fill", "ratio_4x5"):
+        canvas = Image.new("RGB", (out_w, out_h), (0, 0, 0))
+        rw = max(out_w, int(round(fg_w)))
+        rh = max(out_h, int(round(fg_h)))
+        resized_fg = fg_img.resize((rw, rh), Image.Resampling.LANCZOS)
+        ox = max(0, (rw - out_w) // 2)
+        oy = max(0, (rh - out_h) // 2)
+        canvas.paste(resized_fg.crop((ox, oy, ox + out_w, oy + out_h)), (0, 0))
+    else:
+        bg_scale = max(out_w / float(max(1, fg_img.width)), out_h / float(max(1, fg_img.height)))
+        bg_w = max(out_w, int(round(fg_img.width * bg_scale)))
+        bg_h = max(out_h, int(round(fg_img.height * bg_scale)))
+        bg_full = fg_img.resize((bg_w, bg_h), Image.Resampling.BILINEAR)
+        bx0 = max(0, (bg_w - out_w) // 2)
+        by0 = max(0, (bg_h - out_h) // 2)
+        bg_crop = bg_full.crop((bx0, by0, bx0 + out_w, by0 + out_h))
+        # Fast Gaussian blur via 1/4 scale round-trip mirrors FFmpeg boxblur=26:4 visually in ~6ms
+        bg_small = bg_crop.resize((max(64, out_w // 4), max(64, out_h // 4)), Image.Resampling.BILINEAR)
+        bg_small = bg_small.filter(ImageFilter.GaussianBlur(radius=11))
+        canvas = ImageEnhance.Brightness(bg_small.resize((out_w, out_h), Image.Resampling.BILINEAR)).enhance(0.92)
+        rw = max(2, int(round(fg_w)))
+        rh = max(2, int(round(fg_h)))
+        canvas.paste(fg_img.resize((rw, rh), Image.Resampling.LANCZOS), (int(round(fg_x0)), int(round(fg_y0))))
+
+    active_boxes: List[Dict[str, Any]] = []
+    mask_mode = str(cfg.get("mask_mode") or "auto_ocr").strip().lower()
+    cover_mode = str(cfg.get("subtitle_cover_mode") or "frosted_white").strip().lower()
+    if bool(cfg.get("mask_old_sub", True)) and mask_mode != "none" and cover_mode != "none":
+        if mask_mode == "manual":
+            mboxes = [b for b in (job.get("mask_boxes") or cfg.get("manual_mask_boxes") or []) if isinstance(b, dict)]
+            if mboxes:
+                active_boxes = mboxes
+            else:
+                active_boxes = [{
+                    "x_percent": float(cfg.get("mask_x_percent") if cfg.get("mask_x_percent") is not None else 0.04),
+                    "y_percent": float(cfg.get("mask_y_percent") if cfg.get("mask_y_percent") is not None else 0.76),
+                    "width_percent": float(cfg.get("mask_width_percent") if cfg.get("mask_width_percent") is not None else 0.92),
+                    "height_percent": float(cfg.get("mask_height_percent") if cfg.get("mask_height_percent") is not None else 0.08),
+                }]
+        else:
+            dyn_tracks = [t for t in (job.get("dynamic_mask_tracks") or []) if isinstance(t, dict)]
+            if dyn_tracks:
+                for tr in dyn_tracks:
+                    st = tr.get("start_sec")
+                    en = tr.get("end_sec")
+                    if st is not None and en is not None:
+                        if float(st) - 0.08 <= sample_time <= float(en) + 0.08:
+                            active_boxes.append(tr)
+            elif sample_obj and isinstance(sample_obj.get("boxes"), list) and sample_obj.get("boxes"):
+                active_boxes = [b for b in sample_obj["boxes"] if isinstance(b, dict)]
+            elif isinstance(job.get("mask_boxes"), list) and job.get("mask_boxes"):
+                active_boxes = [b for b in job["mask_boxes"] if isinstance(b, dict)]
+            elif isinstance(job.get("detected_subtitle_band"), dict) and job["detected_subtitle_band"].get("has_subtitle", True):
+                band = job["detected_subtitle_band"]
+                active_boxes = [{
+                    "x_percent": float(band.get("x_percent") if band.get("x_percent") is not None else cfg.get("mask_x_percent") or 0.04),
+                    "y_percent": float(band.get("y_percent") if band.get("y_percent") is not None else cfg.get("mask_y_percent") or 0.76),
+                    "width_percent": float(band.get("width_percent") if band.get("width_percent") is not None else cfg.get("mask_width_percent") or 0.92),
+                    "height_percent": float(band.get("height_percent") if band.get("height_percent") is not None else cfg.get("mask_height_percent") or 0.08),
+                }]
+
+    blur_str = max(4, min(35, int(cfg.get("mask_blur_strength") or 18)))
+    feather_px = max(0, min(64, int(cfg.get("mask_feather_px") if cfg.get("mask_feather_px") is not None else 16)))
+    frost_op = max(0.05, min(0.75, float(cfg.get("mask_frost_opacity") if cfg.get("mask_frost_opacity") is not None else 0.22)))
+    solid_op = max(0.25, min(1.0, float(cfg.get("mask_bg_opacity") if cfg.get("mask_bg_opacity") is not None else 0.85)))
+
+    computed_rects: List[Tuple[int, int, int, int, Dict[str, Any]]] = []
+    for bx_item in active_boxes:
+        bx_pct = float(bx_item.get("x_percent") if bx_item.get("x_percent") is not None else cfg.get("mask_x_percent") or 0.04)
+        by_pct = float(bx_item.get("y_percent") if bx_item.get("y_percent") is not None else cfg.get("mask_y_percent") or 0.76)
+        bw_pct = float(bx_item.get("width_percent") if bx_item.get("width_percent") is not None else cfg.get("mask_width_percent") or 0.92)
+        bh_pct = float(bx_item.get("height_percent") if bx_item.get("height_percent") is not None else cfg.get("mask_height_percent") or 0.08)
+
+        if mode == "raw":
+            rx1 = max(0, int(round(fg_x0 + fg_w * bx_pct)))
+            ry1 = max(0, int(round(fg_y0 + fg_h * by_pct)))
+            rw_b = max(16, min(out_w - rx1, int(round(fg_w * bw_pct))))
+            rh_b = max(12, min(out_h - ry1, int(round(fg_h * bh_pct))))
+            computed_rects.append((rx1, ry1, rw_b, rh_b, bx_item))
+        else:
+            rx1, ry1, rw_b, rh_b = reup_pipeline._compute_subtitle_mask_rect(
+                fg_img.width, fg_img.height, out_w, out_h, frame_mode,
+                crop_ratio, by_pct, bh_pct,
+                mask_x_percent=bx_pct, mask_width_percent=bw_pct,
+                mirror_video=mirror_video,
+            )
+            rx1 = max(0, min(out_w - 4, rx1 & ~1))
+            ry1 = max(0, min(out_h - 4, ry1 & ~1))
+            rw_b = max(4, min(out_w - rx1, rw_b & ~1))
+            rh_b = max(4, min(out_h - ry1, rh_b & ~1))
+            computed_rects.append((rx1, ry1, rw_b, rh_b, bx_item))
+
+            patch = canvas.crop((rx1, ry1, rx1 + rw_b, ry1 + rh_b))
+            if cover_mode == "solid_box":
+                solid = Image.new("RGB", (rw_b, rh_b), (242, 245, 248))
+                covered = Image.blend(patch, solid, solid_op)
+            else:
+                rad = max(4.0, min(26.0, float(blur_str) * 0.72))
+                covered = patch.filter(ImageFilter.GaussianBlur(radius=rad))
+                if cover_mode == "frosted_white":
+                    white_tint = Image.new("RGB", (rw_b, rh_b), (255, 255, 255))
+                    covered = Image.blend(covered, white_tint, frost_op)
+            alpha = reup_pipeline._build_feathered_alpha_mask_image(rw_b, rh_b, feather_px)
+            canvas.paste(covered, (rx1, ry1), alpha)
+
+    if mode == "full":
+        _draw_wysiwyg_watermark(canvas, job, cfg)
+
+        if bool(cfg.get("subtitles_enabled", True)):
+            font_sz = max(24, min(96, int(cfg.get("subtitle_font_size") or 44)))
+            max_chars = max(14, min(46, int(cfg.get("subtitle_max_chars_per_line") or 28)))
+            sub_pos_mode = str(cfg.get("subtitle_position_mode") or "auto_by_aspect")
+            sub_y_pct = float(cfg.get("subtitle_y_percent") if cfg.get("subtitle_y_percent") is not None else 0.76)
+            sub_color = str(cfg.get("subtitle_color") or "#FFFFFF").strip()
+            eff_layout = reup_pipeline.compute_effective_subtitle_layout(
+                fg_img.width, fg_img.height, out_w, out_h,
+                frame_mode=frame_mode,
+                crop_ratio=crop_ratio,
+                subtitle_position_mode=sub_pos_mode,
+                subtitle_y_percent=sub_y_pct,
+                mask_boxes=active_boxes or job.get("mask_boxes") or [],
+                mirror_video=mirror_video,
+                subtitle_font_size=font_sz,
+            )
+            eff_y_pct = float(eff_layout.get("subtitle_y_percent") or sub_y_pct)
+            lines = _resolve_wysiwyg_sample_vi_text(
+                job, sample_time, max_chars, str(cfg.get("subtitle_display_mode") or "progressive_1line")
+            )
+            ass_font = _resolve_wysiwyg_ass_font(font_sz)
+            rgb_hex = sub_color.lstrip("#")
+            try:
+                fill_rgb = tuple(int(rgb_hex[i:i + 2], 16) for i in (0, 2, 4)) if len(rgb_hex) == 6 else (255, 255, 255)
+            except ValueError:
+                fill_rgb = (255, 255, 255)
+
+            sub_overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+            sdraw = ImageDraw.Draw(sub_overlay)
+            text_block = "\n".join(lines)
+            y_center = max(font_sz + 16, min(out_h - font_sz - 16, int(round(eff_y_pct * out_h))))
+            sdraw.multiline_text(
+                (out_w // 2 + 2, y_center + 2),
+                text_block,
+                font=ass_font,
+                anchor="mm",
+                align="center",
+                spacing=8,
+                fill=(0, 0, 0, 175),
+                stroke_width=4,
+                stroke_fill=(0, 0, 0, 175),
+            )
+            sdraw.multiline_text(
+                (out_w // 2, y_center),
+                text_block,
+                font=ass_font,
+                anchor="mm",
+                align="center",
+                spacing=8,
+                fill=(fill_rgb[0], fill_rgb[1], fill_rgb[2], 255),
+                stroke_width=4,
+                stroke_fill=(0, 0, 0, 255),
+            )
+            canvas = Image.alpha_composite(canvas.convert("RGBA"), sub_overlay).convert("RGB")
+
+    if show_ocr_boxes and (computed_rects or (sample_obj and sample_obj.get("boxes"))):
+        bdraw = ImageDraw.Draw(canvas)
+        badge_font = _resolve_wysiwyg_ass_font(22)
+        for rx1, ry1, rw_b, rh_b, meta in computed_rects:
+            bdraw.rectangle([rx1, ry1, rx1 + rw_b, ry1 + rh_b], outline=(16, 235, 145), width=4)
+            lbl = f"OCR y={float(meta.get('y_percent') or 0):.2f} h={float(meta.get('height_percent') or 0):.2f}"
+            bdraw.rectangle([rx1, max(0, ry1 - 28), min(out_w, rx1 + 235), ry1], fill=(10, 25, 20))
+            bdraw.text((rx1 + 6, max(2, ry1 - 25)), lbl, font=badge_font, fill=(52, 255, 170))
+        if mode != "raw" and sample_obj and isinstance(sample_obj.get("boxes"), list):
+            for sbox in sample_obj["boxes"]:
+                if not isinstance(sbox, dict):
+                    continue
+                sx, sy, sw_b, sh_b = reup_pipeline._compute_subtitle_mask_rect(
+                    fg_img.width, fg_img.height, out_w, out_h, frame_mode,
+                    crop_ratio,
+                    float(sbox.get("y_percent") or 0.76),
+                    float(sbox.get("height_percent") or 0.08),
+                    mask_x_percent=float(sbox.get("x_percent") or 0.04),
+                    mask_width_percent=float(sbox.get("width_percent") or 0.92),
+                    mirror_video=mirror_video,
+                )
+                bdraw.rectangle([sx, sy, sx + sw_b, sy + sh_b], outline=(251, 191, 36), width=2)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=91, subsampling=0)
+    return buf.getvalue()

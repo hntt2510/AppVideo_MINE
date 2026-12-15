@@ -703,6 +703,12 @@ def _build_temporal_probes(
         if isinstance(s, dict) and int(s.get("end_ms") or 0) > int(s.get("start_ms") or 0)
     ]
     if valid_segs:
+        # Scale probe budget cleanly with segment count & duration so long (10-15m) videos stay segment-locked
+        eff_max_probes = (
+            min(360, max(int(max_probes or 48), int(math.ceil(len(valid_segs) * 1.5)), int(round(dur / 2.2))))
+            if int(max_probes or 48) == 48
+            else max(1, int(max_probes))
+        )
         raw_windows: List[Tuple[float, float]] = []
         for seg in valid_segs:
             s_sec = max(0.0, (int(seg.get("start_ms") or 0) / 1000.0) - 0.05)
@@ -710,9 +716,10 @@ def _build_temporal_probes(
             if e_sec <= s_sec + 0.08:
                 continue
             span = e_sec - s_sec
-            # Subdivide segments (> 1.5s) into ~1.15s windows so subtitle line swaps / 2-3 line bursts cut cleanly
-            if span > 1.5:
-                n_sub = max(2, min(6, int(math.ceil(span / 1.15))))
+            # Subdivide long segments ONLY when total window budget stays well under eff_max_probes; otherwise 1 probe per speech segment
+            can_subdivide = len(valid_segs) * 2 <= eff_max_probes
+            if span > 1.5 and can_subdivide:
+                n_sub = max(2, min(5, int(math.ceil(span / 1.35))))
                 sub_len = span / float(n_sub)
                 for k in range(n_sub):
                     ws = s_sec + k * sub_len
@@ -730,11 +737,20 @@ def _build_temporal_probes(
                 raw_windows[idx] = (ps, mid)
                 raw_windows[idx + 1] = (mid, ne)
 
-        step = max(1, math.ceil(len(raw_windows) / float(max_probes)))
+        step = max(1, math.ceil(len(raw_windows) / float(eff_max_probes)))
         for idx in range(0, len(raw_windows), step):
             group = raw_windows[idx:idx + step]
-            ws = group[0][0]
-            we = group[-1][1]
+            # Never merge across silent pauses > 0.65s inside one step bucket
+            sub_chunk: List[Tuple[float, float]] = [group[0]]
+            for nxt_w in group[1:]:
+                if (nxt_w[0] - sub_chunk[-1][1]) > 0.65:
+                    ws, we = sub_chunk[0][0], sub_chunk[-1][1]
+                    mid_t = max(0.05, min(dur - 0.05, (ws + we) / 2.0))
+                    probes.append((mid_t, ws, we))
+                    sub_chunk = [nxt_w]
+                else:
+                    sub_chunk.append(nxt_w)
+            ws, we = sub_chunk[0][0], sub_chunk[-1][1]
             mid_t = max(0.05, min(dur - 0.05, (ws + we) / 2.0))
             probes.append((mid_t, ws, we))
         if probes:
@@ -914,7 +930,7 @@ def _merge_adjacent_dynamic_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[st
         dw = abs(float(cur["width_percent"]) - float(prev["width_percent"]))
         dh = abs(float(cur["height_percent"]) - float(prev["height_percent"]))
         same_lines = int(prev.get("line_count") or 1) == int(cur.get("line_count") or 1)
-        if gap <= 0.65 and same_lines and dx <= 0.035 and dy <= 0.020 and dw <= 0.060 and dh <= 0.020:
+        if gap <= 0.40 and same_lines and dx <= 0.035 and dy <= 0.020 and dw <= 0.060 and dh <= 0.020:
             x1 = min(float(prev["x_percent"]), float(cur["x_percent"]))
             y1 = min(float(prev["y_percent"]), float(cur["y_percent"]))
             x2 = max(float(prev["x_percent"]) + float(prev["width_percent"]), float(cur["x_percent"]) + float(cur["width_percent"]))
@@ -955,14 +971,34 @@ def _percentile_sorted(vals: List[float], pct: float) -> float:
     return s[lo] * (1.0 - frac) + s[hi] * frac
 
 
+def _estimate_char_width_pct(tracks: List[Dict[str, Any]], default_w: float = 0.036) -> float:
+    """Estimate normalized width per source CJK character from high-confidence 1-line OCR hits."""
+    ratios: List[float] = []
+    for t in tracks or []:
+        if int(t.get("line_count") or 1) > 1 or float(t.get("confidence") or 0.0) < 0.42:
+            continue
+        txt = "".join(str(t.get("sample_text") or "").split())
+        cjk_n = sum(1 for ch in txt if "\u4e00" <= ch <= "\u9fff")
+        if cjk_n < 3:
+            continue
+        bw = float(t.get("width_percent") or 0.0)
+        if 0.06 <= bw <= 0.92:
+            ratios.append(bw / float(max(cjk_n, int(round(len(txt) * 0.85)))))
+    if len(ratios) >= 2:
+        return max(0.028, min(0.048, _percentile_sorted(ratios, 0.70)))
+    return default_w
+
+
 def _stabilize_hybrid_anchor_tracks(
     tracks: List[Dict[str, Any]],
     *,
     duration_sec: float,
     max_sub_height: float = 0.09,
     anchor_box: Optional[Dict[str, Any]] = None,
+    segments: Optional[List[Dict[str, Any]]] = None,
+    char_width_pct: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    """Hybrid Anchor-Lock stabilizer: lock a slim continuous 1-line anchor across bright/blind OCR gaps while preserving 2-3 line bursts."""
+    """Hybrid Anchor-Lock stabilizer: hug per-line CJK boxes, pad edge characters from transcript length, insure continuous speech lines, and suppress silent gaps."""
     if not tracks:
         return []
     ordered = _merge_adjacent_dynamic_tracks(tracks)
@@ -972,6 +1008,42 @@ def _stabilize_hybrid_anchor_tracks(
     if not is_continuous_sub:
         return ordered
 
+    valid_segs: List[Tuple[float, float, int, int]] = []
+    for s in (segments or []):
+        if not isinstance(s, dict):
+            continue
+        sm = int(s.get("start_ms") or 0)
+        em = int(s.get("end_ms") or 0)
+        if em <= sm + 120:
+            continue
+        orig = str(s.get("original_text") or s.get("zh_text") or "").strip()
+        non_ws = "".join(orig.split())
+        cjk_n = sum(1 for ch in non_ws if "\u4e00" <= ch <= "\u9fff")
+        valid_segs.append((max(0.0, sm / 1000.0), min(dur, em / 1000.0), len(non_ws), cjk_n))
+
+    def _has_speech_in(a_sec: float, b_sec: float) -> bool:
+        if not valid_segs:
+            return True
+        if b_sec <= a_sec + 0.05:
+            return False
+        for ss, ee, _n, _cn in valid_segs:
+            ov = min(b_sec, ee) - max(a_sec, ss)
+            if ov >= 0.18:
+                return True
+        return False
+
+    def _max_chars_in(a_sec: float, b_sec: float) -> Tuple[int, int]:
+        best_len, best_cjk = 0, 0
+        for ss, ee, n_ch, cjk_ch in valid_segs:
+            if min(b_sec, ee) - max(a_sec, ss) >= 0.12:
+                if n_ch > best_len:
+                    best_len = n_ch
+                if cjk_ch > best_cjk:
+                    best_cjk = cjk_ch
+        return best_len, best_cjk
+
+    eff_char_w = float(char_width_pct or _estimate_char_width_pct(tracks))
+
     # 1. Compute slim 1-line anchor stats across reliable single-line hits (excluding conf < 0.25 noise outliers)
     raw_single = [t for t in tracks if int(t.get("line_count") or 1) <= 1] or tracks
     reliable_single = [t for t in raw_single if float(t.get("confidence") or 0.0) >= 0.25]
@@ -980,20 +1052,24 @@ def _stabilize_hybrid_anchor_tracks(
     hs = [float(t["height_percent"]) for t in single_hits]
     x1s = [float(t["x_percent"]) for t in single_hits]
     x2s = [float(t["x_percent"]) + float(t["width_percent"]) for t in single_hits]
+    cxs = [(float(t["x_percent"]) + float(t["width_percent"]) * 0.5) for t in single_hits]
 
     anc_y = max(0.45, _percentile_sorted(y1s, 0.40))
     anc_h = max(0.056, min(float(max_sub_height or 0.09), 0.072, _percentile_sorted(hs, 0.55) + 0.004))
     if anc_y + anc_h > 0.96:
         anc_y = max(0.45, 0.96 - anc_h)
 
-    anc_x1 = max(0.08, _percentile_sorted(x1s, 0.35) - 0.015)
-    anc_x2 = min(0.92, _percentile_sorted(x2s, 0.65) + 0.015)
+    anc_cx = _percentile_sorted(cxs, 0.50) if cxs else 0.50
+    if abs(anc_cx - 0.50) <= 0.06:
+        anc_cx = 0.50
+    anc_x1 = max(0.08, _percentile_sorted(x1s, 0.35) - 0.022)
+    anc_x2 = min(0.92, _percentile_sorted(x2s, 0.65) + 0.022)
     if (anc_x2 - anc_x1) < 0.44 and abs(((anc_x1 + anc_x2) * 0.5) - 0.5) <= 0.12:
         anc_x1 = min(anc_x1, 0.28)
         anc_x2 = max(anc_x2, 0.72)
-    anc_w = max(0.32, min(0.76, anc_x2 - anc_x1))
+    anc_w = max(0.32, min(0.78, anc_x2 - anc_x1))
 
-    # 2. Hug each 1-line hit's real width tightly (+1.5% margin); only pad to centered anchor when pale/low-conf partial hit
+    # 2. Hug each 1-line hit cleanly (+2.4% safety horizontal margin & protect edge characters using original_text length)
     padded: List[Dict[str, Any]] = []
     for t in ordered:
         nt = dict(t)
@@ -1003,44 +1079,60 @@ def _stabilize_hybrid_anchor_tracks(
         w = float(nt["width_percent"])
         h = float(nt["height_percent"])
         conf_v = float(nt.get("confidence") or 0.0)
+        ws_t = float(nt.get("start_sec") or 0.0)
+        we_t = float(nt.get("end_sec") or (ws_t + 0.5))
         if lc <= 1:
+            seg_chars, seg_cjk = _max_chars_in(ws_t, we_t) if valid_segs else (0, 0)
+            samp_non_ws = len("".join(str(nt.get("sample_text") or "").split()))
+            eff_chars = max(seg_chars, samp_non_ws) if seg_cjk > 0 or "\u4e00" <= str(nt.get("sample_text") or "")[:1] <= "\u9fff" else seg_chars
             if abs(y - anc_y) > 0.030 and conf_v < 0.28:
                 nx, ny, nw, nh = anc_x1, anc_y, anc_w, anc_h
             else:
-                nx = max(0.04, x - 0.015)
-                nx2 = min(0.96, x + w + 0.015)
+                nx = max(0.03, x - 0.024)
+                nx2 = min(0.97, x + w + 0.024)
                 if (nx2 - nx) < 0.44 and conf_v < 0.30 and abs(y - anc_y) <= 0.06:
                     nx = min(nx, 0.28)
                     nx2 = max(nx2, 0.72)
                 nw = min(1.0 - nx, nx2 - nx)
                 nh = max(0.056, min(float(max_sub_height or 0.09), 0.072, h + 0.004))
                 ny = anc_y if abs(y - anc_y) <= 0.035 else y
+            if eff_chars >= 4 and (seg_cjk >= 2 or valid_segs):
+                min_phys_w = min(0.90, max(0.18, eff_chars * eff_char_w + 0.058))
+                if nw < min_phys_w:
+                    box_cx = nx + nw * 0.5
+                    # Blend toward video subtitle center axis if one end was clipped off by bottle/hand occlusion
+                    use_cx = anc_cx if abs(box_cx - anc_cx) <= 0.14 else box_cx
+                    nx = max(0.03, min(nx, use_cx - min_phys_w * 0.5))
+                    nx2 = min(0.97, max(nx + nw, use_cx + min_phys_w * 0.5))
+                    nw = min(0.94, min(1.0 - nx, nx2 - nx))
             nt["x_percent"] = round(nx, 3)
             nt["y_percent"] = round(ny, 3)
             nt["width_percent"] = round(nw, 3)
             nt["height_percent"] = round(min(1.0 - ny, nh), 3)
         padded.append(nt)
 
-    # 3. Extend subtle intro/tail boundaries when first/last subtitle lies right at edge
+    # 3. Extend subtle intro/tail boundaries only when dialogue overlaps edge
     if padded[0]["start_sec"] > 0.0 and padded[0]["start_sec"] <= 1.2:
-        padded[0]["start_sec"] = 0.0
+        if not valid_segs or _has_speech_in(0.0, float(padded[0]["start_sec"])):
+            padded[0]["start_sec"] = 0.0
     if dur - padded[-1]["end_sec"] <= 1.5 and padded[-1]["end_sec"] < dur:
-        padded[-1]["end_sec"] = round(dur, 2)
+        if not valid_segs or _has_speech_in(float(padded[-1]["end_sec"]), dur):
+            padded[-1]["end_sec"] = round(dur, 2)
 
-    # 4. Bridge white-on-white / bright-tape blind gaps (< 3.5s) using slim 1-line anchor band
+    # 4. Bridge white-on-white / bright-tape blind gaps (< 3.5s) ONLY during active dialogue windows (never mask silent pauses!)
     bridged: List[Dict[str, Any]] = []
     for idx, cur in enumerate(padded):
         if bridged:
             prev = bridged[-1]
             gap = float(cur["start_sec"]) - float(prev["end_sec"])
-            if 0.0 < gap < 3.5:
+            if 0.0 < gap < 3.5 and _has_speech_in(float(prev["end_sec"]), float(cur["start_sec"])):
                 px1 = float(prev["x_percent"])
                 px2 = px1 + float(prev["width_percent"])
                 cx1 = float(cur["x_percent"])
                 cx2 = cx1 + float(cur["width_percent"])
-                bx1 = round(max(0.05, min(anc_x1, px1 if int(prev.get("line_count") or 1) == 1 else anc_x1, cx1 if int(cur.get("line_count") or 1) == 1 else anc_x1)), 3)
-                bx2 = round(min(0.95, max(anc_x2, px2 if int(prev.get("line_count") or 1) == 1 else anc_x2, cx2 if int(cur.get("line_count") or 1) == 1 else anc_x2)), 3)
-                bw = round(max(anc_w, min(0.86, bx2 - bx1)), 3)
+                bx1 = round(max(0.04, min(anc_x1, px1 if int(prev.get("line_count") or 1) == 1 else anc_x1, cx1 if int(cur.get("line_count") or 1) == 1 else anc_x1)), 3)
+                bx2 = round(min(0.96, max(anc_x2, px2 if int(prev.get("line_count") or 1) == 1 else anc_x2, cx2 if int(cur.get("line_count") or 1) == 1 else anc_x2)), 3)
+                bw = round(max(anc_w, min(0.88, bx2 - bx1)), 3)
                 bridged.append({
                     "start_sec": round(float(prev["end_sec"]), 2),
                     "end_sec": round(float(cur["start_sec"]), 2),
@@ -1055,6 +1147,62 @@ def _stabilize_hybrid_anchor_tracks(
                     "anchor_bridged": True,
                 })
         bridged.append(cur)
+
+    # 4B. Dialogue-segment insurance: if video has continuous CJK subtitles and an active dialogue segment was missed by OCR,
+    # synthesize a slim segment-timed cover box from anc_y/anc_h + transcript length so zero sentences go uncovered!
+    if valid_segs and is_continuous_sub:
+        segs_with_cjk = sum(1 for _s, _e, _n, cn in valid_segs if cn >= 1)
+        tracks_with_cjk = sum(
+            1 for t in ordered
+            if any("\u4e00" <= ch <= "\u9fff" for ch in str(t.get("sample_text") or ""))
+        )
+        continuous_cjk = (segs_with_cjk >= max(2, len(valid_segs) // 3)) or (tracks_with_cjk >= max(3, len(ordered) // 2))
+        if continuous_cjk:
+            insured_additions: List[Dict[str, Any]] = []
+            for ss, ee, n_ch, cjk_ch in valid_segs:
+                if (ee - ss) < 0.35 or (cjk_ch == 0 and n_ch > 0):
+                    continue
+                covered_time = sum(
+                    max(0.0, min(ee, float(b["end_sec"])) - max(ss, float(b["start_sec"])))
+                    for b in bridged
+                )
+                if covered_time >= (ee - ss) * 0.65:
+                    continue
+                # Find uncovered sub-intervals >= 0.35s inside [ss, ee]
+                overlapping = sorted(
+                    (max(ss, float(b["start_sec"])), min(ee, float(b["end_sec"])))
+                    for b in bridged
+                    if float(b["end_sec"]) > ss and float(b["start_sec"]) < ee
+                )
+                cursor = ss
+                missing_spans: List[Tuple[float, float]] = []
+                for os_t, oe_t in overlapping:
+                    if os_t > cursor + 0.35:
+                        missing_spans.append((cursor, os_t))
+                    cursor = max(cursor, oe_t)
+                if ee > cursor + 0.35:
+                    missing_spans.append((cursor, ee))
+                if missing_spans:
+                    ins_w = max(anc_w, min(0.88, max(0.32, n_ch * eff_char_w + 0.058))) if n_ch >= 2 else anc_w
+                    ins_x1 = round(max(0.04, min(0.96 - ins_w, anc_cx - ins_w * 0.5)), 3)
+                    for ms_t, me_t in missing_spans:
+                        insured_additions.append({
+                            "start_sec": round(ms_t, 2),
+                            "end_sec": round(me_t, 2),
+                            "x_percent": ins_x1,
+                            "y_percent": round(anc_y, 3),
+                            "width_percent": round(ins_w, 3),
+                            "height_percent": round(anc_h, 3),
+                            "region": "bottom_sub",
+                            "line_count": 1,
+                            "sample_text": str((anchor_box or {}).get("sample_text") or "")[:40],
+                            "confidence": 0.72,
+                            "segment_insured": True,
+                        })
+            if insured_additions:
+                bridged.extend(insured_additions)
+                bridged.sort(key=lambda t: (float(t.get("start_sec") or 0.0), float(t.get("end_sec") or 0.0)))
+                bridged = _merge_adjacent_dynamic_tracks(bridged)
 
     # 5. Smooth adjacent 1-line bands with similar Y & moderate width delta so frosted box glides cleanly without micro-jitter
     smoothed: List[Dict[str, Any]] = [dict(bridged[0])]
@@ -1106,7 +1254,8 @@ def _track_dynamic_subtitles(
     prev_sig = None
     prev_det: Optional[Dict[str, Any]] = None
     tracks: List[Dict[str, Any]] = []
-    missed_windows: List[Tuple[float, float, float]] = []
+    missed_windows: List[Tuple[Tuple[float, ...], float, float]] = []
+    dur_safe = max(0.5, float(duration_sec or 1.0))
     for mid_t, ws, we in probes:
         rgb = frames_map.get(mid_t)
         if rgb is None:
@@ -1118,14 +1267,14 @@ def _track_dynamic_subtitles(
             continue
         strip_rgb = rgb[py0:py1, :]
 
-        # Fast pixel-diff skip when subtitle strip has not changed between adjacent probes
+        # Fast pixel-diff skip ONLY within consecutive windows < 1.8s (avoid reusing stale short boxes across long segments)
         det: Optional[Dict[str, Any]] = None
         cur_sig = None
         try:
             import cv2
             import numpy as np
             cur_sig = cv2.resize(cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2GRAY), (96, 40), interpolation=cv2.INTER_AREA)
-            if prev_sig is not None and float(np.mean(cv2.absdiff(prev_sig, cur_sig))) < 2.6:
+            if prev_sig is not None and (we - ws) <= 3.0 and float(np.mean(cv2.absdiff(prev_sig, cur_sig))) < 2.2:
                 det = dict(prev_det) if prev_det is not None else None
             else:
                 det = _detect_sub_in_strip_numpy(
@@ -1147,24 +1296,32 @@ def _track_dynamic_subtitles(
                 **det,
             })
         elif (we - ws) >= 0.55:
-            alt_t = round(max(0.05, min(max(0.5, float(duration_sec or 1.0)) - 0.05, ws + (we - ws) * 0.25)), 3)
-            missed_windows.append((alt_t, ws, we))
-
-    # Rescue missed fade/transition windows using a single batched backup frame pass
-    if missed_windows:
-        alt_frames = _read_frames_at_timestamps(video_path, [m[0] for m in missed_windows])
-        for alt_t, ws, we in missed_windows:
-            rgb = alt_frames.get(alt_t)
-            if rgb is None:
-                continue
-            fh, _fw = rgb.shape[:2]
-            py0 = max(0, int(fh * strip_y0))
-            py1 = min(fh, int(fh * strip_y1))
-            if py1 - py0 < 16:
-                continue
-            det_alt = _detect_sub_in_strip_numpy(
-                rgb[py0:py1, :], strip_y0, strip_y1, use_easyocr=use_easyocr, anchor_box=anchor_box
+            alt_ts = (
+                round(max(0.05, min(dur_safe - 0.05, ws + (we - ws) * 0.28)), 3),
+                round(max(0.05, min(dur_safe - 0.05, ws + (we - ws) * 0.72)), 3),
             )
+            missed_windows.append((alt_ts, ws, we))
+
+    # Rescue missed fade/transition windows using batched 30% & 72% probe points
+    if missed_windows:
+        all_alt_ts = [t for alt_ts, _, _ in missed_windows for t in alt_ts]
+        alt_frames = _read_frames_at_timestamps(video_path, all_alt_ts)
+        for alt_ts, ws, we in missed_windows:
+            det_alt: Optional[Dict[str, Any]] = None
+            for alt_t in alt_ts:
+                rgb = alt_frames.get(alt_t)
+                if rgb is None:
+                    continue
+                fh, _fw = rgb.shape[:2]
+                py0 = max(0, int(fh * strip_y0))
+                py1 = min(fh, int(fh * strip_y1))
+                if py1 - py0 < 16:
+                    continue
+                det_alt = _detect_sub_in_strip_numpy(
+                    rgb[py0:py1, :], strip_y0, strip_y1, use_easyocr=use_easyocr, anchor_box=anchor_box
+                )
+                if det_alt is not None:
+                    break
             if det_alt is not None:
                 tracks.append({
                     "start_sec": round(ws, 2),
@@ -1172,11 +1329,14 @@ def _track_dynamic_subtitles(
                     **det_alt,
                 })
     raw_merged = _merge_adjacent_dynamic_tracks(tracks)
+    char_w = _estimate_char_width_pct(tracks)
     return _stabilize_hybrid_anchor_tracks(
         raw_merged,
         duration_sec=duration_sec,
         max_sub_height=max_sub_height_percent,
         anchor_box=anchor_box,
+        segments=segments,
+        char_width_pct=char_w,
     )
 
 
@@ -1426,6 +1586,8 @@ def detect_subtitle_band(
         str(discovery.get("source") or "easyocr"),
         preserve_tight_width=(tmode == "dynamic_sub_only"),
     )
+    out["anchor_box"] = dict(anchor_box)
+    out["tracked_with_segments"] = bool(segments and dynamic_tracks)
     out["dynamic_mask_tracks"] = dynamic_tracks
     out["ignored_watermarks_count"] = ignored_wm
     out["tracking_mode"] = tmode
@@ -1437,6 +1599,98 @@ def detect_subtitle_band(
         summary_boxes=list(out.get("mask_boxes") or summary_boxes),
         ffmpeg_exe=ffmpeg_exe,
         fallback_frames=frames,
+    )
+    return out
+
+
+def retrack_dynamic_subtitles_with_segments(
+    video_path: str,
+    work_dir: str,
+    prior_band: Dict[str, Any],
+    *,
+    duration_sec: float = 0.0,
+    segments: Optional[List[Dict[str, Any]]] = None,
+    use_easyocr: bool = True,
+    ffmpeg_exe: str = "",
+    max_sub_height_percent: float = 0.09,
+) -> Optional[Dict[str, Any]]:
+    """Refine dynamic subtitle tracks 1:1 against transcribed speech segments using prior Phase-1 anchor (no extra Gemini OCR)."""
+    if not video_path or not os.path.exists(video_path) or not isinstance(prior_band, dict):
+        return None
+    if not prior_band.get("detected") or not segments:
+        return None
+    prior_boxes = list(prior_band.get("mask_boxes") or [])
+    anchor_box = prior_band.get("anchor_box") or (prior_boxes[0] if prior_boxes else None)
+    if not isinstance(anchor_box, dict):
+        return None
+
+    dur_val = float(duration_sec or 0.0) or 4.0
+    tracks = _track_dynamic_subtitles(
+        video_path,
+        duration_sec=dur_val,
+        anchor_box=anchor_box,
+        segments=segments,
+        use_easyocr=use_easyocr,
+        max_sub_height_percent=max_sub_height_percent,
+    )
+    if not tracks:
+        return None
+
+    max_h = max(0.055, min(0.22, float(max_sub_height_percent or 0.09)))
+    min_h = 0.032
+    clean_tracks: List[Dict[str, Any]] = []
+    for box_in in tracks:
+        nb = dict(box_in)
+        by = float(nb.get("y_percent") or 0.0)
+        bh = float(nb.get("height_percent") or min_h)
+        line_cnt = int(nb.get("line_count") or 1)
+        eff_cap = max_h if line_cnt <= 1 else 0.28
+        y_bot = min(0.99, by + bh)
+        if bh > eff_cap:
+            trim_bot = max(by + eff_cap, y_bot - 0.012) if y_bot > 0.91 else y_bot
+            bh = eff_cap
+            by = max(0.0, trim_bot - bh)
+        elif bh < min_h:
+            bh = min(min_h, 1.0 - by)
+        nb["y_percent"] = round(by, 3)
+        nb["height_percent"] = round(bh, 3)
+        clean_tracks.append(nb)
+
+    rep_tracks = [t for t in clean_tracks if int(t.get("line_count") or 1) <= 1] or clean_tracks
+    rep_x1 = _percentile_sorted([float(t["x_percent"]) for t in rep_tracks], 0.20)
+    rep_x2 = _percentile_sorted([float(t["x_percent"]) + float(t["width_percent"]) for t in rep_tracks], 0.80)
+    rep_y1 = _percentile_sorted([float(t["y_percent"]) for t in rep_tracks], 0.50)
+    rep_h_raw = _percentile_sorted([float(t["height_percent"]) for t in rep_tracks], 0.55)
+    rep_lc = 1 if any(int(t.get("line_count") or 1) <= 1 for t in clean_tracks) else max(int(t.get("line_count") or 1) for t in clean_tracks)
+    eh = min(max_h if rep_lc <= 1 else 0.16, max(min_h, rep_h_raw))
+    summary_boxes = [{
+        "x_percent": round(max(0.02, rep_x1), 3),
+        "y_percent": round(max(0.0, min(1.0 - eh, rep_y1)), 3),
+        "width_percent": round(min(1.0 - max(0.02, rep_x1), max(0.18, rep_x2 - rep_x1)), 3),
+        "height_percent": round(min(1.0 - max(0.0, min(1.0 - eh, rep_y1)), eh), 3),
+        "region": "bottom_sub",
+        "line_count": rep_lc,
+        "sample_text": clean_tracks[0].get("sample_text") or anchor_box.get("sample_text") or "",
+        "confidence": round(max(float(t.get("confidence") or 0.8) for t in clean_tracks), 2),
+    }]
+
+    out = _summarize_boxes_result(
+        summary_boxes,
+        str(prior_band.get("source") or "easyocr"),
+        preserve_tight_width=True,
+    )
+    out["anchor_box"] = dict(anchor_box)
+    out["tracked_with_segments"] = True
+    out["dynamic_mask_tracks"] = clean_tracks
+    out["ignored_watermarks_count"] = int(prior_band.get("ignored_watermarks_count") or 0)
+    out["tracking_mode"] = "dynamic_sub_only"
+    out["ocr_sample_frames"] = _extract_ocr_sample_frames(
+        video_path,
+        work_dir,
+        duration_sec=dur_val,
+        dynamic_tracks=clean_tracks,
+        summary_boxes=list(out.get("mask_boxes") or summary_boxes),
+        ffmpeg_exe=ffmpeg_exe or "ffmpeg",
     )
     return out
 
@@ -1605,13 +1859,37 @@ def _read_qa_sample_frames(
         if isinstance(s, dict) and int(s.get("end_ms") or 0) > int(s.get("start_ms") or 0)
     ]
     if valid_segs:
-        step = max(1, math.ceil(len(valid_segs) / float(max_samples)))
+        # Prioritize up to 2 longest original_text lines (to catch horizontal side leaks) + even temporal coverage
+        by_len = sorted(
+            valid_segs,
+            key=lambda sg: len("".join(str(sg.get("original_text") or sg.get("zh_text") or "").split())),
+            reverse=True,
+        )
+        priority_ts: List[float] = []
+        for sg in by_len[:2]:
+            orig = "".join(str(sg.get("original_text") or sg.get("zh_text") or "").split())
+            if len(orig) >= 8:
+                mt = (int(sg["start_ms"]) + int(sg["end_ms"])) / 2000.0
+                if dur > 0.5:
+                    mt = max(0.15, min(dur - 0.15, mt))
+                rt = round(mt, 2)
+                if not any(abs(rt - pt) < 2.0 for pt in priority_ts):
+                    priority_ts.append(rt)
+
+        grid_budget = max(1, max_samples - len(priority_ts))
+        step = max(1, math.ceil(len(valid_segs) / float(grid_budget)))
         for idx in range(0, len(valid_segs), step):
             seg = valid_segs[idx]
             mid_t = (int(seg["start_ms"]) + int(seg["end_ms"])) / 2000.0
             if dur > 0.5:
                 mid_t = max(0.15, min(dur - 0.15, mid_t))
-            ts_list.append(round(mid_t, 2))
+            rt = round(mid_t, 2)
+            if not any(abs(rt - pt) < 0.8 for pt in ts_list):
+                ts_list.append(rt)
+        for pt in priority_ts:
+            if len(ts_list) < max_samples and not any(abs(pt - xt) < 0.8 for xt in ts_list):
+                ts_list.append(pt)
+        ts_list.sort()
     if not ts_list and dur > 1.0:
         for frac in (0.18, 0.42, 0.65, 0.84):
             ts_list.append(round(max(0.15, min(dur - 0.15, dur * frac)), 2))
@@ -2110,7 +2388,8 @@ def qa_verify_and_refine_subtitle_mask(
         )
         or len(cand_tracks) >= 2
     )
-    samples = _read_qa_sample_frames(source_video, duration_sec, segments=segments, max_samples=4)
+    qa_max_samples = 8 if (float(duration_sec or 0.0) >= 120.0 or len(segments or []) >= 40) else 4
+    samples = _read_qa_sample_frames(source_video, duration_sec, segments=segments, max_samples=qa_max_samples)
     if not samples:
         return {
             "passed": True,

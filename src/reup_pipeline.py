@@ -3771,8 +3771,8 @@ def compute_effective_subtitle_layout(
     return {"subtitle_y_percent": round(eff_y, 3), "margin_l": 60, "margin_r": 60, "mode": "below_video"}
 
 
-def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, out_path: str) -> str:
-    """Create a soft-edge feathered grayscale alpha mask PNG for `alphamerge`."""
+def _build_feathered_alpha_mask_image(width: int, height: int, feather_px: int):
+    """Build a soft-edge feathered grayscale Pillow `L` mask image with opaque center."""
     from PIL import Image, ImageDraw, ImageFilter
 
     w = max(32, int(width))
@@ -3790,10 +3790,142 @@ def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, o
     rad = max(6, min(pad_x + 2, max(5, pad_y * 2), 14))
     draw.rounded_rectangle([pad_x, pad_y, max(pad_x + 4, w - pad_x - 1), max(pad_y + 4, h - pad_y - 1)], radius=rad, fill=255)
     blur_r = max(2.8, min(float(max(pad_x, pad_y * 2)) * 0.50, 6.5))
-    mask = mask.filter(ImageFilter.GaussianBlur(radius=blur_r))
+    return mask.filter(ImageFilter.GaussianBlur(radius=blur_r))
+
+
+def _create_feathered_alpha_mask_png(width: int, height: int, feather_px: int, out_path: str) -> str:
+    """Create a soft-edge feathered grayscale alpha mask PNG for `alphamerge`."""
+    mask = _build_feathered_alpha_mask_image(width, height, feather_px)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     mask.save(out_path, format="PNG")
     return out_path
+
+
+def _build_timeline_alpha_matte_band(
+    band_rects: List[Tuple[int, int, int, int, float, float]],
+    *,
+    out_w: int,
+    out_h: int,
+    feather_px: int,
+    target_dur: float,
+    mask_dir: str,
+    band_id: int = 0,
+) -> Tuple[int, int, int, int, str]:
+    """Compress N timed mask boxes into ONE tight spatial bounding strip + quantized PNGs + ffconcat schedule.
+
+    Reduces N per-frame `split`/`alphamerge`/`overlay` chains down to O(1) while preserving exact per-second geometry.
+    """
+    import hashlib
+    import numpy as np
+    from PIL import Image
+
+    ux1 = max(0, min(r[0] for r in band_rects) & ~1)
+    uy1 = max(0, min(r[1] for r in band_rects) & ~1)
+    ux2 = min(out_w, (max(r[0] + r[2] for r in band_rects) + 1) & ~1)
+    uy2 = min(out_h, (max(r[1] + r[3] for r in band_rects) + 1) & ~1)
+    uw = max(32, (ux2 - ux1) & ~1)
+    uh = max(32, (uy2 - uy1) & ~1)
+    if ux1 + uw > out_w:
+        ux1 = max(0, (out_w - uw) & ~1)
+    if uy1 + uh > out_h:
+        uy1 = max(0, (out_h - uh) & ~1)
+
+    matte_subdir = os.path.join(os.path.abspath(mask_dir), f"timeline_matte_b{band_id}")
+    os.makedirs(matte_subdir, exist_ok=True)
+    for stale in os.listdir(matte_subdir):
+        if stale.endswith(".ffconcat") or stale.startswith("matte_"):
+            try:
+                os.remove(os.path.join(matte_subdir, stale))
+            except OSError:
+                pass
+
+    blank_name = f"matte_blank_{uw}x{uh}.png"
+    blank_path = os.path.join(matte_subdir, blank_name)
+    Image.new("L", (uw, uh), 0).save(blank_path, format="PNG")
+
+    max_end = max([float(r[5]) for r in band_rects] + [float(target_dur or 10.0) + 1.0])
+    total_dur = max(2.0, float(target_dur or max_end))
+    raw_pts = {0.0, total_dur}
+    for _x, _y, _w, _h, st, en in band_rects:
+        s_cl = max(0.0, min(total_dur, float(st)))
+        e_cl = max(0.0, min(total_dur, float(en)))
+        if e_cl > s_cl + 0.02:
+            raw_pts.add(round(s_cl, 3))
+            raw_pts.add(round(e_cl, 3))
+    pts = sorted(raw_pts)
+    clean_pts: List[float] = [pts[0]]
+    for pt in pts[1:]:
+        if pt - clean_pts[-1] >= 0.025:
+            clean_pts.append(pt)
+    if clean_pts[-1] < total_dur:
+        clean_pts[-1] = round(total_dur, 3)
+
+    patch_cache: Dict[Tuple[int, int], np.ndarray] = {}
+    combo_file_cache: Dict[Tuple[Any, ...], str] = {}
+
+    def _q2(val: int) -> int:
+        return int((val // 2) * 2)
+
+    entries: List[Tuple[str, float]] = []
+    for k in range(len(clean_pts) - 1):
+        t0, t1 = clean_pts[k], clean_pts[k + 1]
+        span = t1 - t0
+        if span < 0.02:
+            continue
+        mid = (t0 + t1) * 0.5
+        active = [r for r in band_rects if float(r[4]) <= mid <= float(r[5])]
+        if not active:
+            fname = blank_name
+        else:
+            rel_list = []
+            for ex1, ey1, ew, eh, _st, _en in active:
+                rx = max(0, min(uw - 32, _q2(ex1 - ux1)))
+                ry = max(0, min(uh - 32, _q2(ey1 - uy1)))
+                rw = max(32, min(uw - rx, _q2(ew) or ew))
+                rh = max(32, min(uh - ry, _q2(eh) or eh))
+                rel_list.append((rx, ry, rw, rh))
+            key = tuple(sorted(set(rel_list)))
+            fname = combo_file_cache.get(key)
+            if not fname:
+                digest = hashlib.md5(f"{uw}x{uh}:{feather_px}:{key}".encode("utf-8")).hexdigest()[:12]
+                fname = f"matte_{uw}x{uh}_{digest}.png"
+                canvas_arr = np.zeros((uh, uw), dtype=np.uint8)
+                for rx, ry, rw, rh in key:
+                    p_arr = patch_cache.get((rw, rh))
+                    if p_arr is None:
+                        p_arr = np.array(_build_feathered_alpha_mask_image(rw, rh, feather_px), dtype=np.uint8)
+                        patch_cache[(rw, rh)] = p_arr
+                    h_fit = min(rh, uh - ry)
+                    w_fit = min(rw, uw - rx)
+                    if h_fit > 0 and w_fit > 0:
+                        np.maximum(
+                            canvas_arr[ry:ry + h_fit, rx:rx + w_fit],
+                            p_arr[:h_fit, :w_fit],
+                            out=canvas_arr[ry:ry + h_fit, rx:rx + w_fit],
+                        )
+                Image.fromarray(canvas_arr, mode="L").save(os.path.join(matte_subdir, fname), format="PNG")
+                combo_file_cache[key] = fname
+        if entries and entries[-1][0] == fname:
+            entries[-1] = (fname, entries[-1][1] + span)
+        else:
+            entries.append((fname, span))
+
+    if not entries:
+        entries.append((blank_name, total_dur))
+
+    # Extend tail safely past encoding target_dur + repeat last file per FFmpeg ffconcat specification
+    entries.append((blank_name, 120.0))
+    ffconcat_lines = ["ffconcat version 1.0"]
+    for fn, dur_s in entries:
+        ffconcat_lines.append(f"file {fn}")
+        ffconcat_lines.append(f"duration {max(0.03, dur_s):.3f}")
+    ffconcat_lines.append(f"file {entries[-1][0]}")
+
+    ffconcat_path = os.path.join(matte_subdir, f"mask_timeline_b{band_id}.ffconcat")
+    with open(ffconcat_path, "w", encoding="utf-8") as cf:
+        cf.write("\n".join(ffconcat_lines) + "\n")
+
+    return ux1, uy1, uw, uh, ffconcat_path
 
 
 def scale_timeline_for_video_speed(
@@ -4012,36 +4144,21 @@ def render_reup_video(
                 out_lbl = f"[masked_v_{idx_b}]"
                 filters.append(f"{cur}drawbox=x={band_x}:y={band_y}:w={band_w}:h={band_h}:color=black@{op:.2f}:t=fill{en_part}{out_lbl}")
                 cur = out_lbl
-        elif cover_mode in ("frosted_white", "feathered_blur"):
-            n_boxes = len(raw_boxes)
+        elif cover_mode in ("frosted_white", "feathered_blur", "blur_band"):
             blur_strength = max(4, min(int(mask_blur_strength or 18), 35))
-            feather_px = max(6, min(int(mask_feather_px or 16), 96))
+            feather_px = 4 if cover_mode == "blur_band" else max(6, min(int(mask_feather_px or 16), 96))
             sigma = max(12.0, min(32.0, blur_strength * (0.95 if cover_mode == "frosted_white" else 0.80)))
-            low_h = max(240, int(round(out_h / 6)))
-
-            filters.append(f"{cur}split=2[cur_unblurred][cur_for_blur]")
-            blur_out_lbl = "[fb_0]" if n_boxes == 1 else "[full_blur_src]"
-            blur_chain = f"[cur_for_blur]scale=180:{low_h},gblur=sigma={sigma:.1f},scale={out_w}:{out_h}:flags=bicubic"
-            if cover_mode == "frosted_white":
-                frost_op = max(0.10, min(float(mask_frost_opacity or 0.22), 0.70))
-                keep = max(0.20, 1.0 - frost_op)
-                add_w = min(230.0, 255.0 * frost_op)
-                sat_keep = max(0.25, 1.0 - frost_op * 1.1)
-                blur_chain += (
-                    f",eq=saturation={sat_keep:.2f}:contrast=0.90,"
-                    f"format=rgb24,lutrgb=r='val*{keep:.3f}+{add_w:.1f}':g='val*{keep:.3f}+{add_w:.1f}':b='val*{keep:.3f}+{add_w:.1f}'"
-                )
-            filters.append(f"{blur_chain}{blur_out_lbl}")
-            if n_boxes > 1:
-                fb_outs = "".join(f"[fb_{i}]" for i in range(n_boxes))
-                filters.append(f"[full_blur_src]split={n_boxes}{fb_outs}")
+            frost_op = max(0.10, min(float(mask_frost_opacity or 0.22), 0.70))
+            keep = max(0.20, 1.0 - frost_op)
+            add_w = min(230.0, 255.0 * frost_op)
+            sat_keep = max(0.25, 1.0 - frost_op * 1.1)
 
             mask_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
             os.makedirs(mask_dir, exist_ok=True)
-            resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], int, int, int, int]] = []
-            size_counts: Dict[Tuple[int, int], int] = {}
-            exp_x_pad = max(4, min(int(round(feather_px * 0.40)), 8))
-            exp_y_pad = max(3, min(int(round(feather_px * 0.30)), 6))
+            exp_x_pad = 0 if cover_mode == "blur_band" else max(4, min(int(round(feather_px * 0.40)), 8))
+            exp_y_pad = 0 if cover_mode == "blur_band" else max(3, min(int(round(feather_px * 0.30)), 6))
+
+            resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], str]] = []
             for box in raw_boxes:
                 bx, by, bw, bh = _compute_subtitle_mask_rect(
                     src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
@@ -4051,85 +4168,144 @@ def render_reup_video(
                     mask_width_percent=float(box.get("width_percent") if box.get("width_percent") is not None else 0.94),
                     mirror_video=mirror_video,
                 )
-                ex1 = max(0, bx - exp_x_pad)
-                ey1 = max(0, by - exp_y_pad)
-                ex2 = min(out_w, bx + bw + exp_x_pad)
-                ey2 = min(out_h, by + bh + exp_y_pad)
-                ew = max(32, ex2 - ex1)
-                eh = max(32, ey2 - ey1)
+                ex1 = max(0, (bx - exp_x_pad) & ~1)
+                ey1 = max(0, (by - exp_y_pad) & ~1)
+                ex2 = min(out_w, (bx + bw + exp_x_pad + 1) & ~1)
+                ey2 = min(out_h, (by + bh + exp_y_pad + 1) & ~1)
+                ew = max(32, (ex2 - ex1) & ~1)
+                eh = max(32, (ey2 - ey1) & ~1)
                 if ex1 + ew > out_w:
-                    ex1 = max(0, out_w - ew)
+                    ex1 = max(0, (out_w - ew) & ~1)
                 if ey1 + eh > out_h:
-                    ey1 = max(0, out_h - eh)
-                size_counts[(ew, eh)] = size_counts.get((ew, eh), 0) + 1
-                resolved_rects.append((ex1, ey1, ew, eh, box.get("start_sec"), box.get("end_sec"), bx, by, bw, bh))
+                    ey1 = max(0, (out_h - eh) & ~1)
+                s_v = box.get("start_sec")
+                e_v = box.get("end_sec")
+                s_f = float(s_v) if (s_v is not None and e_v is not None and float(e_v) > float(s_v)) else None
+                e_f = float(e_v) if s_f is not None else None
+                resolved_rects.append((ex1, ey1, ew, eh, s_f, e_f, str(box.get("region") or "bottom_sub").lower()))
 
-            # Attach ONE input per unique mask dimension and split if reused across boxes
-            mask_stream_pool: Dict[Tuple[int, int], List[str]] = {}
-            loop_dur = max(1.0, float(target_dur or duration_sec or 10.0) + 1.0)
-            for (ew, eh), cnt in size_counts.items():
-                mpng = os.path.join(mask_dir, f"feather_mask_{ew}x{eh}_{feather_px}.png")
-                _create_feathered_alpha_mask_png(ew, eh, feather_px, mpng)
-                extra_inputs.extend(["-loop", "1", "-framerate", "30", "-t", f"{loop_dur:.2f}", "-i", mpng])
-                raw_lbl = f"[{next_idx}:v]"
-                next_idx += 1
-                if cnt == 1:
-                    lbl = f"[fmask_{ew}x{eh}_0]"
-                    filters.append(f"{raw_lbl}format=gray{lbl}")
-                    mask_stream_pool[(ew, eh)] = [lbl]
+            # Compress N (>=2) timed subtitle tracks inside the main subtitle strip into 1 Cropped Timeline Alpha Matte
+            timed_cands = [r for r in resolved_rects if r[4] is not None and r[5] is not None and r[6] != "split_outro"]
+            timeline_band: List[Tuple[int, int, int, int, float, float]] = []
+            outlier_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], str]] = []
+            if len(timed_cands) >= 2:
+                y_centers = sorted(r[1] + r[3] * 0.5 for r in timed_cands)
+                med_yc = y_centers[len(y_centers) // 2]
+                band_set: List[Tuple[int, int, int, int, Optional[float], Optional[float], str]] = []
+                for r in resolved_rects:
+                    yc = r[1] + r[3] * 0.5
+                    if r[4] is not None and r[5] is not None and r[6] != "split_outro" and abs(yc - med_yc) <= (out_h * 0.16) and r[3] <= (out_h * 0.30):
+                        band_set.append(r)
+                    else:
+                        outlier_rects.append(r)
+                if len(band_set) >= 2:
+                    timeline_band = [(r[0], r[1], r[2], r[3], float(r[4]), float(r[5])) for r in band_set]
                 else:
-                    split_lbls = [f"[fmask_{ew}x{eh}_{k}]" for k in range(cnt)]
-                    filters.append(f"{raw_lbl}format=gray,split={cnt}{''.join(split_lbls)}")
-                    mask_stream_pool[(ew, eh)] = split_lbls
+                    outlier_rects = list(resolved_rects)
+            else:
+                outlier_rects = list(resolved_rects)
 
+            def _cropped_blur_filter(src_lbl: str, tx: int, ty: int, tw: int, th: int, out_blur_lbl: str) -> str:
+                pad_ctx = 40
+                tx = max(0, tx & ~1)
+                ty = max(0, ty & ~1)
+                tw = max(32, tw & ~1)
+                th = max(32, th & ~1)
+                px0 = max(0, (tx - pad_ctx) & ~1)
+                py0 = max(0, (ty - pad_ctx) & ~1)
+                px1 = min(out_w, (tx + tw + pad_ctx + 1) & ~1)
+                py1 = min(out_h, (ty + th + pad_ctx + 1) & ~1)
+                pw = max(32, (px1 - px0) & ~1)
+                ph = max(32, (py1 - py0) & ~1)
+                dw = max(96, (pw // 4) & ~1)
+                dh = max(72, (ph // 4) & ~1)
+                loc_sigma = min(sigma, max(2.0, min(dw, dh) * 0.18))
+                cx_off = max(0, min(pw - tw, (tx - px0) & ~1))
+                cy_off = max(0, min(ph - th, (ty - py0) & ~1))
+                if cover_mode == "blur_band":
+                    return (
+                        f"{src_lbl}crop={pw}:{ph}:{px0}:{py0},scale={dw}:{dh},boxblur=3:2,"
+                        f"scale={pw}:{ph}:flags=bilinear,crop={tw}:{th}:{cx_off}:{cy_off},eq=brightness=-0.22,format=rgba{out_blur_lbl}"
+                    )
+                chain = (
+                    f"{src_lbl}crop={pw}:{ph}:{px0}:{py0},scale={dw}:{dh},gblur=sigma={loc_sigma:.1f},"
+                    f"scale={pw}:{ph}:flags=bicubic,crop={tw}:{th}:{cx_off}:{cy_off}"
+                )
+                if cover_mode == "frosted_white":
+                    chain += (
+                        f",eq=saturation={sat_keep:.2f}:contrast=0.90,"
+                        f"format=rgb24,lutrgb=r='val*{keep:.3f}+{add_w:.1f}':g='val*{keep:.3f}+{add_w:.1f}':b='val*{keep:.3f}+{add_w:.1f}'"
+                    )
+                return f"{chain},format=rgba{out_blur_lbl}"
+
+            n_blur_consumers = (1 if timeline_band else 0) + len(outlier_rects)
+            split_targets = ["[cur_unblurred]"] + [f"[blur_src_{k}]" for k in range(n_blur_consumers)]
+            filters.append(f"{cur}split={len(split_targets)}{''.join(split_targets)}")
             cur = "[cur_unblurred]"
-            for idx_b, (ex1, ey1, ew, eh, s_t, e_t, _bx, _by, _bw, _bh) in enumerate(resolved_rects):
-                en_ov = (
-                    f":enable='between(t,{float(s_t):.2f},{float(e_t):.2f})'"
-                    if (s_t is not None and e_t is not None and float(e_t) > float(s_t))
-                    else ""
+            blur_src_idx = 0
+            loop_dur = max(2.0, float(target_dur or duration_sec or 10.0) + 2.0)
+
+            if timeline_band:
+                ux, uy, uw, uh, ffconcat_path = _build_timeline_alpha_matte_band(
+                    timeline_band,
+                    out_w=out_w,
+                    out_h=out_h,
+                    feather_px=feather_px,
+                    target_dur=loop_dur,
+                    mask_dir=mask_dir,
+                    band_id=0,
                 )
-                f_lbl = f"[fblur_{idx_b}]"
-                p_lbl = f"[fpatch_{idx_b}]"
-                out_lbl = f"[masked_v_{idx_b}]"
-                mask_in = mask_stream_pool[(ew, eh)].pop(0)
-                filters.append(f"[fb_{idx_b}]crop={ew}:{eh}:{ex1}:{ey1},format=rgba{f_lbl}")
-                filters.append(f"{f_lbl}{mask_in}alphamerge{p_lbl}")
-                filters.append(f"{cur}{p_lbl}overlay={ex1}:{ey1}:shortest=0{en_ov}{out_lbl}")
-                cur = out_lbl
-        else:
-            # Build ONE downscaled blurred canvas and split for all temporal/static blur boxes (fast & low RAM)
-            n_boxes = len(raw_boxes)
-            filters.append(f"{cur}split=2[cur_unblurred][cur_for_blur]")
-            blur_out_lbl = "[fb_0]" if n_boxes == 1 else "[full_blur_src]"
-            filters.append(
-                f"[cur_for_blur]scale=270:480,boxblur=3:2,scale={out_w}:{out_h}:flags=bilinear,eq=brightness=-0.22{blur_out_lbl}"
-            )
-            if n_boxes > 1:
-                fb_outs = "".join(f"[fb_{i}]" for i in range(n_boxes))
-                filters.append(f"[full_blur_src]split={n_boxes}{fb_outs}")
-            cur = "[cur_unblurred]"
-            for idx_b, box in enumerate(raw_boxes):
-                band_x, band_y, band_w, band_h = _compute_subtitle_mask_rect(
-                    src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
-                    float(box.get("y_percent") or mask_y_percent),
-                    float(box.get("height_percent") or mask_height_percent),
-                    mask_x_percent=float(box.get("x_percent") if box.get("x_percent") is not None else 0.03),
-                    mask_width_percent=float(box.get("width_percent") if box.get("width_percent") is not None else 0.94),
-                    mirror_video=mirror_video,
-                )
-                s_t = box.get("start_sec")
-                e_t = box.get("end_sec")
-                en_ov = (
-                    f":enable='between(t,{float(s_t):.2f},{float(e_t):.2f})'"
-                    if (s_t is not None and e_t is not None and float(e_t) > float(s_t))
-                    else ""
-                )
-                b_lbl = f"[blur_band_{idx_b}]"
-                out_lbl = f"[masked_v_{idx_b}]"
-                filters.append(f"[fb_{idx_b}]crop={band_w}:{band_h}:{band_x}:{band_y}{b_lbl}")
-                filters.append(f"{cur}{b_lbl}overlay={band_x}:{band_y}{en_ov}{out_lbl}")
-                cur = out_lbl
+                b_src = f"[blur_src_{blur_src_idx}]"
+                blur_src_idx += 1
+                filters.append(_cropped_blur_filter(b_src, ux, uy, uw, uh, "[tblur_0]"))
+                extra_inputs.extend(["-f", "concat", "-safe", "0", "-i", ffconcat_path])
+                tmatte_in = f"[{next_idx}:v]"
+                next_idx += 1
+                filters.append(f"{tmatte_in}fps=30,format=gray[tmatte_0]")
+                filters.append("[tblur_0][tmatte_0]alphamerge[tpatch_0]")
+                filters.append(f"{cur}[tpatch_0]overlay={ux}:{uy}:shortest=0:eof_action=pass[masked_t0]")
+                cur = "[masked_t0]"
+
+            if outlier_rects:
+                size_counts: Dict[Tuple[int, int], int] = {}
+                for r in outlier_rects:
+                    size_counts[(r[2], r[3])] = size_counts.get((r[2], r[3]), 0) + 1
+                mask_stream_pool: Dict[Tuple[int, int], List[str]] = {}
+                if cover_mode != "blur_band":
+                    for (ew, eh), cnt in size_counts.items():
+                        mpng = os.path.join(mask_dir, f"feather_mask_{ew}x{eh}_{feather_px}.png")
+                        _create_feathered_alpha_mask_png(ew, eh, feather_px, mpng)
+                        extra_inputs.extend(["-loop", "1", "-framerate", "30", "-t", f"{loop_dur:.2f}", "-i", mpng])
+                        raw_lbl = f"[{next_idx}:v]"
+                        next_idx += 1
+                        if cnt == 1:
+                            lbl = f"[fmask_{ew}x{eh}_0]"
+                            filters.append(f"{raw_lbl}format=gray{lbl}")
+                            mask_stream_pool[(ew, eh)] = [lbl]
+                        else:
+                            split_lbls = [f"[fmask_{ew}x{eh}_{k}]" for k in range(cnt)]
+                            filters.append(f"{raw_lbl}format=gray,split={cnt}{''.join(split_lbls)}")
+                            mask_stream_pool[(ew, eh)] = split_lbls
+
+                for idx_b, (ex1, ey1, ew, eh, s_t, e_t, _reg) in enumerate(outlier_rects):
+                    en_ov = (
+                        f":enable='between(t,{float(s_t):.2f},{float(e_t):.2f})'"
+                        if (s_t is not None and e_t is not None and float(e_t) > float(s_t))
+                        else ""
+                    )
+                    b_src = f"[blur_src_{blur_src_idx}]"
+                    blur_src_idx += 1
+                    f_lbl = f"[fblur_{idx_b}]"
+                    out_lbl = f"[masked_v_{idx_b}]"
+                    filters.append(_cropped_blur_filter(b_src, ex1, ey1, ew, eh, f_lbl))
+                    if cover_mode == "blur_band":
+                        filters.append(f"{cur}{f_lbl}overlay={ex1}:{ey1}{en_ov}{out_lbl}")
+                    else:
+                        p_lbl = f"[fpatch_{idx_b}]"
+                        mask_in = mask_stream_pool[(ew, eh)].pop(0)
+                        filters.append(f"{f_lbl}{mask_in}alphamerge{p_lbl}")
+                        filters.append(f"{cur}{p_lbl}overlay={ex1}:{ey1}:shortest=0{en_ov}{out_lbl}")
+                    cur = out_lbl
 
     # 4. Chuẩn bị input phụ (meme overlays + logo)
     for idx_m, m in enumerate(meme_inserts or []):
@@ -4203,13 +4379,13 @@ def render_reup_video(
 
     # target_dur & duration_sec already resolved before Section 3 above so loop inputs know stream length
     filter_str = ";".join(filters)
-    if len(filter_str) > 24000:
+    if len(filters) > 10 or len(filter_str) > 1500:
         script_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
         os.makedirs(script_dir, exist_ok=True)
         filter_script_path = os.path.join(script_dir, "ffmpeg_filter.txt")
         with open(filter_script_path, "w", encoding="utf-8") as ff_f:
             ff_f.write(filter_str)
-        fc_args = ["-/filter_complex", filter_script_path]
+        fc_args = ["-filter_complex_script", filter_script_path]
     else:
         fc_args = ["-filter_complex", filter_str]
 
