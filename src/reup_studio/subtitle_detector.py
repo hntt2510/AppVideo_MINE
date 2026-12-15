@@ -829,17 +829,21 @@ def _detect_sub_in_strip_numpy(
                     continue
                 cjk_count = sum(1 for ch in t_clean if "\u4e00" <= ch <= "\u9fff")
                 has_cjk = cjk_count > 0
-                # Reject short non-CJK product-label artifacts ('C', '1', '|') and noisy 1-CJK low-conf tokens ('Jod*岚')
+                non_ws = [ch for ch in t_clean if not ch.isspace()]
+                cjk_ratio = cjk_count / float(max(1, len(non_ws)))
+                # Reject short non-CJK product-label artifacts ('C', '1', '|') and noisy low-conf mixed-ASCII tokens (e.g. T-shirt brand prints like 'BALENCIAGA' -> '醮o ?蕙W7[园', '0A13I3赝任吧')
                 if not has_cjk and len(t_clean) <= 2:
                     continue
                 if has_cjk and c_val < 0.15 and cjk_count < 2:
                     continue
-                band_tol = 0.09 if c_val < 0.25 else 0.15
+                if has_cjk and c_val < 0.22 and cjk_ratio < 0.5:
+                    continue
+                band_tol = 0.042 if c_val < 0.25 else 0.14
                 if has_cjk and bw >= 0.08 and bw >= bh * 1.10 and abs(yc - anchor_yc) <= band_tol:
-                    pass  # Accept CRNN low/zero-conf when CRAFT localized horizontal CJK box in active subtitle band
-                elif has_cjk and c_val >= 0.15 and bw >= 0.06 and abs(yc - anchor_yc) <= 0.15:
+                    pass  # Accept CRNN low/zero-conf ONLY when CRAFT localized clean CJK tightly on the active subtitle anchor row
+                elif has_cjk and c_val >= 0.22 and bw >= 0.06 and abs(yc - anchor_yc) <= 0.14:
                     pass
-                elif c_val >= 0.30 and (not has_cjk or abs(yc - anchor_yc) <= 0.18):
+                elif c_val >= 0.32 and (not has_cjk or abs(yc - anchor_yc) <= 0.16):
                     pass
                 else:
                     continue
@@ -964,12 +968,14 @@ def _stabilize_hybrid_anchor_tracks(
     ordered = _merge_adjacent_dynamic_tracks(tracks)
     dur = max(1.0, float(duration_sec or 0.0))
     detected_span = sum(max(0.0, float(t["end_sec"]) - float(t["start_sec"])) for t in ordered)
-    is_continuous_sub = len(ordered) >= 4 and (detected_span >= 4.0 or (detected_span / dur) >= 0.30)
+    is_continuous_sub = (len(ordered) >= 4 or len(tracks) >= 4) and (detected_span >= 4.0 or (detected_span / dur) >= 0.30)
     if not is_continuous_sub:
         return ordered
 
-    # 1. Compute slim 1-line anchor stats across detected single-line hits (tight median height, not bloated max)
-    single_hits = [t for t in ordered if int(t.get("line_count") or 1) <= 1] or ordered
+    # 1. Compute slim 1-line anchor stats across reliable single-line hits (excluding conf < 0.25 noise outliers)
+    raw_single = [t for t in tracks if int(t.get("line_count") or 1) <= 1] or tracks
+    reliable_single = [t for t in raw_single if float(t.get("confidence") or 0.0) >= 0.25]
+    single_hits = reliable_single or ([t for t in ordered if int(t.get("line_count") or 1) <= 1] or ordered)
     y1s = [float(t["y_percent"]) for t in single_hits]
     hs = [float(t["height_percent"]) for t in single_hits]
     x1s = [float(t["x_percent"]) for t in single_hits]
@@ -998,7 +1004,7 @@ def _stabilize_hybrid_anchor_tracks(
         h = float(nt["height_percent"])
         conf_v = float(nt.get("confidence") or 0.0)
         if lc <= 1:
-            if abs(y - anc_y) > 0.10 and conf_v < 0.25:
+            if abs(y - anc_y) > 0.030 and conf_v < 0.28:
                 nx, ny, nw, nh = anc_x1, anc_y, anc_w, anc_h
             else:
                 nx = max(0.04, x - 0.015)
@@ -1397,21 +1403,20 @@ def detect_subtitle_band(
         summary_boxes = widened_boxes
     if dynamic_tracks:
         dynamic_tracks = [_clamp_sub_box_height(t) for t in dynamic_tracks]
-        ex1 = min(float(t["x_percent"]) for t in dynamic_tracks)
-        ey1 = min(float(t["y_percent"]) for t in dynamic_tracks)
-        ex2 = max(float(t["x_percent"]) + float(t["width_percent"]) for t in dynamic_tracks)
-        ey2 = max(float(t["y_percent"]) + float(t["height_percent"]) for t in dynamic_tracks)
-        eh = min(0.28 if tmode == "dynamic_sub_only" else max_h, max(min_h, ey2 - ey1))
-        if (ey2 - ey1) > eh:
-            trim_ey2 = max(ey1 + eh, ey2 - 0.012) if ey2 > 0.91 else ey2
-            ey1 = max(0.0, trim_ey2 - eh)
+        rep_tracks = [t for t in dynamic_tracks if int(t.get("line_count") or 1) <= 1] or dynamic_tracks
+        rep_x1 = _percentile_sorted([float(t["x_percent"]) for t in rep_tracks], 0.20)
+        rep_x2 = _percentile_sorted([float(t["x_percent"]) + float(t["width_percent"]) for t in rep_tracks], 0.80)
+        rep_y1 = _percentile_sorted([float(t["y_percent"]) for t in rep_tracks], 0.50)
+        rep_h_raw = _percentile_sorted([float(t["height_percent"]) for t in rep_tracks], 0.55)
+        rep_lc = 1 if any(int(t.get("line_count") or 1) <= 1 for t in dynamic_tracks) else max(int(t.get("line_count") or 1) for t in dynamic_tracks)
+        eh = min(max_h if rep_lc <= 1 else 0.16, max(min_h, rep_h_raw))
         summary_boxes = [{
-            "x_percent": round(ex1, 3),
-            "y_percent": round(ey1, 3),
-            "width_percent": round(min(1.0 - ex1, ex2 - ex1), 3),
-            "height_percent": round(min(1.0 - ey1, eh), 3),
+            "x_percent": round(max(0.02, rep_x1), 3),
+            "y_percent": round(max(0.0, min(1.0 - eh, rep_y1)), 3),
+            "width_percent": round(min(1.0 - max(0.02, rep_x1), max(0.18, rep_x2 - rep_x1)), 3),
+            "height_percent": round(min(1.0 - max(0.0, min(1.0 - eh, rep_y1)), eh), 3),
             "region": "bottom_sub",
-            "line_count": max(int(t.get("line_count") or 1) for t in dynamic_tracks),
+            "line_count": rep_lc,
             "sample_text": dynamic_tracks[0].get("sample_text") or anchor_box.get("sample_text") or "",
             "confidence": round(max(float(t.get("confidence") or 0.8) for t in dynamic_tracks), 2),
         }]
@@ -1874,11 +1879,24 @@ def _run_gemini_vision_qa(
     fg_bounds: Tuple[float, float, float, float, int, int],
     crop_ratio: float,
     mirror_video: bool,
+    preview_timestamps: Optional[List[float]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Ask Gemini Vision AI QA whether the preview mask cleanly covers old Chinese subs & aligns VI subs."""
-    valid_paths = [p for p in annotated_paths if p and p.is_file()][:2]
-    if not valid_paths:
+    valid_entries: List[Tuple[Path, Optional[float]]] = []
+    for idx, p in enumerate(annotated_paths):
+        if p and p.is_file():
+            ts_val = (
+                float(preview_timestamps[idx])
+                if (preview_timestamps and idx < len(preview_timestamps) and preview_timestamps[idx] is not None)
+                else None
+            )
+            valid_entries.append((p, ts_val))
+        if len(valid_entries) >= 2:
+            break
+    if not valid_entries:
         return None
+    valid_paths = [e[0] for e in valid_entries]
+    valid_ts = [e[1] for e in valid_entries]
     try:
         from google import genai
         from google.genai import types
@@ -1913,19 +1931,19 @@ def _run_gemini_vision_qa(
 
     prompt = (
         "You are a strict Visual QA inspector for a short-form Vietnamese video reup renderer.\n"
-        f"Look at the attached 9:16 preview frame(s). White/frosted blur boxes cover original Chinese subtitles ONLY IF the source video actually has Chinese spoken subtitles (has_mask={has_mask}). "
+        f"Look at the attached 9:16 preview frame(s) (indexed 0..{len(valid_paths) - 1}). White/frosted blur boxes cover original Chinese subtitles ONLY IF the source video actually has Chinese spoken subtitles (has_mask={has_mask}). "
         f"The cyan box at ~{int(sub_y_canvas_pct * 100)}% marks where the new Vietnamese subtitle will sit.\n"
         "Inspect carefully:\n"
         "1. Does the source video have ANY burned-in spoken Chinese dialogue subtitle (汉字)? "
-        "(Strictly IGNORE gameplay HUD/Ping/Gold counters `0/0`, buttons, corner logos/watermarks, and small printed product labels).\n"
+        "(Strictly IGNORE gameplay HUD/Ping/Gold counters `0/0`, buttons, corner logos/watermarks, small printed product labels, AND text/brand logos printed on clothing, T-shirts, hats, or background signs such as 'BALENCIAGA' or English apparel prints).\n"
         "   - If there are NO burned-in Chinese dialogue subtitles in the frame: set `chinese_sub_visible: false`, `exposed_sub_boxes: []`. If `has_mask=true` is needlessly blurring clean gameplay/empty floor, set `mask_wrong_position: true` and `passed: false`; if `has_mask=false`, set `passed: true` and `mask_wrong_position: false`.\n"
-        "2. If Chinese spoken subtitles ARE present, is ANY burned-in Chinese dialogue subtitle in the lower half (y >= 0.45) still visible/uncovered or peeking above/below the frosted box?\n"
+        "2. If Chinese spoken subtitles ARE present, is ANY burned-in Chinese dialogue subtitle in the lower half (y >= 0.45) still visible/uncovered or peeking above/below the frosted box? Box ONLY the uncovered Chinese subtitle line tightly (do NOT include already-frosted blur boxes or T-shirt prints above it), and specify `frame_index` (0 or 1).\n"
         "3. Does the cyan VI SUB band overlap/replace the covered subtitle (for portrait) or sit cleanly in the blurred bottom margin (for landscape)?\n"
         "Return STRICT JSON ONLY:\n"
         "{\n"
         '  "passed": true or false,\n'
         '  "chinese_sub_visible": true or false,\n'
-        '  "exposed_sub_boxes": [{"x_percent": 0.1, "y_percent": 0.72, "width_percent": 0.8, "height_percent": 0.08}],\n'
+        '  "exposed_sub_boxes": [{"frame_index": 0, "x_percent": 0.1, "y_percent": 0.72, "width_percent": 0.8, "height_percent": 0.06}],\n'
         '  "mask_wrong_position": true or false,\n'
         '  "vn_sub_aligned": true or false,\n'
         '  "reason": "short explanation"\n'
@@ -1978,6 +1996,15 @@ def _run_gemini_vision_qa(
                         crop_ratio=crop_ratio, mirror_video=mirror_video,
                     )
                     if sb and sb["y_percent"] >= 0.45 and not _is_corner_watermark(sb):
+                        f_idx_raw = rb.get("frame_index")
+                        try:
+                            f_idx = int(f_idx_raw) if f_idx_raw is not None else None
+                        except (TypeError, ValueError):
+                            f_idx = None
+                        if f_idx is not None and 0 <= f_idx < len(valid_ts) and valid_ts[f_idx] is not None:
+                            sb["ts"] = float(valid_ts[f_idx])
+                        elif len(valid_ts) == 1 and valid_ts[0] is not None:
+                            sb["ts"] = float(valid_ts[0])
                         exposed_src.append(sb)
 
             return {
@@ -2140,9 +2167,11 @@ def qa_verify_and_refine_subtitle_mask(
         )
 
         gemini_res: Optional[Dict[str, Any]] = None
-        if attempt == 0 and use_gemini and previews:
-            p0 = previews[0]
-            ann_paths = [pv["ann_path"] for pv in previews if pv.get("ann_path")][:2]
+        ann_previews = [pv for pv in previews if pv.get("ann_path")][:2]
+        if attempt == 0 and use_gemini and ann_previews:
+            p0 = ann_previews[0]
+            ann_paths = [pv["ann_path"] for pv in ann_previews]
+            ann_ts = [float(pv["ts"]) if pv.get("ts") is not None else None for pv in ann_previews]
             gemini_res = _run_gemini_vision_qa(
                 ann_paths,
                 has_mask=bool(cur_boxes or cur_tracks),
@@ -2150,9 +2179,29 @@ def qa_verify_and_refine_subtitle_mask(
                 fg_bounds=(p0["fg_x0"], p0["fg_y0"], p0["fg_w"], p0["fg_h"], p0["pw"], p0["ph"]),
                 crop_ratio=crop_ratio,
                 mirror_video=mirror_video,
+                preview_timestamps=ann_ts,
             )
 
-        gemini_exposed = list(gemini_res.get("exposed_src_boxes") or []) if gemini_res else []
+        gemini_exposed = [dict(b) for b in (gemini_res.get("exposed_src_boxes") or [])] if gemini_res else []
+        if gemini_exposed and ocr_leaks:
+            for gb in gemini_exposed:
+                if gb.get("ts") is None:
+                    gyc = float(gb.get("y_percent") or 0.0) + float(gb.get("height_percent") or 0.0) * 0.5
+                    near_ocr = [
+                        ob for ob in ocr_leaks
+                        if ob.get("ts") is not None
+                        and abs((float(ob["y_percent"]) + float(ob["height_percent"]) * 0.5) - gyc) <= 0.14
+                    ]
+                    if near_ocr:
+                        best_ob = min(
+                            near_ocr,
+                            key=lambda ob: abs((float(ob["y_percent"]) + float(ob["height_percent"]) * 0.5) - gyc),
+                        )
+                        gb["ts"] = float(best_ob["ts"])
+                        # Prefer deterministic EasyOCR vertical bounds if Gemini boxed T-shirt + mask loosely together
+                        if float(gb.get("height_percent") or 0.0) > eff_max_h * 1.20 and float(best_ob.get("height_percent") or 0.0) <= eff_max_h:
+                            gb["y_percent"] = float(best_ob["y_percent"])
+                            gb["height_percent"] = float(best_ob["height_percent"])
         if gemini_res and gemini_res.get("reason"):
             reasons.append(gemini_res["reason"])
 
@@ -2203,8 +2252,19 @@ def qa_verify_and_refine_subtitle_mask(
             break
 
         # Build healed bottom_sub union box over leaked glyphs (+ existing valid bottom_sub if compatible)
-        if cand_tracks and cur_tracks:
-            # Dynamic mode: heal overlapping dynamic tracks tightly without blowing up width to 0.88 or wiping per-frame tracks
+        valid_dyn_tracks = [
+            t for t in cur_tracks
+            if 0.45 <= float(t.get("y_percent") or 0.0) <= 0.94
+        ]
+        if cand_tracks and cur_tracks and valid_dyn_tracks:
+            # Dynamic mode: NEVER smear an untimestamped QA box globally across all tracks in the video
+            anc_pool = [t for t in valid_dyn_tracks if int(t.get("line_count") or 1) <= 1] or valid_dyn_tracks
+            anc_y_med = _percentile_sorted([float(t["y_percent"]) for t in anc_pool], 0.50)
+            qa_seen_ts = [
+                float(pv["ts"])
+                for pv in (ann_previews or previews[:2])
+                if pv.get("ts") is not None
+            ]
             tracks_updated = False
             for leak in all_leaks:
                 lx1 = max(0.02, float(leak["x_percent"]) - 0.012)
@@ -2212,49 +2272,104 @@ def qa_verify_and_refine_subtitle_mask(
                 ly1 = max(0.45, float(leak["y_percent"]) - 0.005)
                 ly2 = min(0.95, float(leak["y_percent"]) + float(leak["height_percent"]) + 0.006)
                 leak_ts = leak.get("ts")
+                if leak_ts is not None:
+                    target_ts_list = [float(leak_ts)]
+                else:
+                    # Untimestamped Gemini leak: restrict strictly to QA-inspected timestamp(s) where [ly1..ly2] was NOT already covered
+                    target_ts_list = []
+                    for pts in qa_seen_ts:
+                        active_here = [
+                            t for t in cur_tracks
+                            if float(t.get("start_sec") or 0.0) - 0.08 <= pts <= float(t.get("end_sec") or 0.0) + 0.08
+                        ]
+                        already_covered = any(
+                            float(t.get("y_percent") or 0.0) <= (ly1 + 0.010)
+                            and (float(t.get("y_percent") or 0.0) + float(t.get("height_percent") or 0.0)) >= (ly2 - 0.010)
+                            for t in active_here
+                        )
+                        if not already_covered:
+                            target_ts_list.append(pts)
+                    if not target_ts_list:
+                        continue
+                    # Reject bloated untimestamped Gemini box (>1.35x max_h) when deterministic EasyOCR saw zero CJK leak
+                    if (ly2 - ly1) > eff_max_h * 1.35 and not ocr_leaks:
+                        continue
+
                 matched = False
                 for tr in cur_tracks:
                     ts0 = float(tr.get("start_sec") or 0.0) - 0.08
                     ts1 = float(tr.get("end_sec") or 0.0) + 0.08
-                    if leak_ts is not None and not (ts0 <= float(leak_ts) <= ts1):
+                    if not any(ts0 <= pts <= ts1 for pts in target_ts_list):
                         continue
                     ty1 = float(tr.get("y_percent") or 0.76)
-                    th = float(tr.get("height_percent") or 0.08)
-                    if abs((ty1 + th * 0.5) - ((ly1 + ly2) * 0.5)) <= 0.22:
+                    th = float(tr.get("height_percent") or 0.07)
+                    tr_conf = float(tr.get("confidence") or 0.0)
+                    relocate_misaligned = (
+                        (tr_conf < 0.30 and abs(ty1 - ly1) > 0.030)
+                        or (abs(ty1 - anc_y_med) > 0.045 and abs(ly1 - anc_y_med) <= 0.045)
+                    )
+                    if relocate_misaligned:
+                        is_multi = (ly2 - ly1) >= 0.095
+                        cap_tr_h = 0.15 if is_multi else max(eff_max_h, 0.078)
+                        nh = min(cap_tr_h, max(0.056, ly2 - ly1))
+                        ny1 = max(0.45, min(ly1, ly2 - nh)) if (ly2 - ly1) > nh else ly1
+                        tr["x_percent"] = round(max(0.02, lx1), 3)
+                        tr["y_percent"] = round(ny1, 3)
+                        tr["width_percent"] = round(min(0.96, max(0.16, lx2 - lx1)), 3)
+                        tr["height_percent"] = round(nh, 3)
+                        tr["line_count"] = 2 if nh >= 0.092 else 1
+                        tr["confidence"] = max(tr_conf, 0.75)
+                        matched = True
+                        tracks_updated = True
+                    elif abs((ty1 + th * 0.5) - ((ly1 + ly2) * 0.5)) <= 0.085:
                         tx1 = min(float(tr.get("x_percent") or lx1), lx1)
                         tx2 = max(float(tr.get("x_percent") or lx1) + float(tr.get("width_percent") or 0.2), lx2)
                         ny1 = min(ty1, ly1)
                         ny2 = max(ty1 + th, ly2)
-                        nh = min(0.28, max(0.032, ny2 - ny1))
+                        is_multi = int(tr.get("line_count") or 1) >= 2 or (ly2 - ly1) >= 0.095
+                        cap_tr_h = 0.15 if is_multi else max(eff_max_h, 0.082)
+                        nh = min(cap_tr_h, max(0.032, ny2 - ny1))
                         if ny2 - ny1 > nh:
                             ny1 = max(0.45, ny2 - nh)
                         tr["x_percent"] = round(max(0.02, tx1), 3)
                         tr["y_percent"] = round(ny1, 3)
                         tr["width_percent"] = round(min(0.96, max(0.10, tx2 - tx1)), 3)
                         tr["height_percent"] = round(nh, 3)
-                        tr["line_count"] = max(int(tr.get("line_count") or 1), 2 if nh >= 0.09 else 1)
+                        tr["line_count"] = max(int(tr.get("line_count") or 1), 2 if nh >= 0.092 else 1)
                         matched = True
                         tracks_updated = True
-                if not matched and leak_ts is not None and any(abs((float(tr.get("y_percent") or 0.76)) - ly1) <= 0.28 for tr in cur_tracks):
+                if not matched and leak_ts is not None and any(abs((float(tr.get("y_percent") or 0.76)) - ly1) <= 0.18 for tr in valid_dyn_tracks):
+                    is_multi = (ly2 - ly1) >= 0.095
+                    cap_tr_h = 0.15 if is_multi else max(eff_max_h, 0.078)
                     cur_tracks.append({
                         "start_sec": round(max(0.0, float(leak_ts) - 0.5), 3),
                         "end_sec": round(float(leak_ts) + 0.5, 3),
                         "x_percent": round(lx1, 3),
                         "y_percent": round(ly1, 3),
                         "width_percent": round(min(0.96, max(0.10, lx2 - lx1)), 3),
-                        "height_percent": round(min(0.28, max(0.032, ly2 - ly1)), 3),
+                        "height_percent": round(min(cap_tr_h, max(0.056, ly2 - ly1)), 3),
                         "region": "bottom_sub",
-                        "line_count": 2 if (ly2 - ly1) >= 0.09 else 1,
+                        "line_count": 2 if is_multi else 1,
                         "sample_text": str(leak.get("sample_text") or "")[:40],
                     })
                     tracks_updated = True
             cur_tracks.sort(key=lambda t: (float(t.get("start_sec") or 0.0), float(t.get("end_sec") or 0.0)))
             if tracks_updated:
+                rep_tr = [t for t in cur_tracks if int(t.get("line_count") or 1) <= 1] or cur_tracks
+                if cur_boxes:
+                    cur_boxes[0]["y_percent"] = round(_percentile_sorted([float(t["y_percent"]) for t in rep_tr], 0.50), 3)
+                    cur_boxes[0]["height_percent"] = round(
+                        min(eff_max_h, max(0.056, _percentile_sorted([float(t["height_percent"]) for t in rep_tr], 0.55))),
+                        3,
+                    )
                 healed = True
                 reasons.append(f"healed_dynamic_tracks={len(cur_tracks)}")
                 if log_cb:
-                    log_cb(f"🛠️ [AI QA] Tự ôm sát thêm {len(all_leaks)} vùng chữ lộ vào dynamic tracks (giữ tracking từng câu).")
+                    log_cb(f"🛠️ [AI QA] Tự căn chỉnh {len(all_leaks)} vùng chữ lộ theo đúng mốc giây (giữ khung mỏng từng câu).")
                 continue
+            # Never wipe valid bottom dynamic tracks into a full-video static box when an untimestamped QA box didn't match
+            reasons.append("qa_preserved_slim_dynamic_tracks")
+            break
 
         valid_bottom_existing = [
             b for b in cur_boxes

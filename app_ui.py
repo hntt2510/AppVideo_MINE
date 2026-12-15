@@ -21970,6 +21970,40 @@ def api_creator_reup_run_selected():
                 "creator_job_id": job_id,
             })
 
+            if hasattr(reup_mod, "run_reup_pipeline") and not hasattr(reup_mod, "download_reup_source"):
+                res = reup_mod.run_reup_pipeline(url=job["source_url"], work_dir=job_work_dir, profile_slug=pslug)
+                out_file = (res or {}).get("video_filename") or ""
+                out_path = (res or {}).get("video_path") or ""
+                store.update_reup_job_status(job_id, status="completed", output_filename=out_file)
+                patch_done = {
+                    "status": "done",
+                    "step": "completed",
+                    "progress": 100,
+                    "output_filename": out_file,
+                    "output_path": out_path,
+                    "title": (res or {}).get("title") or pinfo.get("title") or "",
+                    "message": "Hoàn thành xuất video Reup!",
+                }
+                if bool(merged_rs.get("auto_push_drive", True)) and out_file:
+                    drv = _auto_push_rendered_to_drive(
+                        video_filename=out_file,
+                        title=patch_done["title"],
+                        profile_slug=pslug,
+                        log_fn=_append_sj_log,
+                    )
+                    if isinstance(drv, dict) and drv.get("driveFileId"):
+                        patch_done.update({
+                            "drive_status": "uploaded",
+                            "drive_error": "",
+                            "drive_file_id": drv.get("driveFileId") or "",
+                            "drive_url": drv.get("driveUrl") or "",
+                            "drive_folder_id": drv.get("driveVideoFolderId") or "",
+                            "drive_folder_url": drv.get("driveFolderUrl") or "",
+                            "drive_bundle_files": drv.get("bundleFiles") or [],
+                        })
+                _mirror_studio_job(job_id, patch_done)
+                return
+
             prep_job = reup_studio.run_prepare_stage(
                 sj_id,
                 custom_cookies=local_custom_cookies,

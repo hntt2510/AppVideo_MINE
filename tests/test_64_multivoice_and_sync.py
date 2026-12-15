@@ -93,7 +93,7 @@ def test_synthesize_reup_tts_multivoice_and_zero_snowball_drift(tmp_path):
     tts_mod = importlib.import_module("03_tts")
     seen_calls = []
 
-    def fake_tts(text, output_path, voice="", rate=""):
+    def fake_tts(text, output_path, voice="", rate="", **_kw):
         seen_calls.append((text, voice))
         # Produce 2200ms audio per sentence while segments are only 1300ms apart -> tests anti-drift fitting
         AudioSegment.silent(duration=2200).export(output_path, format="mp3")

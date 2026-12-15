@@ -698,3 +698,112 @@ def test_render_endpoint_resets_stale_ocr_and_rotates_bgm(tmp_path, monkeypatch)
     assert picked["filename"] == "Fresh_Lofi_Beat.mp3"
 
 
+def test_untimestamped_gemini_qa_leak_never_inflates_all_dynamic_tracks(tmp_path, monkeypatch):
+    """Regression for san_anh_bo_bien: an untimestamped Gemini QA box at t=2s must relocate ONLY the misaligned intro track and never bloat all 1-line tracks to 0.166."""
+    import numpy as np
+
+    dummy_rgb = np.zeros((576, 1024, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        subtitle_detector,
+        "_read_qa_sample_frames",
+        lambda *a, **k: [(2.0, dummy_rgb), (12.0, dummy_rgb), (22.0, dummy_rgb)],
+    )
+    monkeypatch.setattr(subtitle_detector, "_scan_masked_preview_for_leaked_subtitles", lambda *a, **k: [])
+    calls = {"n": 0}
+
+    def fake_gemini_qa(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "passed": False,
+                "chinese_sub_visible": True,
+                # Untimestamped exposed box at real subtitle row y=0.821 (only uncovered at t=2.0s where track 0 sat at y=0.738)
+                "exposed_src_boxes": [
+                    {"x_percent": 0.28, "y_percent": 0.821, "width_percent": 0.44, "height_percent": 0.066, "region": "bottom_sub"}
+                ],
+                "mask_wrong_position": True,
+                "vn_sub_aligned": True,
+                "reason": "Intro frame sub uncovered below misaligned shirt box",
+            }
+        return {
+            "passed": True,
+            "chinese_sub_visible": False,
+            "exposed_src_boxes": [],
+            "mask_wrong_position": False,
+            "vn_sub_aligned": True,
+            "reason": "clean",
+        }
+
+    monkeypatch.setattr(subtitle_detector, "_run_gemini_vision_qa", fake_gemini_qa)
+
+    tracks = [
+        {"start_sec": 0.0, "end_sec": 4.5, "x_percent": 0.25, "y_percent": 0.738, "width_percent": 0.50, "height_percent": 0.070, "line_count": 1, "confidence": 0.0, "sample_text": "醮o ?蕙W7[园"},
+        {"start_sec": 4.5, "end_sec": 10.0, "x_percent": 0.26, "y_percent": 0.821, "width_percent": 0.48, "height_percent": 0.070, "line_count": 1, "confidence": 0.91, "sample_text": "你好漂亮可以拍张照吗"},
+        {"start_sec": 10.0, "end_sec": 18.0, "x_percent": 0.28, "y_percent": 0.821, "width_percent": 0.44, "height_percent": 0.070, "line_count": 1, "confidence": 0.89, "sample_text": "我正在找人拍照"},
+        {"start_sec": 18.0, "end_sec": 30.0, "x_percent": 0.27, "y_percent": 0.821, "width_percent": 0.46, "height_percent": 0.070, "line_count": 1, "confidence": 0.93, "sample_text": "谢谢你的配合"},
+    ]
+    qa_res = subtitle_detector.qa_verify_and_refine_subtitle_mask(
+        "dummy.mp4",
+        str(tmp_path),
+        duration_sec=30.0,
+        src_w=1024,
+        src_h=576,
+        frame_mode="blur_bg",
+        mask_boxes=[{"x_percent": 0.26, "y_percent": 0.821, "width_percent": 0.48, "height_percent": 0.070, "region": "bottom_sub"}],
+        dynamic_tracks=tracks,
+        max_sub_height_percent=0.09,
+        use_gemini=True,
+        use_easyocr=False,
+    )
+    out_tracks = qa_res["dynamic_mask_tracks"]
+    assert len(out_tracks) == 4
+    # Later slim tracks MUST stay untouched at 0.070 (never inflated to 0.166!)
+    for tr in out_tracks[1:]:
+        assert tr["height_percent"] == 0.070
+        assert tr["y_percent"] == 0.821
+    # Intro misaligned track is relocated onto ~0.816..0.825 with slim height (<= 0.082), not stretched 0.738..0.891
+    assert 0.810 <= out_tracks[0]["y_percent"] <= 0.830
+    assert out_tracks[0]["height_percent"] <= 0.082
+    assert qa_res["mask_height_percent"] <= 0.082
+
+
+def test_strip_ocr_and_hybrid_stabilizer_reject_tshirt_mixed_ascii_hallucinations(monkeypatch):
+    """Ensure zero/low-conf mixed-ASCII T-shirt OCR hits ('BALENCIAGA' -> '醮o ?蕙W7[园') are rejected and snapped to slim 1-line anchor."""
+    import numpy as np
+
+    class FakeReader:
+        def readtext(self, img, **kwargs):
+            sh, sw = img.shape[:2]
+            # Strip covers [0.55 .. 0.95] (height = 0.40 of frame)
+            # Hit 1: T-shirt hallucination at full-frame y=0.738..0.798 -> strip y_loc = (0.738-0.55)/0.40 = 0.47 .. 0.62
+            b_shirt = [[sw * 0.30, sh * 0.47], [sw * 0.68, sh * 0.47], [sw * 0.68, sh * 0.62], [sw * 0.30, sh * 0.62]]
+            # Hit 2: Real Chinese 1-line subtitle at full-frame y=0.825..0.885 -> strip y_loc = 0.6875 .. 0.8375
+            b_sub = [[sw * 0.25, sh * 0.688], [sw * 0.75, sh * 0.688], [sw * 0.75, sh * 0.838], [sw * 0.25, sh * 0.838]]
+            return [
+                (b_shirt, "醮o ?蕙W7[园", 0.02),
+                (b_sub, "你好漂亮可以拍张照吗", 0.92),
+            ]
+
+    monkeypatch.setattr(subtitle_detector, "_get_easyocr_reader", lambda: FakeReader())
+    strip = np.zeros((160, 540, 3), dtype=np.uint8)
+    anchor = {"x_percent": 0.25, "y_percent": 0.821, "width_percent": 0.50, "height_percent": 0.070}
+    box = subtitle_detector._detect_sub_in_strip_numpy(strip, 0.55, 0.95, use_easyocr=True, anchor_box=anchor)
+    assert box is not None
+    assert box["y_percent"] >= 0.810
+    assert box["height_percent"] <= 0.076
+
+    # Also verify _stabilize_hybrid_anchor_tracks snaps any remaining low-conf off-anchor 1-line outlier in (0.030..0.10) gap
+    raw_tracks = [
+        {"start_sec": 0.0, "end_sec": 3.0, "x_percent": 0.30, "y_percent": 0.738, "width_percent": 0.40, "height_percent": 0.070, "line_count": 1, "confidence": 0.05},
+        {"start_sec": 3.0, "end_sec": 6.0, "x_percent": 0.25, "y_percent": 0.821, "width_percent": 0.50, "height_percent": 0.068, "line_count": 1, "confidence": 0.90},
+        {"start_sec": 6.0, "end_sec": 9.0, "x_percent": 0.26, "y_percent": 0.822, "width_percent": 0.48, "height_percent": 0.068, "line_count": 1, "confidence": 0.92},
+        {"start_sec": 9.0, "end_sec": 12.0, "x_percent": 0.24, "y_percent": 0.820, "width_percent": 0.52, "height_percent": 0.069, "line_count": 1, "confidence": 0.91},
+        {"start_sec": 12.0, "end_sec": 15.0, "x_percent": 0.27, "y_percent": 0.821, "width_percent": 0.46, "height_percent": 0.068, "line_count": 1, "confidence": 0.94},
+    ]
+    stabilized = subtitle_detector._stabilize_hybrid_anchor_tracks(raw_tracks, duration_sec=15.0, max_sub_height=0.09, anchor_box=anchor)
+    for st in stabilized:
+        assert 0.815 <= st["y_percent"] <= 0.828
+        assert st["height_percent"] <= 0.072
+
+
+
