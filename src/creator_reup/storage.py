@@ -64,6 +64,7 @@ class CreatorReupStore:
         self._in_memory = _should_use_supabase_memory(explicit_dir)
         self._mem_conn: Optional[sqlite3.Connection] = None
         self._hydrated_workspace: Optional[str] = None
+        self._cloud_hydrated_cleanly: bool = not self._in_memory
 
         if self._in_memory:
             self.db_path = ":memory:"
@@ -95,20 +96,29 @@ class CreatorReupStore:
     def _hydrate_memory_from_supabase(self) -> None:
         if self._mem_conn is None:
             return
+        self._cloud_hydrated_cleanly = False
+        cur_ws = "default"
         raw: Optional[bytes] = None
+        download_ok = False
         try:
             import supabase_store
+            cur_ws = str((supabase_store.get_supabase_config() or {}).get("workspace") or "default")
             raw = supabase_store.download_sqlite_bytes("creator_reup")
-        except Exception:
+            download_ok = True
+        except Exception as exc:
             raw = None
+            download_ok = False
+            print(f"[CreatorReupStore] ⚠️ Lỗi tải snapshot creator_reup ({cur_ws}): {exc} — tạm khóa ghi đè cloud để bảo vệ dữ liệu.")
 
         legacy_disk = os.path.join(self.data_dir, "creator_reup.db")
-        if raw is None and os.path.exists(legacy_disk):
+        if download_ok and raw is None and cur_ws == "default" and os.path.exists(legacy_disk):
             disk_conn = sqlite3.connect(legacy_disk, timeout=15.0)
             try:
                 disk_conn.backup(self._mem_conn)
                 self._mem_conn.row_factory = sqlite3.Row
                 self._mem_conn.execute("PRAGMA foreign_keys=ON;")
+                self._hydrated_workspace = cur_ws
+                self._cloud_hydrated_cleanly = True
                 return
             finally:
                 disk_conn.close()
@@ -117,11 +127,12 @@ class CreatorReupStore:
             self._mem_conn.deserialize(raw)
             self._mem_conn.row_factory = sqlite3.Row
             self._mem_conn.execute("PRAGMA foreign_keys=ON;")
-        try:
-            import supabase_store
-            self._hydrated_workspace = str((supabase_store.get_supabase_config() or {}).get("workspace") or "default")
-        except Exception:
-            self._hydrated_workspace = "default"
+            self._cloud_hydrated_cleanly = True
+        elif download_ok:
+            # Workspace legitimately has no snapshot yet (404 Not Found) -> allow saving new imports
+            self._cloud_hydrated_cleanly = True
+
+        self._hydrated_workspace = cur_ws
 
     def rehydrate_from_supabase(self, force: bool = False) -> None:
         """Switch to / refresh in-memory SQLite snapshot from the currently active Supabase workspace.
@@ -182,10 +193,12 @@ class CreatorReupStore:
                     yield conn
                     if not manual_tx or conn.in_transaction:
                         conn.commit()
-                    if conn.total_changes > before_changes:
+                    if conn.total_changes > before_changes and self._cloud_hydrated_cleanly:
                         try:
                             import supabase_store
-                            supabase_store.schedule_snapshot_upload("creator_reup", self._serialize_snapshot)
+                            cur_ws = str((supabase_store.get_supabase_config() or {}).get("workspace") or "default")
+                            if self._hydrated_workspace == cur_ws:
+                                supabase_store.schedule_snapshot_upload("creator_reup", self._serialize_snapshot)
                         except Exception:
                             pass
                 except Exception:

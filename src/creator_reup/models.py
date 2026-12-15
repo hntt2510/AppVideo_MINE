@@ -12,6 +12,7 @@ CREATOR_SCHEMA_VERSION = "1.1"
 SUPPORTED_CREATOR_SCHEMA_VERSIONS = ("1.0", CREATOR_SCHEMA_VERSION)
 CREATOR_STOP_REASONS = (
     "target_reached", "profile_exhausted", "scan_limit_reached", "aged_out_streak",
+    "href_extraction_batch_limit", "batch_limit_reached", "partial",
     "access_blocked", "captcha_required", "login_required", "rate_limited",
 )
 CREATOR_BLOCKED_STOP_REASONS = frozenset(("access_blocked", "captcha_required", "login_required", "rate_limited"))

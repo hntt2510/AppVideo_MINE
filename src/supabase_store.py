@@ -123,6 +123,23 @@ def _write_env_updates(updates: Dict[str, str], *, remove_keys: tuple = ()) -> N
             os.environ[k] = v
 
 
+def cancel_pending_snapshots(*, flush_current: bool = True) -> None:
+    """Flush optional dirty snapshots for the active workspace, then cancel all queued timers."""
+    if flush_current:
+        try:
+            flush_all_snapshots(force=False)
+        except Exception:
+            pass
+    with _SNAPSHOT_LOCK:
+        for _name, timer in list(_SNAPSHOT_TIMERS.items()):
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        _SNAPSHOT_TIMERS.clear()
+        _SNAPSHOT_DIRTY.clear()
+
+
 def set_runtime_supabase_config(
     url: str,
     service_key: str,
@@ -136,6 +153,12 @@ def set_runtime_supabase_config(
     clean_url = _normalize_supabase_url(url)
     clean_key = (service_key or "").strip()
     clean_ws = (workspace or "").strip() or "default"
+    try:
+        prev_ws = get_workspace()
+    except Exception:
+        prev_ws = ""
+    if prev_ws and prev_ws != clean_ws:
+        cancel_pending_snapshots(flush_current=True)
     with _RUNTIME_LOCK:
         _RUNTIME_CONFIG = {"url": clean_url, "key": clean_key, "workspace": clean_ws}
         if account_info is not None:
@@ -160,6 +183,7 @@ def set_runtime_supabase_config(
 def clear_runtime_supabase_config() -> None:
     global _RUNTIME_CONFIG, _RUNTIME_ACCOUNT, _RUNTIME_VAULT_CACHE, _RUNTIME_VAULT_WS
     global _RUNTIME_LAST_FAIL_TS, _RUNTIME_LAST_ERROR
+    cancel_pending_snapshots(flush_current=False)
     with _RUNTIME_LOCK:
         _RUNTIME_CONFIG = None
         _RUNTIME_ACCOUNT = {}
@@ -929,7 +953,12 @@ def _normalize_sqlite_bytes_for_memory(raw_bytes: bytes) -> bytes:
     return raw_bytes
 
 
-def upload_sqlite_bytes(name: str, raw_bytes: bytes) -> bool:
+def upload_sqlite_bytes(
+    name: str,
+    raw_bytes: bytes,
+    *,
+    expected_workspace: Optional[str] = None,
+) -> bool:
     """Compress raw SQLite bytes with gzip and upload to Supabase Storage if changed."""
     if not raw_bytes:
         return False
@@ -937,8 +966,10 @@ def upload_sqlite_bytes(name: str, raw_bytes: bytes) -> bool:
     client = get_client()
     if client is None:
         return False
-    digest = hashlib.sha256(raw_bytes).hexdigest()
     ws = get_workspace()
+    if expected_workspace and ws != expected_workspace:
+        return False
+    digest = hashlib.sha256(raw_bytes).hexdigest()
     cache_key = f"{ws}:{name}"
     with _SNAPSHOT_LOCK:
         if _SNAPSHOT_HASHES.get(cache_key) == digest:
@@ -951,12 +982,24 @@ def upload_sqlite_bytes(name: str, raw_bytes: bytes) -> bool:
 
 
 def download_sqlite_bytes(name: str) -> Optional[bytes]:
-    """Download and decompress a SQLite snapshot from Supabase Storage (returns None if missing)."""
+    """Download and decompress a SQLite snapshot from Supabase Storage (returns None if 404/unconfigured, retries transient errors)."""
     client = get_client()
     if client is None:
         return None
     ws = get_workspace()
-    gz = client.download_object(SNAPSHOT_BUCKET, f"{ws}/{name}.db.gz")
+    last_exc: Optional[Exception] = None
+    gz: Optional[bytes] = None
+    for attempt in range(3):
+        try:
+            gz = client.download_object(SNAPSHOT_BUCKET, f"{ws}/{name}.db.gz")
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.45 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
     if not gz:
         return None
     raw = _normalize_sqlite_bytes_for_memory(gzip.decompress(gz))
@@ -975,7 +1018,9 @@ def schedule_snapshot_upload(
     serialize_fn: Optional[Callable[[], Optional[bytes]]] = None,
     delay_sec: float = 6.0,
 ) -> None:
-    """Schedule a debounced background snapshot upload to Supabase Storage."""
+    """Schedule a debounced background snapshot upload to Supabase Storage pinned to the active workspace."""
+    scheduled_ws = get_workspace()
+
     def _run():
         with _SNAPSHOT_LOCK:
             _SNAPSHOT_TIMERS.pop(name, None)
@@ -983,13 +1028,16 @@ def schedule_snapshot_upload(
             fn = _SNAPSHOT_SERIALIZERS.get(name)
         if fn is None:
             return
+        if get_workspace() != scheduled_ws:
+            return
         try:
             raw = fn()
             if raw:
-                upload_sqlite_bytes(name, raw)
+                upload_sqlite_bytes(name, raw, expected_workspace=scheduled_ws)
         except Exception:
-            with _SNAPSHOT_LOCK:
-                _SNAPSHOT_DIRTY.add(name)
+            if get_workspace() == scheduled_ws:
+                with _SNAPSHOT_LOCK:
+                    _SNAPSHOT_DIRTY.add(name)
 
     with _SNAPSHOT_LOCK:
         if serialize_fn is not None:
