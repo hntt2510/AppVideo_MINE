@@ -352,3 +352,9 @@ def test_wysiwyg_preview_modes_and_zoom_lightbox_ui(tmp_path, monkeypatch):
     ):
         assert marker in app_txt, f"Missing {marker} in app_ui.py"
         assert marker in web_txt, f"Missing {marker} in web/index.html"
+
+    # Guard against Vue 3 single-expression compiler SyntaxError: @event="if (...)" without statement block/semicolon
+    import re
+    bad_ev = re.compile(r'@[a-zA-Z0-9_.-]+\s*=\s*"\s*if\s*\([^";]+\)[^";]*"')
+    assert not bad_ev.search(app_txt), f"Invalid single-statement Vue if handler in app_ui.py: {bad_ev.search(app_txt).group(0)}"
+    assert not bad_ev.search(web_txt), f"Invalid single-statement Vue if handler in web/index.html: {bad_ev.search(web_txt).group(0)}"

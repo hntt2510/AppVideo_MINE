@@ -949,7 +949,7 @@
                     <button type="button"
                       @pointerdown="reupPreviewViewMode = 'raw'"
                       @pointerup="reupPreviewViewMode = 'full'"
-                      @pointerleave="if (reupPreviewViewMode === 'raw') reupPreviewViewMode = 'full'"
+                      @pointerleave="reupPreviewViewMode === 'raw' && (reupPreviewViewMode = 'full')"
                       class="px-2 py-0.5 rounded border border-slate-500/35 text-slate-200 hover:bg-slate-700/60 font-semibold cursor-pointer select-none"
                       title="Giữ chuột để xem nhanh ảnh gốc, thả ra về Như thật">👁️ Soi gốc</button>
                     <button type="button" @click="openReupZoomModal()"
