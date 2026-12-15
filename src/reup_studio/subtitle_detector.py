@@ -2635,7 +2635,8 @@ def qa_verify_and_refine_subtitle_mask(
                 if _box_y_center(l) >= 0.62 and not is_editor_note_text(str(l.get("sample_text") or ""))
             ]
             distinct_ts = {round(float(l.get("ts") or -1.0), 1) for l in lower_leaks if l.get("ts") is not None}
-            if len(lower_leaks) < 2 or len(distinct_ts) < 2:
+            not_enough = (len(lower_leaks) < 1) if len(samples) <= 1 else (len(lower_leaks) < 2 or len(distinct_ts) < 2)
+            if not_enough:
                 reasons.append("qa_kept_clean_unmasked_sparse_note")
                 needs_heal = False
             else:

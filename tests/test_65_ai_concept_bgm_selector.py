@@ -301,3 +301,128 @@ def test_flask_bgm_sync_and_preview_auto_ai(tmp_path, monkeypatch):
     data_prev = r_prev.get_json()
     assert data_prev["success"] is True
     assert data_prev["filename"] == "funny_hop.mp3"
+
+
+def test_edm_phonk_strictly_isolated_to_gaming_and_no_accent_false_positives(tmp_path):
+    bgm_dir = tmp_path / "bgm"
+    bgm_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = tmp_path / "bgm_drive_manifest.json"
+
+    tracks = [
+        {
+            "id": "e1", "filename": "upbeat_unity_thefatrat.m4a", "name": "Unity — TheFatRat",
+            "category": "upbeat", "mood": "EDM năng lượng, hào hứng", "when_to_use": "gameplay, highlight", "has_vocal": False,
+        },
+        {
+            "id": "e2", "filename": "upbeat_paris_else.m4a", "name": "Paris — Else",
+            "category": "upbeat", "mood": "điện tử Pháp, nhịp cuốn", "when_to_use": "gameplay vui", "has_vocal": False,
+        },
+        {
+            "id": "e3", "filename": "upbeat_my_sunset_feint.m4a", "name": "My Sunset — Feint",
+            "category": "upbeat", "mood": "DnB sôi động", "when_to_use": "gameplay nhanh",
+            "vocal_check": "có lời — giữ nguyên", "has_vocal": False,
+        },
+        {
+            "id": "p1", "filename": "phonk_phonk_ish.mp3", "name": "Phonk ish",
+            "category": "phonk", "mood": "phonk drift", "when_to_use": "drift, highlight", "has_vocal": False,
+        },
+        {
+            "id": "u1", "filename": "upbeat_carefree.mp3", "name": "Carefree",
+            "category": "upbeat", "mood": "thoải mái, vô tư", "when_to_use": "vlog nhẹ, nấu ăn, dọn dẹp thư thái", "has_vocal": False,
+        },
+        {
+            "id": "l1", "filename": "lofi_bossa_antigua.mp3", "name": "Bossa Antigua",
+            "category": "lofi", "mood": "bossa chill, ấm", "when_to_use": "nấu ăn, đời thường", "has_vocal": False,
+        },
+        {
+            "id": "g1", "filename": "gentle_windy_hill_vu_chung.m4a", "name": "Windy Hill",
+            "category": "gentle", "mood": "nhẹ nhàng, thư thái", "when_to_use": "đời thường, nấu ăn, thư giãn", "has_vocal": False,
+        },
+        {
+            "id": "c1", "filename": "curious_arcadia.mp3", "name": "Arcadia",
+            "category": "curious", "mood": "khám phá, điện tử nhẹ", "when_to_use": "giải thích hiện tượng, công nghệ", "has_vocal": False,
+        },
+    ]
+    for t in tracks:
+        (bgm_dir / t["filename"]).write_bytes(b"ID3" + b"\x00" * 3000)
+
+    manifest_path.write_text(json.dumps({"live_synced": True, "items": tracks}, ensure_ascii=False), encoding="utf-8")
+
+    # 1. Accented Vietnamese check: "bữa cơm" & "cuối cùng" must NOT false-trigger funny; "ám ảnh" on comedy gaming must NOT override funny->horror
+    cook_moods, _ = bgm_drive_sync.infer_bgm_mood_from_script(
+        title="Món ba chỉ chiên giòn cho bữa cơm gia đình",
+        segments=[{"vi_text": "Cuối cùng rắc thêm hành lá là xong bữa cơm ấm áp"}],
+        translation_mode="cooking_home",
+        profile_slug="ngon_nhu_me_nau",
+        script_bgm_mood=["upbeat", "edm", "phonk"],
+    )
+    assert "funny" not in cook_moods
+    assert "edm" not in cook_moods
+    assert "phonk" not in cook_moods
+
+    game_moods, _ = bgm_drive_sync.infer_bgm_mood_from_script(
+        title="Pha bóp team ám ảnh luôn anh em",
+        segments=[{"vi_text": "Cười xỉu với pha này"}],
+        translation_mode="gaming_comedy",
+        profile_slug="game_thu_tau_hai",
+        script_bgm_mood=["funny", "upbeat"],
+    )
+    assert "horror" not in game_moods
+    assert game_moods[0] == "funny"
+
+    # 2. Stale has_vocal=false with vocal_check="có lời" is still flagged vocal
+    assert bgm_drive_sync.is_likely_vocal_track("upbeat_my_sunset_feint.m4a", "My Sunset — Feint", tracks[2]) is True
+
+    # 3. Cooking/Beach/Magic/Lifestyle/Shopping NEVER pick EDM or Phonk even when lofi+gentle are in recent_filenames and Gemini asks for upbeat/edm
+    for t_mode, p_slug in (
+        ("cooking_home", "ngon_nhu_me_nau"),
+        ("genz_viet", "san_anh_bo_bien"),
+        ("dung_tin_doi_mat", "dung_tin_doi_mat"),
+        ("life_hacks", "hay_ho_moi_ngay"),
+        ("sam_do_moi", "sam_do_moi"),
+    ):
+        picked = bgm_drive_sync.select_bgm_for_script(
+            "auto_ai",
+            title="Video nấu ăn bữa cơm gia đình",
+            segments=[{"vi_text": "Cuối cùng bày ra đĩa rất đẹp"}],
+            translation_mode=t_mode,
+            profile_slug=p_slug,
+            script_bgm_mood=["upbeat", "edm", "phonk"],
+            recent_filenames=["lofi_bossa_antigua.mp3", "gentle_windy_hill_vu_chung.m4a", "curious_arcadia.mp3"],
+            manifest_path=manifest_path,
+            bgm_dir=bgm_dir,
+        )
+        assert picked is not None
+        assert picked["filename"] not in {
+            "upbeat_unity_thefatrat.m4a",
+            "upbeat_paris_else.m4a",
+            "upbeat_my_sunset_feint.m4a",
+            "phonk_phonk_ish.mp3",
+        }, f"Leaked gaming EDM/Phonk into {(t_mode, p_slug)}: {picked}"
+
+    # 4. Pure random for non-gaming ALSO excludes EDM/Phonk
+    rand_cook = bgm_drive_sync.select_bgm_for_script(
+        "random",
+        translation_mode="cooking_home",
+        profile_slug="ngon_nhu_me_nau",
+        recent_filenames=["lofi_bossa_antigua.mp3", "gentle_windy_hill_vu_chung.m4a"],
+        manifest_path=manifest_path,
+        bgm_dir=bgm_dir,
+    )
+    assert rand_cook is not None
+    assert rand_cook["filename"] == "upbeat_carefree.mp3"
+
+    # 5. Gaming channel CAN pick EDM and Phonk cleanly
+    game_edm = bgm_drive_sync.select_bgm_for_script(
+        "auto_ai",
+        title="Highlight cực cháy",
+        segments=[{"vi_text": "Pha xử lý tốc độ cao"}],
+        translation_mode="gaming_comedy",
+        profile_slug="game_thu_tau_hai",
+        script_bgm_mood=["edm"],
+        manifest_path=manifest_path,
+        bgm_dir=bgm_dir,
+    )
+    assert game_edm is not None
+    assert game_edm["filename"] in {"upbeat_unity_thefatrat.m4a", "upbeat_paris_else.m4a"}
+    assert game_edm["category"] == "edm"

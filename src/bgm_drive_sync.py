@@ -30,13 +30,14 @@ AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac")
 
 BGM_CATEGORY_LABELS: Dict[str, str] = {
     "funny": "😂 Hài hước / Tấu hài / Meme",
-    "upbeat": "⚡ Vui tươi / Sôi động / Nhịp nhanh",
+    "upbeat": "⚡ Vui tươi / Nhịp nhẹ đời sống",
+    "edm": "🎮 EDM / Điện tử Sôi động (Game)",
     "tension": "⏳ Kịch tính / Hồi hộp / Rượt đuổi",
     "horror": "👻 Kinh dị / Ma mị / Rùng rợn",
     "epic": "⚔️ Sử thi / Lật kèo / Ngầu",
     "lofi": "☕ Lofi Chill / Ấm áp / Thư giãn",
     "curious": "🔬 Khoa học / Khám phá / Công nghệ",
-    "gentle": "🎹 Piano nhẹ / Tâm sự",
+    "gentle": "🎹 Piano nhẹ / Tâm sự / Gia đình",
     "sad": "🌧️ Buồn / Sâu lắng",
     "phonk": "🏎️ Phonk / Drift Kịch tính",
     "cine_epic": "⚔️ Sử thi / Hoành tráng",
@@ -63,6 +64,13 @@ CATEGORY_ALIASES: Dict[str, str] = {
     "nang dong": "upbeat",
     "happy": "upbeat",
     "energetic": "upbeat",
+    "edm": "edm",
+    "dnb": "edm",
+    "drum and bass": "edm",
+    "electro": "edm",
+    "electronic pop": "edm",
+    "dubstep": "edm",
+    "ncs": "edm",
     "tension": "tension",
     "cine_tension": "tension",
     "kich tinh": "tension",
@@ -114,7 +122,6 @@ CATEGORY_ALIASES: Dict[str, str] = {
     "melancholy": "sad",
     "phonk": "phonk",
     "drift": "phonk",
-    "edm": "phonk",
     "cine_dark": "horror",
     "cine_mystery": "tension",
 }
@@ -122,6 +129,7 @@ CATEGORY_ALIASES: Dict[str, str] = {
 CATEGORY_EQUIVALENTS: Dict[str, List[str]] = {
     "funny": ["funny"],
     "upbeat": ["upbeat"],
+    "edm": ["edm"],
     "tension": ["tension", "cine_tension", "cine_mystery"],
     "cine_tension": ["cine_tension", "tension", "cine_mystery"],
     "horror": ["horror", "cine_dark"],
@@ -135,19 +143,142 @@ CATEGORY_EQUIVALENTS: Dict[str, List[str]] = {
 }
 
 TONE_DEFAULT_BGM_MOODS: Dict[str, List[str]] = {
-    "gaming_comedy": ["funny", "upbeat", "tension", "epic"],
-    "pet_drama": ["funny", "tension", "epic"],
-    "cooking_home": ["lofi", "upbeat", "gentle"],
-    "cleaning_makeover": ["upbeat", "lofi", "gentle"],
+    "gaming_comedy": ["funny", "edm", "upbeat", "tension", "epic"],
+    "game_thu_tau_hai": ["funny", "edm", "upbeat", "tension", "epic"],
+    "pet_drama": ["funny", "upbeat", "gentle", "lofi", "tension"],
+    "cho_meo_thanh_tinh": ["funny", "upbeat", "gentle", "lofi", "tension"],
+    "cooking_home": ["lofi", "gentle", "upbeat"],
+    "ngon_nhu_me_nau": ["lofi", "gentle", "upbeat"],
+    "cleaning_makeover": ["lofi", "gentle", "upbeat"],
+    "nghien_sach": ["lofi", "gentle", "upbeat"],
     "science_explainer": ["curious", "lofi", "gentle"],
-    "life_hacks": ["upbeat", "lofi", "gentle"],
+    "sao_no_chay_duoc": ["curious", "lofi", "gentle"],
+    "tam_chuyen": ["curious", "lofi", "tension", "upbeat"],
+    "life_hacks": ["upbeat", "lofi", "curious", "gentle"],
+    "hay_ho_moi_ngay": ["upbeat", "lofi", "curious", "gentle"],
+    "sam_do_moi": ["upbeat", "lofi", "curious", "gentle"],
+    "dung_tin_doi_mat": ["curious", "lofi", "tension", "upbeat"],
+    "san_anh_bo_bien": ["lofi", "gentle", "upbeat"],
     "review_phim": ["tension", "sad", "epic", "gentle"],
-    "genz_viet": ["upbeat", "funny", "lofi"],
+    "genz_viet": ["upbeat", "funny", "lofi", "gentle"],
     "viral": ["tension", "upbeat", "epic"],
     "funny": ["funny", "upbeat"],
     "dramatic": ["tension", "epic", "sad"],
     "natural": ["gentle", "lofi"],
 }
+
+# Strict niche guardrails: keep EDM/Phonk strictly isolated to Gaming, and prevent mood leakage
+NICHE_BGM_RULES: Dict[str, Dict[str, Any]] = {
+    "cooking": {
+        "defaults": ["lofi", "gentle", "upbeat"],
+        "forbid": {"edm", "phonk", "horror", "tension", "epic", "funny", "sad"},
+        "prefer_use": ("nau an", "gia dinh", "doi thuong", "vlog nhe", "bep"),
+    },
+    "cleaning": {
+        "defaults": ["lofi", "gentle", "upbeat"],
+        "forbid": {"edm", "phonk", "horror", "epic", "funny"},
+        "prefer_use": ("don dep", "cai tao", "thu thai", "doi thuong", "vlog nhe"),
+    },
+    "lifestyle": {
+        "defaults": ["upbeat", "lofi", "curious", "gentle"],
+        "forbid": {"edm", "phonk", "horror", "epic", "sad"},
+        "prefer_use": ("meo vat", "doi song", "doi thuong", "tich cuc", "vlog"),
+    },
+    "magic": {
+        "defaults": ["curious", "lofi", "tension", "upbeat"],
+        "forbid": {"edm", "phonk", "horror", "epic", "sad"},
+        "prefer_use": ("bi an", "thi nghiem", "kham pha", "giai thich"),
+    },
+    "science": {
+        "defaults": ["curious", "lofi", "gentle", "tension"],
+        "forbid": {"edm", "phonk", "horror"},
+        "prefer_use": ("khoa hoc", "thi nghiem", "giai thich", "cong nghe"),
+    },
+    "pet": {
+        "defaults": ["funny", "upbeat", "gentle", "lofi", "tension"],
+        "forbid": {"edm", "phonk", "horror"},
+        "prefer_use": ("cho meo", "tinh huong ngo", "hai", "vlog"),
+    },
+    "beach": {
+        "defaults": ["lofi", "gentle", "upbeat"],
+        "forbid": {"edm", "phonk", "horror", "tension", "epic", "funny"},
+        "prefer_use": ("du lich", "doi thuong", "thu gian", "vlog"),
+    },
+    "gaming": {
+        "defaults": ["funny", "edm", "upbeat", "tension", "epic", "phonk"],
+        "forbid": set(),
+        "prefer_use": ("gameplay", "game", "highlight", "boss", "meme", "ruot duoi"),
+    },
+    "general": {
+        "defaults": ["upbeat", "lofi", "gentle", "curious"],
+        "forbid": {"edm", "phonk"},
+        "prefer_use": (),
+    },
+}
+
+_EDM_TRACK_SIGNATURES = (
+    "thefatrat", "unity_thefatrat", "feint", "my_sunset", "k391", "k-391",
+    "summertime_sunshine", "paris_else", "vicetone", "nevada", "cartoon_jeja",
+    "on_and_on", "nu_cuoi_cua_co_ay", "brodie_barclay", "you_dont_know_me",
+    "despair_looked_at_her", "bad_style_time_back", "phonk",
+)
+
+
+def _resolve_niche_group(translation_mode: str = "", profile_slug: str = "") -> str:
+    mode_low = _strip_accents(translation_mode).lower().strip()
+    prof_low = _strip_accents(profile_slug).lower().strip()
+    combined = f"{mode_low} {prof_low}"
+    if any(k in combined for k in ("gaming", "game_thu", "esport", "gamer")):
+        return "gaming"
+    if any(k in combined for k in ("cooking", "ngon_nhu_me_nau", "am_thuc", "bep")):
+        return "cooking"
+    if any(k in combined for k in ("cleaning", "nghien_sach")):
+        return "cleaning"
+    if any(k in combined for k in ("dung_tin_doi_mat", "ao_thuat", "magic")):
+        return "magic"
+    if any(k in combined for k in ("science", "sao_no_chay_duoc", "tam_chuyen")):
+        return "science"
+    if any(k in combined for k in ("pet", "cho_meo", "o_meo", "dong_vat")):
+        return "pet"
+    if any(k in combined for k in ("san_anh_bo_bien", "beach")):
+        return "beach"
+    if any(k in combined for k in ("life_hacks", "hay_ho_moi_ngay", "sam_do_moi", "lua_do_ngon", "loay_hoay", "nhat_lai_shop")):
+        return "lifestyle"
+    return "general"
+
+
+def is_gaming_context(translation_mode: str = "", profile_slug: str = "") -> bool:
+    """EDM and Phonk tracks are strictly restricted to Gaming / Esport contexts."""
+    return _resolve_niche_group(translation_mode, profile_slug) == "gaming"
+
+
+def is_edm_track(
+    filename: str,
+    display_name: str = "",
+    meta: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Identify energetic electronic/EDM/DnB tracks so non-gaming niches never accidentally pick them."""
+    if isinstance(meta, dict):
+        cat_raw = str(meta.get("category") or "").strip().lower()
+        if cat_raw == "edm":
+            return True
+        if cat_raw in ("lofi", "gentle", "sad", "horror", "curious", "funny"):
+            return False
+        mood_ascii = _strip_accents(str(meta.get("mood") or "")).lower()
+        use_ascii = _strip_accents(str(meta.get("when_to_use") or "")).lower()
+        desc_ascii = _strip_accents(str(meta.get("description_vi") or "")).lower()
+        # Keep gentle electronic science beds ("dien tu nhe", "dien tu to mo") out of EDM
+        if any(k in mood_ascii for k in ("dien tu nhe", "dien tu to mo")):
+            return False
+        if re.search(r"\b(edm|dnb|dubstep|ncs|electronic pop)\b", f"{mood_ascii} {desc_ascii}"):
+            return True
+        if "dien tu phap" in mood_ascii:
+            return True
+        if use_ascii and any(k in use_ascii for k in ("gameplay", "highlight")) and "vlog" not in use_ascii and "doi song" not in use_ascii:
+            return True
+    combined_ascii = _strip_accents(f"{filename or ''} {display_name or ''}").lower()
+    norm_under = re.sub(r"[^a-z0-9]+", "_", combined_ascii)
+    return any(sig in combined_ascii or sig in norm_under for sig in _EDM_TRACK_SIGNATURES)
 
 
 def _strip_accents(text: str) -> str:
@@ -180,8 +311,13 @@ def is_likely_vocal_track(
     meta: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Detect whether a track is likely a vocal song (to exclude from background narration beds)."""
-    if isinstance(meta, dict) and "has_vocal" in meta:
-        return bool(meta.get("has_vocal"))
+    if isinstance(meta, dict):
+        vocal_check_ascii = _strip_accents(str(meta.get("vocal_check") or "")).lower().strip()
+        license_ascii = _strip_accents(str(meta.get("license") or "")).lower()
+        if vocal_check_ascii.startswith("co loi") or re.search(r"\bvocal\b", license_ascii):
+            return True
+        if "has_vocal" in meta:
+            return bool(meta.get("has_vocal"))
     fn_low = str(filename or "").lower().strip()
     combined = f"{fn_low} {str(display_name or '').lower()}".strip()
     combined_ascii = _strip_accents(combined)
@@ -381,6 +517,10 @@ def _clean_bgm_display_name(filename: str) -> str:
 def _infer_bgm_category(filename: str) -> str:
     low = (filename or "").lower()
     low_ascii = _strip_accents(low)
+    if is_edm_track(filename):
+        if any(k in low_ascii for k in ("phonk", "drift", "bad-style", "bad style", "despair")):
+            return "phonk"
+        return "edm"
     for prefix in sorted(BGM_CATEGORY_LABELS.keys(), key=len, reverse=True):
         if low.startswith(prefix):
             return prefix
@@ -405,6 +545,30 @@ def _infer_bgm_category(filename: str) -> str:
     if "chill" in low_ascii or "lofi" in low_ascii:
         return "lofi"
     return "custom"
+
+
+def _effective_item_category(it: Dict[str, Any]) -> str:
+    fname = str(it.get("filename") or "").strip()
+    disp = str(it.get("name") or "").strip()
+    raw_cat = str(it.get("category") or _infer_bgm_category(fname)).strip().lower()
+    if raw_cat in ("", "upbeat", "custom") and is_edm_track(fname, disp, it):
+        return "edm"
+    return raw_cat or "custom"
+
+
+def _normalize_manifest_item(it: Dict[str, Any]) -> Dict[str, Any]:
+    fname = str(it.get("filename") or "").strip()
+    disp = str(it.get("name") or _clean_bgm_display_name(fname)).strip()
+    cat = _effective_item_category(it)
+    it["category"] = cat
+    it["has_vocal"] = is_likely_vocal_track(fname, disp, it)
+    tags = [str(t).strip() for t in (it.get("tags") or []) if str(t).strip()]
+    if cat == "edm":
+        tags = [t for t in tags if t.lower() != "upbeat"]
+    if cat and cat not in tags:
+        tags.insert(0, cat)
+    it["tags"] = tags
+    return it
 
 
 def _resolve_local_rel_path(item: Dict[str, Any]) -> str:
@@ -502,7 +666,7 @@ def sync_bgm_manifest(
             tags = [str(t).strip() for t in (meta.get("tags") or [cat]) if str(t).strip()]
             if cat and cat not in tags:
                 tags.insert(0, cat)
-            items.append({
+            items.append(_normalize_manifest_item({
                 **meta,
                 "id": str(meta.get("id") or f"mus-live-{idx:03d}"),
                 "filename": fname,
@@ -516,13 +680,13 @@ def sync_bgm_manifest(
                 "mood": str(meta.get("mood") or ""),
                 "tags": tags,
                 "duration_sec": float(meta.get("duration_sec") or 0.0),
-            })
+            }))
     else:
         for raw_it in meta_by_filename.values():
             fname = str(raw_it.get("filename") or "").strip()
             cat = str(raw_it.get("category") or _infer_bgm_category(fname)).strip()
             disp = str(raw_it.get("name") or _clean_bgm_display_name(fname)).strip()
-            items.append({
+            items.append(_normalize_manifest_item({
                 **raw_it,
                 "filename": fname,
                 "name": disp,
@@ -531,7 +695,7 @@ def sync_bgm_manifest(
                 "local_rel_path": str(raw_it.get("local_rel_path") or fname),
                 "drive_file_id": str(raw_it.get("drive_file_id") or "").strip(),
                 "tags": [str(t).strip() for t in (raw_it.get("tags") or [cat]) if str(t).strip()],
-            })
+            }))
 
     payload = {
         "folder_id": fid,
@@ -623,12 +787,10 @@ def get_bgm_catalog(
     seen_files = set()
 
     for it in raw_items:
+        _normalize_manifest_item(it)
         fname = str(it.get("filename") or "").strip()
         seen_files.add(fname.lower())
-        cat = str(it.get("category") or _infer_bgm_category(fname)).strip()
-        it["category"] = cat
-        if "has_vocal" not in it:
-            it["has_vocal"] = is_likely_vocal_track(fname, str(it.get("name") or ""), it)
+        cat = str(it.get("category") or "custom").strip()
         by_cat.setdefault(cat, []).append(it)
 
     if include_local_only and not manifest.get("live_synced") and not raw_items and bgm_dir.is_dir():
@@ -734,48 +896,81 @@ def infer_bgm_mood_from_script(
     story_context: str = "",
     segments: Optional[List[Dict[str, Any]]] = None,
     translation_mode: str = "genz_viet",
+    profile_slug: str = "",
     script_bgm_mood: Optional[Any] = None,
     script_bgm_reason: str = "",
 ) -> Tuple[List[str], str]:
-    """Derive prioritized BGM category tags + human reason from script text, story_context, Gemini hint, and tone."""
+    """Derive prioritized BGM category tags + human reason from script text, story_context, Gemini hint, and niche rules."""
     seg_texts = [
         str(s.get("vi_text") or s.get("vi") or s.get("text") or "").strip()
         for s in (segments or [])[:25]
         if isinstance(s, dict)
     ]
     raw_blob = f"{title} {caption} {story_context} {' '.join(seg_texts)}".strip()
+    raw_low = raw_blob.lower()
     blob_ascii = _strip_accents(raw_blob).lower()
+
+    niche_key = _resolve_niche_group(translation_mode, profile_slug)
+    niche_rule = NICHE_BGM_RULES.get(niche_key, NICHE_BGM_RULES["general"])
+    forbidden_cats = set(niche_rule.get("forbid") or set())
+    niche_defaults = list(niche_rule.get("defaults") or ["upbeat", "lofi", "gentle"])
 
     ordered_moods: List[str] = []
     reasons: List[str] = []
 
     def _push(tag: str) -> None:
         t = _normalize_bgm_category_name(tag) or str(tag or "").strip().lower()
-        if t and t not in ordered_moods:
+        if t and t not in forbidden_cats and t not in ordered_moods:
             ordered_moods.append(t)
 
-    def _has_kw(keywords: tuple[str, ...]) -> bool:
+    def _has_kw_exact(keywords: tuple[str, ...]) -> bool:
         for kw in keywords:
-            k = kw.strip()
+            k = kw.strip().lower()
+            if k and re.search(rf"(?<!\w){re.escape(k)}(?!\w)", raw_low):
+                return True
+        return False
+
+    def _has_kw_ascii(keywords: tuple[str, ...]) -> bool:
+        for kw in keywords:
+            k = kw.strip().lower()
             if k and re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", blob_ascii):
                 return True
         return False
 
-    # 1. Strong content-concept rules from actual script keywords (override generic tone defaults)
-    horror_kw = ("kinh di", "rung ron", "am anh", "ma mi", "con ma", "bong ma", "xac song", "zombie", "nghia dia", "ma quy", "con quy", "hu doa", "ma am")
-    chase_kw = ("ca map", "ruot duoi", "duoi theo", "chay ban song", "sap sap", "thoat hiem", "dung tim", "nguy hiem", "qua bay", "boss", "quai vat", "giet")
-    funny_kw = ("thi cu", "quay cop", "tau hai", "cuoi", "tu huy", "bop team", "vo tri", "ca khia", "con dung cai nit", "ao ma", "toang", "het cuu", "ngao", "hai huoc", "bua", "troll")
-    sad_kw = ("tram cam", "khoc", "toi nghiep", "bo roi", "co don", "roi nuoc mat", "xot xa", "nghen ngao")
-    science_kw = ("vat ly", "nguyen ly", "thi nghiem", "co che", "ap suat", "tu truong", "dien tich", "tai sao", "vi sao", "khoa hoc", "kham pha", "bi an", "ky la", "su that")
-    cooking_kw = ("nau an", "chien", "thit kho", "uop", "chao nong", "hao com", "mon ngon", "hap tom")
-    cleaning_kw = ("don nha", "don bep", "sach bong", "bai rac", "bua bon", "cai tao", "lot xac")
+    # 1. Strong content-concept rules (matching accented Vietnamese to prevent "bữa cơm"->"bựa", "cuối cùng"->"cười")
+    horror_kw_vi = (
+        "kinh dị", "rùng rợn", "ma mị", "con ma", "bóng ma", "xác sống",
+        "nghĩa địa", "ma quỷ", "con quỷ", "hù dọa", "ma ám", "căn nhà ma", "chuyện ma",
+    )
+    horror_kw_en = ("zombie", "horror", "creepy", "ghost", "jumpscare")
+    chase_kw_vi = (
+        "cá mập", "rượt đuổi", "đuổi theo", "chạy bán sống", "thoát hiểm",
+        "đứng tim", "nguy hiểm", "quái vật",
+    )
+    chase_kw_en = ("boss", "speedrun", "clutch")
+    funny_kw_vi = (
+        "thi cử", "quay cóp", "tấu hài", "cười xỉu", "cười ỉa", "tự hủy",
+        "bóp team", "vô tri", "cà khịa", "còn đúng cái nịt", "ảo ma",
+        "hết cứu", "ngáo ngơ", "hài hước", "hài xỉu", "lầy lội", "bựa",
+    )
+    funny_kw_en = ("troll", "meme", "funny")
+    sad_kw_vi = ("trầm cảm", "tội nghiệp", "bỏ rơi", "cô đơn", "rơi nước mắt", "xót xa", "nghẹn ngào")
+    science_kw_vi = (
+        "vật lý", "nguyên lý", "thí nghiệm", "cơ chế", "áp suất", "từ trường",
+        "điện tích", "tại sao", "vì sao", "khoa học", "khám phá", "bí ẩn", "kỳ lạ",
+    )
+    cooking_kw_vi = (
+        "nấu ăn", "bữa cơm", "cơm chiên", "thịt kho", "chiên giòn", "ba chỉ",
+        "chảo nóng", "hao cơm", "món ngon", "hấp tôm", "công thức", "xào", "nước mắm",
+    )
+    cleaning_kw_vi = ("dọn nhà", "dọn bếp", "sạch bóng", "bãi rác", "bừa bộn", "cải tạo", "lột xác")
 
     tone_key = str(translation_mode or "genz_viet").strip().lower()
-    if _has_kw(horror_kw):
+    if (_has_kw_exact(horror_kw_vi) or _has_kw_ascii(horror_kw_en)) and "horror" not in forbidden_cats:
         _push("horror")
         _push("tension")
         reasons.append("Nội dung mang yếu tố kinh dị/ma")
-    elif _has_kw(chase_kw):
+    elif _has_kw_exact(chase_kw_vi) or _has_kw_ascii(chase_kw_en):
         if tone_key in ("gaming_comedy", "funny", "pet_drama"):
             _push("funny")
             _push("tension")
@@ -784,32 +979,33 @@ def infer_bgm_mood_from_script(
         else:
             _push("tension")
             _push("epic")
+            _push("curious")
             reasons.append("Tình huống rượt đuổi/kịch tính")
-    elif _has_kw(funny_kw):
+    elif (_has_kw_exact(funny_kw_vi) or _has_kw_ascii(funny_kw_en)) and "funny" not in forbidden_cats:
         _push("funny")
         _push("upbeat")
         reasons.append("Tình huống hài hước/cà khịa")
-    elif _has_kw(sad_kw):
+    elif _has_kw_exact(sad_kw_vi) and "sad" not in forbidden_cats:
         _push("gentle")
         _push("sad")
         reasons.append("Mạch chuyện cảm xúc/xót xa")
-    elif _has_kw(science_kw):
+    elif _has_kw_exact(science_kw_vi):
         _push("curious")
         _push("lofi")
         _push("gentle")
         reasons.append("Giải thích nguyên lý/khoa học")
-    elif _has_kw(cooking_kw):
+    elif _has_kw_exact(cooking_kw_vi):
         _push("lofi")
-        _push("upbeat")
         _push("gentle")
-        reasons.append("Ẩm thực/nấu ăn ấm áp")
-    elif _has_kw(cleaning_kw):
         _push("upbeat")
+        reasons.append("Ẩm thực/nấu ăn ấm áp")
+    elif _has_kw_exact(cleaning_kw_vi):
         _push("lofi")
+        _push("upbeat")
         _push("gentle")
         reasons.append("Dọn dẹp/cải tạo không gian")
 
-    # 2. Gemini script-level mood tags (place right after hard horror override, or first if no keyword matched)
+    # 2. Gemini script-level mood tags (respecting niche_forbid: non-gaming never accepts edm/phonk)
     raw_hints: List[str] = []
     if isinstance(script_bgm_mood, str):
         raw_hints = [x.strip() for x in re.split(r"[,;/|]+", script_bgm_mood) if x.strip()]
@@ -817,7 +1013,6 @@ def infer_bgm_mood_from_script(
         raw_hints = [str(x).strip() for x in script_bgm_mood if str(x).strip()]
     if raw_hints:
         if "horror" not in ordered_moods:
-            # Let Gemini's direct understanding of the full video lead unless horror override fired
             prior = list(ordered_moods)
             ordered_moods = []
             for h in raw_hints:
@@ -830,8 +1025,10 @@ def infer_bgm_mood_from_script(
         if script_bgm_reason:
             reasons.insert(0, str(script_bgm_reason).strip())
 
-    # 3. Tone defaults as safe fallback
-    for dt in TONE_DEFAULT_BGM_MOODS.get(tone_key, ["upbeat", "lofi", "gentle"]):
+    # 3. Tone + Niche defaults as safe fallback
+    for dt in TONE_DEFAULT_BGM_MOODS.get(tone_key, []):
+        _push(dt)
+    for dt in niche_defaults:
         _push(dt)
 
     reason_text = "; ".join(dict.fromkeys(r for r in reasons if r)) or f"Phù hợp tone {tone_key}"
@@ -854,7 +1051,7 @@ def select_bgm_for_script(
     manifest_path: Optional[Path] = None,
     bgm_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Choose the best Drive-only BGM track for a video AFTER script/TTS generation based on context."""
+    """Choose the best Drive-only BGM track for a video AFTER script/TTS generation based on context & niche guardrails."""
     manifest_path = manifest_path or BGM_MANIFEST_PATH
     bgm_dir = bgm_dir or BGM_DIR
     choice = str(bgm_choice or "auto_ai").strip()
@@ -863,17 +1060,36 @@ def select_bgm_for_script(
         return None
 
     manifest = load_bgm_manifest(auto_sync=True, manifest_path=manifest_path)
-    drive_items = [dict(it) for it in (manifest.get("items") or []) if str(it.get("filename") or "").strip()]
+    drive_items = [_normalize_manifest_item(dict(it)) for it in (manifest.get("items") or []) if str(it.get("filename") or "").strip()]
     if not drive_items:
         return None
 
-    for it in drive_items:
-        it["category"] = str(it.get("category") or _infer_bgm_category(it["filename"])).strip()
-        it["has_vocal"] = bool(it.get("has_vocal")) or is_likely_vocal_track(
-            it["filename"], str(it.get("name") or ""), {k: v for k, v in it.items() if k != "has_vocal"}
-        )
-
     recent_set = {str(fn).strip().lower() for fn in (recent_filenames or []) if str(fn).strip()}
+    gaming_ok = is_gaming_context(translation_mode, profile_slug)
+    niche_key = _resolve_niche_group(translation_mode, profile_slug)
+    niche_rule = NICHE_BGM_RULES.get(niche_key, NICHE_BGM_RULES["general"])
+    forbidden_cats = set(niche_rule.get("forbid") or set())
+    prefer_use = tuple(niche_rule.get("prefer_use") or ())
+
+    def _matches_prefer(it: Dict[str, Any]) -> bool:
+        if not prefer_use:
+            return False
+        use_ascii = _strip_accents(f"{it.get('when_to_use') or ''} {it.get('mood') or ''}").lower()
+        return any(k in use_ascii for k in prefer_use)
+
+    def _is_niche_compatible(it: Dict[str, Any]) -> bool:
+        cat_l = str(it.get("category") or "").strip().lower()
+        if cat_l in forbidden_cats:
+            return False
+        if not gaming_ok:
+            if cat_l in ("edm", "phonk") or is_edm_track(str(it.get("filename") or ""), str(it.get("name") or ""), it):
+                return False
+            # Exclude gameplay-tailored tracks (e.g. "gameplay vui") from calm lifestyle/cooking/beach niches
+            if niche_key in ("cooking", "cleaning", "beach", "lifestyle"):
+                use_ascii = _strip_accents(str(it.get("when_to_use") or "")).lower()
+                if "gameplay" in use_ascii and "doi song" not in use_ascii and "nau an" not in use_ascii:
+                    return False
+        return True
 
     def _pick_from_pool(pool: List[Dict[str, Any]], *, allow_recent_fallback: bool = True) -> Optional[Dict[str, Any]]:
         if not pool:
@@ -881,8 +1097,16 @@ def select_bgm_for_script(
         fresh = [it for it in pool if str(it.get("filename") or "").lower() not in recent_set]
         if not fresh and not allow_recent_fallback:
             return None
-        cands = list(fresh or pool)
-        random.shuffle(cands)
+        base_cands = list(fresh or pool)
+        if prefer_use:
+            pref = [it for it in base_cands if _matches_prefer(it)]
+            rest = [it for it in base_cands if not _matches_prefer(it)]
+            random.shuffle(pref)
+            random.shuffle(rest)
+            cands = pref + rest
+        else:
+            cands = base_cands
+            random.shuffle(cands)
         for cand in cands:
             resolved = _materialize_track_item(cand, oauth_token=oauth_token, bgm_dir=bgm_dir)
             if resolved:
@@ -918,59 +1142,68 @@ def select_bgm_for_script(
             picked["mood_tags"] = [tag_key]
             picked["reason"] = f"Theo tag Drive `{tag_key}`"
             return picked
+        return None
 
-    # 3. Pure random across safe Drive catalog (always prefers unplayed tracks not in recent_set)
+    # 3. Pure random across niche-safe non-vocal Drive catalog
     drive_inst = [it for it in drive_items if not it.get("has_vocal")]
-    safe_drive = [it for it in drive_inst if not _match_item_category(it, "horror")]
+    niche_inst = [it for it in drive_inst if _is_niche_compatible(it)]
+    safe_niche = [it for it in niche_inst if not _match_item_category(it, "horror")]
+    safe_drive = [
+        it for it in drive_inst
+        if not _match_item_category(it, "horror")
+        and (gaming_ok or (str(it.get("category") or "").lower() not in ("edm", "phonk") and not is_edm_track(str(it.get("filename") or ""), str(it.get("name") or ""), it)))
+    ]
     if low == "random":
         picked = (
-            _pick_from_pool(safe_drive, allow_recent_fallback=False)
-            or _pick_from_pool(drive_inst, allow_recent_fallback=False)
+            _pick_from_pool(safe_niche, allow_recent_fallback=False)
+            or _pick_from_pool(safe_drive, allow_recent_fallback=False)
+            or _pick_from_pool(safe_niche)
             or _pick_from_pool(safe_drive)
             or _pick_from_pool(drive_inst)
             or _pick_from_pool(drive_items)
         )
         if picked:
             picked["mood_tags"] = [picked["category"]]
-            picked["reason"] = "Chọn ngẫu nhiên bài mới từ kho Drive"
+            picked["reason"] = "Chọn ngẫu nhiên bài phù hợp từ kho Drive"
             return picked
         return None
 
-    # 4. AI Concept / Context selection across Drive catalog (strictly prefer fresh tracks across moods before repeating)
+    # 4. AI Concept / Context selection strictly constrained within niche_inst
     moods, reason_text = infer_bgm_mood_from_script(
         title=title,
         caption=caption,
         story_context=story_context,
         segments=segments,
         translation_mode=translation_mode,
+        profile_slug=profile_slug,
         script_bgm_mood=script_bgm_mood,
         script_bgm_reason=script_bgm_reason,
     )
 
+    candidate_pool = niche_inst or safe_drive or drive_inst
+
+    # Pass A: Fresh (not in recent_filenames) track matching ordered moods within niche-safe pool
     for mood in moods:
-        d_cands = [it for it in drive_inst if _match_item_category(it, mood)]
+        d_cands = [it for it in candidate_pool if _match_item_category(it, mood)]
         picked = _pick_from_pool(d_cands, allow_recent_fallback=False)
         if picked:
             picked["mood_tags"] = moods
             picked["reason"] = reason_text
             return picked
 
-    picked_fresh_safe = _pick_from_pool(safe_drive, allow_recent_fallback=False)
-    if picked_fresh_safe:
-        picked_fresh_safe["mood_tags"] = moods
-        picked_fresh_safe["reason"] = reason_text
-        return picked_fresh_safe
-
+    # Pass B: Reuse track within ordered moods of the niche (stay in genre rather than jumping to random/EDM!)
     for mood in moods:
-        d_cands = [it for it in drive_inst if _match_item_category(it, mood)]
+        d_cands = [it for it in candidate_pool if _match_item_category(it, mood)]
         picked = _pick_from_pool(d_cands, allow_recent_fallback=True)
         if picked:
             picked["mood_tags"] = moods
             picked["reason"] = reason_text
             return picked
 
-    # Last safe Drive-only fallback: exclude horror when script wasn't horror
-    picked = _pick_from_pool(safe_drive) or _pick_from_pool(drive_inst) or _pick_from_pool(drive_items)
+    # Pass C: Any fresh/existing niche-safe instrumental track (excluding horror unless horror mood)
+    allow_horror = "horror" in moods
+    fallback_pool = candidate_pool if allow_horror else (safe_niche or safe_drive or candidate_pool)
+    picked = _pick_from_pool(fallback_pool, allow_recent_fallback=False) or _pick_from_pool(fallback_pool) or _pick_from_pool(drive_inst)
     if picked:
         picked["mood_tags"] = moods
         picked["reason"] = reason_text

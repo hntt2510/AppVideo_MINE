@@ -2161,7 +2161,7 @@ def extract_and_translate_segments(
             meta_step = "5." if multi_voice_enabled else "4."
             bgm_rule = (
                 " Kèm 'story_context' (1-2 câu tiếng Việt tóm tắt bối cảnh/trò chơi/tình huống thật và xưng hô thống nhất), "
-                "'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, tension, horror, epic, lofi, curious, gentle, sad, phonk) và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung."
+                "'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, edm, tension, horror, epic, lofi, curious, gentle, sad, phonk — LƯU Ý: 'edm' và 'phonk' CHỈ dùng cho Game/Esport/Drift; video Nấu ăn/Gia đình/Đời sống/Mẹo vặt/Review đồ/Ảo thuật TUYỆT ĐỐI KHÔNG chọn 'edm' hay 'phonk') và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung."
                 if need_meta
                 else ""
             )
@@ -2318,7 +2318,7 @@ def extract_and_translate_segments(
         f"2. Mọi start_ms và end_ms PHẢI nằm trong khoảng [0, {max_total_ms}] khớp đúng thời điểm người nói cất lời (hoặc nhịp hình nếu ít thoại).\n"
         f"3. Với mỗi đoạn, điền 'original_text' (ngôn ngữ gốc hoặc mô tả cảnh ngắn) và 'vi_text'. {pacing_rule}\n"
         f"{speaker_prompt_rule}"
-        f"{meta_step_full} {meta_rules} Kèm 'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, tension, horror, epic, lofi, curious, gentle, sad, phonk) và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung.\n"
+        f"{meta_step_full} {meta_rules} Kèm 'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, edm, tension, horror, epic, lofi, curious, gentle, sad, phonk — LƯU Ý: 'edm' và 'phonk' CHỈ dùng cho Game/Esport/Drift; video Nấu ăn/Gia đình/Đời sống/Mẹo vặt/Review đồ/Ảo thuật TUYỆT ĐỐI KHÔNG chọn 'edm' hay 'phonk') và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung.\n"
         "Trả về JSON chuẩn theo cấu trúc:\n"
         f'{{"video_title": "...", "video_caption": "...", "hashtags": "...", "bgm_mood": ["funny", "tension"], "bgm_reason": "...", "segments": [{{"id": 1, "start_ms": 0, "end_ms": 3200, "original_text": "...", "vi_text": "..."{speaker_json_sample}}}]}}'
     )
@@ -3754,7 +3754,7 @@ def compute_effective_subtitle_layout(
             if isinstance(b, dict) and b.get("y_percent") is not None and b.get("height_percent") is not None
         ]
         # Clean vertical video (no subtitle mask / note-only auto-skipped): place clean lower-center subs (like Image 3)
-        if not valid_boxes and (raw_pos_mode == "auto_by_aspect" or float(mask_y_percent or 0.76) < 0.60):
+        if not valid_boxes and ((mask_boxes is not None and raw_pos_mode == "auto_by_aspect") or float(mask_y_percent or 0.76) < 0.60):
             return {"subtitle_y_percent": 0.875, "margin_l": 60, "margin_r": 60, "mode": "clean_lower_center"}
         # Prefer explicit bottom_sub (>= 45% height) and pick widest/most representative box
         target_box: Dict[str, Any]
