@@ -4619,6 +4619,7 @@ def run_reup_pipeline(
     stage_cb: Optional[Callable[[str, Optional[str]], None]] = None,
     reup_settings: Optional[Dict] = None,
     profile_slug: str = "default",
+    profile_name: str = "",
     log_cb: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
 ) -> Dict:
     """Chạy trọn vẹn quy trình Reup 1 video từ URL theo Reup Settings độc lập (hỗ trợ Profile & Dynamic OCR)."""
@@ -5127,6 +5128,7 @@ def run_reup_pipeline(
                     "source": "reup",
                     "vault": "reup",
                     "profile_slug": str(profile_slug or "default"),
+                    "profile_name": str(profile_name or profile_slug or "default"),
                     "title": str(script_data.get("video_title") or ""),
                     "duration_sec": round(float(dur_sec or 0.0), 2),
                     "video_file": os.path.basename(out_mp4),

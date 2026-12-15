@@ -288,3 +288,96 @@ def test_sparse_visual_mode_minimum_two_lines_guard(tmp_path, monkeypatch):
     assert res["segments"][1]["id"] == 2
     assert res["segments"][1]["start_ms"] >= 20000
     assert "Tua lại" in res["segments"][1]["vi_text"]
+
+
+def test_run_reup_pipeline_accepts_profile_name_and_real_module_routes_to_reup_studio(tmp_path, monkeypatch):
+    import inspect
+    import threading
+    import app_ui
+    import reup_pipeline
+    import reup_studio
+    import vault_manager
+    import video_lifecycle_store as vls
+    from test_18_creator_reup_phase1 import _build_douyin_v1_payload
+
+    sig = inspect.signature(reup_pipeline.run_reup_pipeline)
+    assert "profile_name" in sig.parameters
+    assert sig.parameters["profile_name"].default == ""
+
+    app_ui.reset_creator_reup_runtime_for_tests(data_dir=str(tmp_path / "cr"))
+    work_root = tmp_path / "reup_work"
+    final_dir = tmp_path / "final"
+    prof_path = tmp_path / "vault_profiles.json"
+    rs_path = tmp_path / "reup_settings.json"
+    rps_path = tmp_path / "reup_profile_settings.json"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("REUP_STUDIO_WORK_DIR", str(work_root))
+    monkeypatch.setenv("REUP_SETTINGS_PATH", str(rs_path))
+    monkeypatch.setenv("REUP_PROFILE_SETTINGS_PATH", str(rps_path))
+    monkeypatch.setattr(app_ui, "FINAL_DIR", str(final_dir))
+    monkeypatch.setattr(app_ui, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(reup_pipeline, "REUP_WORK_DIR", str(work_root))
+    monkeypatch.setattr(reup_pipeline, "FINAL_DIR", str(final_dir))
+    monkeypatch.setattr(vault_manager, "DEFAULT_PROFILES_PATH", prof_path)
+    monkeypatch.setattr(vls, "DEFAULT_REGISTRY_PATH", tmp_path / "lifecycle.json")
+    monkeypatch.setattr(vls, "_load_db_registry_payload", lambda: None)
+    monkeypatch.setattr(vls, "_save_db_registry_payload", lambda *_a, **_kw: None)
+
+    stage_calls = []
+    done_ev = threading.Event()
+
+    def _mock_prepare(job_id, custom_cookies="", creator_store=None):
+        stage_calls.append(("prepare", job_id))
+        return {"job_id": job_id, "status": "prepared"}
+
+    def _mock_render(job_id, creator_store=None):
+        stage_calls.append(("render", job_id))
+        done_ev.set()
+        return {"job_id": job_id, "status": "done"}
+
+    monkeypatch.setattr(reup_studio, "run_prepare_stage", _mock_prepare)
+    monkeypatch.setattr(reup_studio, "run_render_stage", _mock_render)
+    # Fail loudly if real module falls into legacy stub branch calling run_reup_pipeline directly
+    monkeypatch.setattr(
+        reup_pipeline,
+        "run_reup_pipeline",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Should route to reup_studio 2-stage flow")),
+    )
+
+    client = app_ui.app.test_client()
+    payload = _build_douyin_v1_payload(
+        creator_id="c_ngon",
+        items=[{
+            "video_id": "7621486640108701163",
+            "creator_id": "c_ngon",
+            "creator_name": "Ngon Như Mẹ Nấu",
+            "video_url": "https://www.douyin.com/video/7621486640108701163",
+            "content_type": "video",
+            "title": "Test Ngon Nhu Me Nau",
+            "likes": 25000,
+            "duration_seconds": 30,
+            "published_at": "2026-12-15 22:00",
+        }],
+    )
+    payload["creator"]["creator_name"] = "Ngon Như Mẹ Nấu"
+    imp_resp = client.post(
+        "/api/creator_reup/import_json",
+        json={"json_text": json.dumps(payload), "file_name": "ngon.json", "reference_time": "2026-12-15T22:30:00+07:00"},
+    )
+    assert imp_resp.status_code == 200, imp_resp.get_json()
+    vkey = "douyin:7621486640108701163"
+    assert client.post("/api/creator_reup/videos/rights", json={"video_keys": [vkey], "rights_status": "approved_for_reup"}).status_code == 200
+
+    try:
+        resp = client.post("/api/creator_reup/run_selected", json={"video_keys": [vkey]})
+        assert resp.status_code == 200, resp.get_json()
+        jids = resp.get_json()["reup_studio_job_ids"]
+        assert len(jids) == 1
+        assert done_ev.wait(timeout=10), f"Timed out waiting for 2-stage routing: {stage_calls}"
+        assert stage_calls == [("prepare", jids[0]), ("render", jids[0])]
+    finally:
+        if getattr(app_ui, "_creator_reup_executor", None) is not None:
+            app_ui._creator_reup_executor.shutdown(wait=True)
+            app_ui._creator_reup_executor = None

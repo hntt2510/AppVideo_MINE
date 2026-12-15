@@ -22617,7 +22617,7 @@ def api_creator_reup_run_selected():
                 "creator_job_id": job_id,
             })
 
-            if hasattr(reup_mod, "run_reup_pipeline") and not hasattr(reup_mod, "download_reup_source"):
+            if hasattr(reup_mod, "run_reup_pipeline") and not hasattr(reup_mod, "download_video_from_url"):
                 def _legacy_log_cb(msg, pct=None, step_msg=None):
                     _append_sj_log(msg, progress=pct, step_msg=step_msg)
                 res = reup_mod.run_reup_pipeline(
