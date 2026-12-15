@@ -80,10 +80,15 @@ def build_genz_reup_prompt_guidelines(
     translation_mode: str = "genz_viet",
     *,
     chunk_position: str = "full",
+    rotate_hook: bool = False,
 ) -> str:
     """Return data-driven Transcreation guidelines for the requested `translation_mode` and chunk position."""
     import reup_translation_profiles
-    return reup_translation_profiles.build_prompt_block(translation_mode, chunk_position=chunk_position)
+    return reup_translation_profiles.build_prompt_block(
+        translation_mode,
+        chunk_position=chunk_position,
+        rotate_hook=rotate_hook,
+    )
 
 
 def build_reup_metadata_prompt_guidelines(translation_mode: str = "genz_viet") -> str:

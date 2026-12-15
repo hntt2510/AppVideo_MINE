@@ -8,17 +8,23 @@ and sample-dialogue templates across any current or future page without hardcodi
 from __future__ import annotations
 
 import copy
+import csv
+import io
 import json
 import os
 import re
 import threading
+import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_PROFILES_PATH = BASE_DIR / "data" / "translation_profiles.json"
+DEFAULT_HOOK_ROTATION_STATE_PATH = BASE_DIR / "data" / "hook_rotation_state.json"
 
 _PROFILES_LOCK = threading.Lock()
+_HOOK_ROTATION_LOCK = threading.Lock()
+_MEMORY_HOOK_ROTATION_STATE: Dict[str, int] = {}
 
 MODE_ALIASES: Dict[str, str] = {
     "literal": "natural",
@@ -33,10 +39,17 @@ EDITABLE_TEXT_FIELDS = (
     "rhythm_rules",
     "pronoun_policy",
     "profanity_policy",
+    "preferred_words",
     "forbidden_rules",
     "title_hashtag_guide",
+    "gemini_translation_rules",
+    "render_notes",
     "sample_dialogues",
 )
+
+OPTIONAL_LIST_FIELDS = ("hook_list",)
+OPTIONAL_BOOL_FIELDS = ("hook_rotation", "sparse_visual_mode")
+OPTIONAL_STR_FIELDS = ("display_name", "default_hashtags")
 
 
 def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
@@ -630,10 +643,55 @@ def normalize_mode_key(translation_mode: str) -> str:
     return MODE_ALIASES.get(key, key)
 
 
+def _normalize_profile_optional_fields(prof: Dict[str, Any], source_prof: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Ensure every profile dict has consistent editable + structured optional keys."""
+    for field in EDITABLE_TEXT_FIELDS:
+        if field not in prof or not isinstance(prof.get(field), str):
+            prof[field] = str(prof.get(field) or "")
+    if isinstance(source_prof, dict):
+        for field in EDITABLE_TEXT_FIELDS:
+            if field in source_prof and isinstance(source_prof.get(field), str):
+                val = source_prof[field].strip()
+                if val or field not in prof:
+                    prof[field] = val
+        for field in OPTIONAL_STR_FIELDS:
+            if isinstance(source_prof.get(field), str):
+                prof[field] = source_prof[field].strip()
+        for field in OPTIONAL_BOOL_FIELDS:
+            if field in source_prof:
+                prof[field] = bool(source_prof[field])
+        if isinstance(source_prof.get("hook_list"), list):
+            prof["hook_list"] = [str(h).strip() for h in source_prof["hook_list"] if str(h).strip()]
+    for field in OPTIONAL_STR_FIELDS:
+        if field not in prof or not isinstance(prof.get(field), str):
+            prof[field] = str(prof.get(field) or "")
+    if not isinstance(prof.get("hook_list"), list):
+        prof["hook_list"] = []
+    if "hook_rotation" not in prof:
+        prof["hook_rotation"] = len(prof["hook_list"]) >= 2
+    if "sparse_visual_mode" not in prof:
+        prof["sparse_visual_mode"] = False
+    return prof
+
+
+def slugify_tone_id(name: str, fallback: str = "custom_tone") -> str:
+    """Convert Vietnamese display name into clean lowercase snake_case tone ID."""
+    raw = str(name or "").strip()
+    if not raw:
+        return fallback
+    raw = raw.replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", raw)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", no_marks.lower()).strip("_")
+    return slug or fallback
+
+
 def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Dict[str, Any]]:
     """Load editable translation profiles from JSON, seeding default file on first use."""
     target = _resolve_profiles_path(path)
     seeds = _build_seed_profiles()
+    for _sk, _sv in seeds.items():
+        _normalize_profile_optional_fields(_sv)
     with _PROFILES_LOCK:
         if not target.exists():
             try:
@@ -660,6 +718,14 @@ def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Di
             for field in EDITABLE_TEXT_FIELDS:
                 if isinstance(user_prof.get(field), str) and user_prof[field].strip():
                     prof[field] = user_prof[field].strip()
+            for field in OPTIONAL_STR_FIELDS:
+                if isinstance(user_prof.get(field), str) and user_prof[field].strip():
+                    prof[field] = user_prof[field].strip()
+            for field in OPTIONAL_BOOL_FIELDS:
+                if field in user_prof:
+                    prof[field] = bool(user_prof[field])
+            if isinstance(user_prof.get("hook_list"), list):
+                prof["hook_list"] = [str(h).strip() for h in user_prof["hook_list"] if str(h).strip()]
             if "enable_safety_fallback" in user_prof:
                 prof["enable_safety_fallback"] = bool(user_prof["enable_safety_fallback"])
             if isinstance(user_prof.get("safety_replacements"), list):
@@ -671,6 +737,7 @@ def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Di
                             "replacement": str(item.get("replacement") or "").strip(),
                         })
                 prof["safety_replacements"] = cleaned_rules
+            _normalize_profile_optional_fields(prof)
             merged[key] = prof
         else:
             merged[key] = copy.deepcopy(seed_prof)
@@ -678,7 +745,9 @@ def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Di
     # Preserve custom user-added profiles beyond the built-in seeds
     for key, user_prof in raw.items():
         if key not in merged and isinstance(user_prof, dict):
-            merged[key] = copy.deepcopy(user_prof)
+            prof_c = copy.deepcopy(user_prof)
+            _normalize_profile_optional_fields(prof_c)
+            merged[key] = prof_c
     return merged
 
 
@@ -686,7 +755,7 @@ def save_translation_profiles(
     profiles: Dict[str, Any],
     path: Optional[str | Path] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Persist user-edited or newly cloned voice/translation profiles to JSON."""
+    """Persist user-edited or newly cloned/imported voice/translation profiles to JSON."""
     target = _resolve_profiles_path(path)
     current = load_translation_profiles(target)
     if isinstance(profiles, dict):
@@ -697,9 +766,7 @@ def save_translation_profiles(
             if not k:
                 continue
             base = copy.deepcopy(current.get(k) or {"id": k, "label": k, "enable_safety_fallback": True, "safety_replacements": []})
-            for field in EDITABLE_TEXT_FIELDS:
-                if field in val and isinstance(val[field], str):
-                    base[field] = val[field].strip()
+            _normalize_profile_optional_fields(base, val)
             if "enable_safety_fallback" in val:
                 base["enable_safety_fallback"] = bool(val["enable_safety_fallback"])
             if isinstance(val.get("safety_replacements"), list):
@@ -731,11 +798,429 @@ def get_profile(translation_mode: str = "genz_viet", path: Optional[str | Path] 
     return profiles.get("genz_viet") or next(iter(profiles.values()))
 
 
+def _strip_sheet_cell_quotes(text: str) -> str:
+    """Unwrap Google Sheets / CSV cell wrapping quotes and unescape doubled `""` quotes."""
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        s = inner.replace('""', '"')
+    elif '""' in s and re.search(r'(?:TÊN\s+HIỂN\s+THỊ|NHÓM\s+NGÁCH|PERSONA)', s, flags=re.I):
+        s = s.replace('""', '"')
+    return s.strip()
+
+
+def _extract_candidate_spec_blocks(raw_text: str) -> List[Tuple[str, str]]:
+    """Split clipboard text (1..N copied Google Sheet cells, TSV rows, or plain specs) into `(title_hint, block_text)` pairs."""
+    txt = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not txt:
+        return []
+
+    # Case 1: Tab-separated table copied directly from Google Sheets multi-column selection
+    lines_raw = txt.split("\n")
+    has_tab_cols = any("\t" in ln for ln in lines_raw)
+    if has_tab_cols:
+        try:
+            tsv_rows = list(csv.reader(io.StringIO(txt), delimiter="\t", quotechar='"', doublequote=True))
+        except Exception:
+            tsv_rows = []
+        if tsv_rows:
+            out_tsv: List[Tuple[str, str]] = []
+            for row in tsv_rows:
+                cleaned_cells = [_strip_sheet_cell_quotes(c) for c in row if str(c or "").strip()]
+                if not cleaned_cells:
+                    continue
+                # Skip pure header rows
+                if len(cleaned_cells) >= 2 and cleaned_cells[0].lower().strip() in ("niche/page", "page", "tên page"):
+                    continue
+                best_cell = max(cleaned_cells, key=len)
+                hint = cleaned_cells[0] if (len(cleaned_cells) >= 2 and cleaned_cells[0] != best_cell and len(cleaned_cells[0]) <= 80) else ""
+                out_tsv.append((hint, best_cell))
+            if out_tsv:
+                return out_tsv
+
+    # Case 2: Multiple pasted cells stacked vertically, each starting with optional `"` + `TÊN HIỂN THỊ:`
+    block_starts = [
+        m.start()
+        for m in re.finditer(r'(?im)^(?:"\s*)?(?:TÊN\s+HIỂN\s+THỊ|TEN\s+HIEN\s+THI)\s*:', txt)
+    ]
+    if len(block_starts) >= 2:
+        blocks: List[Tuple[str, str]] = []
+        for idx, start_pos in enumerate(block_starts):
+            end_pos = block_starts[idx + 1] if (idx + 1) < len(block_starts) else len(txt)
+            chunk = txt[start_pos:end_pos].strip()
+            blocks.append(("", _strip_sheet_cell_quotes(chunk)))
+        return blocks
+
+    # Case 3: Single block (maybe wrapped in `"..."` with doubled `""`)
+    return [("", _strip_sheet_cell_quotes(txt))]
+
+
+_SHEET_SECTION_PATTERN = re.compile(
+    r"(?im)^\s*(?:"
+    r"(?P<display_name>TÊN\s+HIỂN\s+THỊ|TEN\s+HIEN\s+THI)"
+    r"|(?P<niche>NHÓM\s+NGÁCH|NHOM\s+NGACH)"
+    r"|(?P<persona>PERSONA(?:\s*/\s*VĂN\s+PHONG\s+AI)?|VAI\s+TRÒ(?:\s*[&/]\s*VĂN\s+PHONG\s+AI)?)"
+    r"|(?P<hooks>MẪU\s+HOOK(?:\s+3\s+GIÂY\s+ĐẦU)?(?:\s*\([^)]*\))?)"
+    r"|(?P<rhythm>NHỊP\s+THOẠI(?:\s*[&/]\s*CẤU\s+TRÚC)?(?:\s*\([^)]*\))?)"
+    r"|(?P<pronouns>XƯNG\s+HÔ(?:\s*\([^)]*\))?)"
+    r"|(?P<preferred>TỪ\s+NÊN\s+DÙNG(?:\s*\([^)]*\))?)"
+    r"|(?P<forbidden>(?:TỪ\s*/\s*CÁCH\s+NÓI\s+CẤM|ĐIỀU\s+CẤM(?:\s+TUYỆT\s+ĐỐI)?)(?:\s*\([^)]*\))?)"
+    r"|(?P<captions>(?:CAPTION\s+MẪU|TITLE\s*,?\s*CAPTION(?:\s*[&/]\s*HASHTAGS?)?)(?:\s*\([^)]*\))?)"
+    r"|(?P<gemini>GEMINI\s+DỊCH\s+THOẠI\s+RIÊNG(?:\s*\([^)]*\))?)"
+    r"|(?P<render>LƯU\s+Ý(?:\s+RENDER)?(?:\s*\([^)]*\))?)"
+    r")\s*:\s*"
+)
+
+
+def _extract_numbered_quoted_items(raw_body: str) -> List[str]:
+    """Extract `1) "..." 2) "..."` items from hook or caption lists cleanly."""
+    body = str(raw_body or "").strip()
+    if not body:
+        return []
+    matches = list(re.finditer(r'(?:^|\s)(\d{1,2})\s*[)\.]\s*', body))
+    items: List[str] = []
+    if matches:
+        for i, m in enumerate(matches):
+            seg_start = m.end()
+            seg_end = matches[i + 1].start() if (i + 1) < len(matches) else len(body)
+            seg = body[seg_start:seg_end].strip()
+            # Stop trailing Hashtag sentence at end of CAPTION MẪU
+            if i == len(matches) - 1:
+                ht_m = re.search(r'(?i)\bHashtag(?:\s+[^\n:]{1,25})?\s*:', seg)
+                if ht_m:
+                    seg = seg[:ht_m.start()].strip()
+            seg = seg.strip().strip('"“”\'').strip()
+            if seg:
+                items.append(seg)
+    return items
+
+
+def _choose_niche_emoji(display_name: str, niche: str) -> str:
+    low = f"{display_name} {niche}".lower()
+    if any(k in low for k in ("ảo thuật", "thị giác", "đừng tin đôi mắt", "visual trick")):
+        return "🪄"
+    if any(k in low for k in ("sắm đồ", "gia dụng", "mua sắm", "review/test đồ", "shop")):
+        return "🛒"
+    if any(k in low for k in ("tám chuyện", "cực hạn", "kể chuyện")):
+        return "🔥"
+    if any(k in low for k in ("mẹ nấu", "nấu ăn", "bếp")):
+        return "🍳"
+    if any(k in low for k in ("nghiện sạch", "dọn")):
+        return "🧹"
+    if any(k in low for k in ("chó mèo", "thú cưng")):
+        return "🐾"
+    if any(k in low for k in ("game",)):
+        return "🎮"
+    if any(k in low for k in ("khoa học", "nguyên lý", "sao nó chạy")):
+        return "🔬"
+    if any(k in low for k in ("mẹo", "hay ho")):
+        return "💡"
+    return "✨"
+
+
+def _parse_single_persona_block(
+    block_text: str,
+    *,
+    row_title_hint: str = "",
+    row_status_hint: str = "",
+) -> Dict[str, Any]:
+    """Parse one cell/block of Sheet criteria into a Translation Profile preview item."""
+    clean_text = _strip_sheet_cell_quotes(block_text)
+    hits = list(_SHEET_SECTION_PATTERN.finditer(clean_text))
+    sections: Dict[str, str] = {}
+    headers_raw: Dict[str, str] = {}
+    for idx, m in enumerate(hits):
+        key_name = m.lastgroup or ""
+        if not key_name:
+            continue
+        val_start = m.end()
+        val_end = hits[idx + 1].start() if (idx + 1) < len(hits) else len(clean_text)
+        sections[key_name] = clean_text[val_start:val_end].strip()
+        headers_raw[key_name] = m.group(0).strip()
+
+    display_name = (sections.get("display_name") or row_title_hint or "").strip()
+    is_structured = bool(sections.get("display_name") and len(sections) >= 4)
+    if not is_structured:
+        slug_hint = slugify_tone_id(display_name, fallback="note")
+        return {
+            "id": slug_hint,
+            "display_name": display_name or "(Dòng chưa gắn tên)",
+            "row_status": row_status_hint,
+            "parse_status": "research_note",
+            "importable": False,
+            "selected": False,
+            "skip_reason": "Dòng đang ở dạng ghi chú nghiên cứu Muse 2 (chưa chuẩn hóa thành nhãn TÊN HIỂN THỊ / PERSONA / HOOK) — giữ nguyên bộ giọng hiện tại.",
+            "raw_preview": clean_text[:260],
+        }
+
+    tone_id = slugify_tone_id(display_name, fallback="custom_tone")
+    niche = sections.get("niche", "").strip()
+    emoji = _choose_niche_emoji(display_name, niche)
+    label = display_name if re.match(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF]", display_name) else f"{emoji} {display_name}"
+
+    hook_raw = sections.get("hooks", "")
+    hook_header = headers_raw.get("hooks", "")
+    hook_note_m = re.search(r"\(([^)]+)\)", hook_header)
+    hook_note = hook_note_m.group(1).strip() if hook_note_m else ""
+    hook_list = _extract_numbered_quoted_items(hook_raw)
+    hook_rotation = bool(len(hook_list) >= 2 or "xoay vòng" in hook_header.lower() or "không lặp" in hook_header.lower())
+    if hook_list:
+        hook_lines = [f"{i}. \"{h}\"" for i, h in enumerate(hook_list, 1)]
+        hook_templates = (f"({hook_note}):\n" if hook_note else "") + "\n".join(hook_lines)
+    else:
+        hook_templates = hook_raw
+
+    rhythm_rules = sections.get("rhythm", "").strip()
+    niche_and_rhythm_low = f"{niche}\n{rhythm_rules}".lower()
+    sparse_visual_mode = any(
+        kw in niche_and_rhythm_low
+        for kw in ("visual-only", "rất ít thoại", "im lặng là chính", "2–4 câu ngắn", "2-4 câu ngắn", "khong bia thoai")
+    )
+
+    pronoun_policy = sections.get("pronouns", "").strip()
+    preferred_words = sections.get("preferred", "").strip()
+    forbidden_raw = sections.get("forbidden", "").strip()
+    if ";" in forbidden_raw:
+        f_parts = [p.strip() for p in forbidden_raw.split(";") if p.strip()]
+        forbidden_rules = "\n".join(f"- {p}" for p in f_parts)
+    else:
+        forbidden_rules = f"- {forbidden_raw}" if forbidden_raw and not forbidden_raw.startswith("-") else forbidden_raw
+    if "chữ trung" not in forbidden_rules.lower() and "tiếng nước ngoài" not in forbidden_rules.lower():
+        forbidden_rules = (forbidden_rules + "\n" if forbidden_rules else "") + "- Không để chữ Trung/tiếng nước ngoài lọt vào vi_text."
+
+    # Build profanity/slang policy cleanly from pronouns slang note + preferred words
+    profanity_parts: List[str] = []
+    if preferred_words:
+        profanity_parts.append(f"Ưu tiên từ/cụm đúng chất Page: {preferred_words}.")
+    slang_m = re.search(r"(slang[^.;\n]*)", pronoun_policy, flags=re.IGNORECASE)
+    if slang_m:
+        profanity_parts.append(f"Mức slang theo chuẩn Page: {slang_m.group(1).strip()}.")
+    profanity_parts.append("Không chửi thề thẳng hoặc đọc từ thô tục gây lỗi phát âm TTS.")
+    profanity_policy = " ".join(profanity_parts)
+
+    # Captions & Hashtags
+    caption_raw = sections.get("captions", "").strip()
+    cap_header = headers_raw.get("captions", "")
+    cap_note_m = re.search(r"\(([^)]+)\)", cap_header)
+    cap_note = cap_note_m.group(1).strip() if cap_note_m else ""
+    cap_items = _extract_numbered_quoted_items(caption_raw)
+    hashtags_found = re.findall(r"#[A-Za-z0-9_À-ỹ]+", caption_raw)
+    default_hashtags = " ".join(dict.fromkeys(hashtags_found))
+    title_guide_parts = [
+        "Tiêu đề video (video_title): tiếng Việt IN HOA ngắn 5–10 từ đánh thẳng hook tò mò hoặc câu hỏi đúng nội dung thật (TUYỆT ĐỐI không để chữ Trung).",
+    ]
+    if cap_items:
+        joined_caps = " | ".join(f'"{c}"' for c in cap_items)
+        title_guide_parts.append(
+            f"Caption mẫu{f' ({cap_note})' if cap_note else ''}: {joined_caps}."
+        )
+    elif caption_raw:
+        title_guide_parts.append(caption_raw)
+    if default_hashtags:
+        title_guide_parts.append(f"Hashtags chuẩn ngách: {default_hashtags}")
+    title_hashtag_guide = "\n".join(title_guide_parts)
+
+    gemini_translation_rules = sections.get("gemini", "").strip()
+    render_notes = sections.get("render", "").strip()
+
+    # Few-shot samples compiled cleanly from hooks + captions
+    sample_items: List[str] = []
+    for idx, h in enumerate(hook_list[:2], 1):
+        sample_items.append(f"[Hook mẫu {idx}]: '{h}'")
+    if cap_items:
+        sample_items.append(f"[Chốt / CTA mẫu]: '{cap_items[0]}'")
+    sample_dialogues = "\n".join(sample_items)
+
+    # Conservative render override suggestions from LƯU Ý RENDER (never override font size if user already customized)
+    suggested_render: Dict[str, Any] = {}
+    rn_low = render_notes.lower()
+    rhythm_and_notes_low = f"{rhythm_rules}\n{render_notes}".lower()
+    if "giữ âm thanh gốc" in rn_low:
+        suggested_render["original_volume"] = 0.45
+    elif "tiếng thật" in rhythm_and_notes_low or "phản ứng thật" in rhythm_and_notes_low:
+        suggested_render.setdefault("original_volume", 0.35)
+        suggested_render.setdefault("bgm_volume", 0.10)
+    if "không chèn nhạc át" in rn_low:
+        suggested_render["bgm_volume"] = 0.06
+    if sparse_visual_mode:
+        suggested_render["align_to_audio_onsets"] = False
+
+    seeds = _build_seed_profiles()
+    polite_safety = copy.deepcopy(seeds.get("natural", {}).get("safety_replacements", []))
+
+    profile_dict: Dict[str, Any] = {
+        "id": tone_id,
+        "display_name": display_name,
+        "label": label,
+        "niche": niche,
+        "persona": sections.get("persona", "").strip(),
+        "hook_templates": hook_templates,
+        "hook_list": hook_list,
+        "hook_rotation": hook_rotation,
+        "sparse_visual_mode": sparse_visual_mode,
+        "rhythm_rules": rhythm_rules,
+        "pronoun_policy": pronoun_policy,
+        "profanity_policy": profanity_policy,
+        "preferred_words": preferred_words,
+        "forbidden_rules": forbidden_rules,
+        "title_hashtag_guide": title_hashtag_guide,
+        "default_hashtags": default_hashtags,
+        "gemini_translation_rules": gemini_translation_rules,
+        "render_notes": render_notes,
+        "sample_dialogues": sample_dialogues,
+        "enable_safety_fallback": True,
+        "safety_replacements": polite_safety,
+    }
+
+    return {
+        "id": tone_id,
+        "display_name": display_name,
+        "label": label,
+        "row_status": row_status_hint,
+        "parse_status": "structured",
+        "importable": True,
+        "selected": True,
+        "hook_count": len(hook_list),
+        "hook_rotation": hook_rotation,
+        "sparse_visual_mode": sparse_visual_mode,
+        "default_hashtags": default_hashtags,
+        "suggested_render_overrides": suggested_render,
+        "profile": profile_dict,
+    }
+
+
+def parse_sheet_persona_specs(raw_text: str) -> List[Dict[str, Any]]:
+    """Parse 1..N copied Google Sheet persona cells or TSV rows into normalized profile specs."""
+    blocks = _extract_candidate_spec_blocks(raw_text)
+    results: List[Dict[str, Any]] = []
+    for title_hint, b_txt in blocks:
+        if not b_txt.strip():
+            continue
+        results.append(_parse_single_persona_block(b_txt, row_title_hint=title_hint))
+    return results
+
+
+def parse_google_sheet_url(sheet_url: str) -> Tuple[str, str]:
+    """Extract `(spreadsheet_id, gid)` from any Google Sheets URL."""
+    url = str(sheet_url or "").strip()
+    m_id = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", url)
+    if not m_id:
+        raise ValueError("Link Google Sheet không hợp lệ (không tìm thấy ID dạng `/spreadsheets/d/...`).")
+    m_gid = re.search(r"[?#&]gid=(\d+)", url)
+    gid = m_gid.group(1) if m_gid else "0"
+    return m_id.group(1), gid
+
+
+def fetch_and_parse_google_sheet_personas(sheet_url: str, timeout: int = 15) -> Dict[str, Any]:
+    """Fetch public CSV export of a Google Sheet tab and parse all rows safely."""
+    import requests
+
+    sheet_id, gid = parse_google_sheet_url(sheet_url)
+    csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+    resp = requests.get(csv_url, timeout=timeout, allow_redirects=True)
+    if resp.status_code in (401, 403):
+        raise PermissionError(
+            "Google Sheet đang để chế độ riêng tư (HTTP "
+            f"{resp.status_code}). Hãy bật 'Anyone with the link -> Viewer' hoặc copy-paste trực tiếp nội dung ô vào khung bên dưới."
+        )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Không tải được Google Sheet (HTTP {resp.status_code}).")
+    ctype = str(resp.headers.get("Content-Type") or "").lower()
+    if "text/html" in ctype or resp.text.lstrip().lower().startswith("<!doctype html"):
+        raise PermissionError(
+            "Google Sheet yêu cầu đăng nhập (chưa mở chia sẻ link công khai). Hãy mở quyền Viewer cho link hoặc copy-paste trực tiếp nội dung ô."
+        )
+    resp.encoding = "utf-8"
+    rows = list(csv.reader(io.StringIO(resp.text)))
+    if not rows:
+        return {"sheet_id": sheet_id, "gid": gid, "csv_url": csv_url, "items": []}
+
+    header = [str(c or "").strip().lower() for c in rows[0]]
+    spec_col = 1 if len(header) > 1 else 0
+    status_col = 4 if len(header) > 4 else -1
+    for i, col_name in enumerate(header):
+        if any(k in col_name for k in ("tiêu chí", "format", "văn phong")):
+            spec_col = i
+        elif "trạng thái" in col_name:
+            status_col = i
+
+    items: List[Dict[str, Any]] = []
+    for row in rows[1:]:
+        if not row or not any(str(c or "").strip() for c in row):
+            continue
+        row_title = str(row[0] or "").strip() if len(row) > 0 else ""
+        spec_cell = str(row[spec_col] or "").strip() if len(row) > spec_col else ""
+        row_status = str(row[status_col] or "").strip() if (0 <= status_col < len(row)) else ""
+        if not spec_cell and not row_title:
+            continue
+        parsed = _parse_single_persona_block(
+            spec_cell or row_title,
+            row_title_hint=row_title,
+            row_status_hint=row_status,
+        )
+        items.append(parsed)
+
+    return {
+        "sheet_id": sheet_id,
+        "gid": gid,
+        "csv_url": csv_url,
+        "total_rows": len(items),
+        "importable_count": sum(1 for it in items if it.get("importable")),
+        "items": items,
+    }
+
+
+def next_rotated_hooks(
+    profile_id: str,
+    hook_list: List[str],
+    *,
+    advance: bool = False,
+    state_path: Optional[str | Path] = None,
+) -> List[str]:
+    """Return `[primary_hook, alt1, alt2, ...]` rotated so consecutive videos never repeat hook #1."""
+    clean_hooks = [str(h).strip() for h in (hook_list or []) if str(h).strip()]
+    if len(clean_hooks) <= 1:
+        return clean_hooks
+
+    pid = slugify_tone_id(profile_id, fallback="default")
+    use_mem = (state_path is None and bool(os.environ.get("PYTEST_CURRENT_TEST")))
+    resolved_path = Path(state_path) if state_path else DEFAULT_HOOK_ROTATION_STATE_PATH
+
+    with _HOOK_ROTATION_LOCK:
+        if use_mem:
+            state = _MEMORY_HOOK_ROTATION_STATE
+        else:
+            state = {}
+            if resolved_path.is_file():
+                try:
+                    loaded = json.loads(resolved_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        state = {str(k): int(v) for k, v in loaded.items() if isinstance(v, (int, float))}
+                except Exception:
+                    state = {}
+
+        last_idx = int(state.get(pid, -1))
+        next_idx = (last_idx + 1) % len(clean_hooks) if advance else (max(0, last_idx) % len(clean_hooks))
+        if advance:
+            state[pid] = next_idx
+            if not use_mem:
+                try:
+                    resolved_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = resolved_path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp, resolved_path)
+                except Exception:
+                    pass
+
+    return [clean_hooks[(next_idx + off) % len(clean_hooks)] for off in range(len(clean_hooks))]
+
+
 def build_prompt_block(
     translation_mode: str = "genz_viet",
     path: Optional[str | Path] = None,
     *,
     chunk_position: str = "full",
+    rotate_hook: bool = False,
 ) -> str:
     """Build detailed per-tone / per-niche LLM Transcreation guidelines + chunk-aware anti-hallucination rules."""
     raw_mode = (translation_mode or "genz_viet").strip().lower()
@@ -758,8 +1243,19 @@ def build_prompt_block(
         header,
         f"- VAI TRÒ & GIỌNG TỔNG THỂ: {prof.get('persona', '')}",
     ]
-    if pos in ("full", "opening") and str(prof.get("hook_templates") or "").strip():
-        parts.append(f"- MẪU HOOK 3 GIÂY ĐẦU:\n{prof['hook_templates']}")
+    hook_list = [str(h).strip() for h in (prof.get("hook_list") or []) if str(h).strip()]
+    if pos in ("full", "opening"):
+        if len(hook_list) >= 2 and bool(prof.get("hook_rotation", True)):
+            rot = next_rotated_hooks(str(prof.get("id") or raw_mode), hook_list, advance=rotate_hook)
+            primary_h = rot[0]
+            alt_hooks = " | ".join(f'"{h}"' for h in rot[1:3])
+            parts.append(
+                "- MẪU HOOK 3 GIÂY ĐẦU (XOAY VÒNG — CHỐNG LẶP VIDEO TRƯỚC):\n"
+                f'  * 🎯 ƯU TIÊN DÙNG HOOK NÀY CHO VIDEO HIỆN TẠI (biến tấu nhẹ nếu cần khớp cảnh): "{primary_h}"\n'
+                f"  * Hook dự phòng (chỉ dùng nếu hook trên lệch hẳn cảnh mở đầu): {alt_hooks}"
+            )
+        elif str(prof.get("hook_templates") or "").strip():
+            parts.append(f"- MẪU HOOK 3 GIÂY ĐẦU:\n{prof['hook_templates']}")
     elif pos == "middle":
         parts.append(
             "- VỊ TRÍ ĐOẠN (GIỮA VIDEO — BẮT BUỘC):\n"
@@ -775,9 +1271,16 @@ def build_prompt_block(
     parts.append(f"- NHỊP THOẠI & CẤU TRÚC:\n{prof.get('rhythm_rules', '')}{literal_extra}")
     if str(prof.get("pronoun_policy") or "").strip():
         parts.append(f"- XƯNG HÔ CỐ ĐỊNH (KHÔNG TỰ ĐỔI): {prof['pronoun_policy']}")
-    parts.append(f"- XỬ LÝ TỪ NHẠY CẢM / SLANG: {prof.get('profanity_policy', '')}")
+    if str(prof.get("preferred_words") or "").strip():
+        parts.append(f"- TỪ / CỤM TỪ NÊN DÙNG ĐÚNG CHẤT NGÁCH: {prof['preferred_words']}")
+    if str(prof.get("profanity_policy") or "").strip():
+        parts.append(f"- XỬ LÝ TỪ NHẠY CẢM / SLANG: {prof['profanity_policy']}")
     if str(prof.get("forbidden_rules") or "").strip():
         parts.append(f"- ĐIỀU CẤM TUYỆT ĐỐI:\n{prof['forbidden_rules']}")
+    if str(prof.get("gemini_translation_rules") or "").strip():
+        parts.append(f"- QUY TẮC GEMINI DỊCH THOẠI RIÊNG (BẮT BUỘC TUÂN THỦ):\n{prof['gemini_translation_rules']}")
+    if str(prof.get("render_notes") or "").strip():
+        parts.append(f"- LƯU Ý DỰNG & NGUỒN: {prof['render_notes']}")
     if str(prof.get("sample_dialogues") or "").strip():
         parts.append(
             "- BỘ VĂN MẪU THAM KHẢO (CHỈ học nhịp và sắc thái; TUYỆT ĐỐI KHÔNG copy câu hay cốt truyện mẫu sang ngữ cảnh khác):\n"
@@ -797,9 +1300,11 @@ def build_metadata_prompt_rules(translation_mode: str = "genz_viet", path: Optio
     """Build tone-matched SEO Title, Caption & Hashtag instructions for Gemini."""
     prof = get_profile(translation_mode, path=path)
     guide = str(prof.get("title_hashtag_guide") or "").strip()
+    ht_default = str(prof.get("default_hashtags") or "").strip()
+    ht_hint = f" (Ưu tiên bộ hashtag: {ht_default})" if ht_default else ""
     return (
         f"TẠO TITLE, CAPTION & HASHTAG CHUẨN TONE ({prof.get('label', prof.get('id'))}):\n"
         f"- {guide}\n"
-        "- Trả đủ 3 trường: 'video_title' (tiếng Việt IN HOA thu hút 5-10 từ), "
-        "'video_caption' (1-2 câu tiếng Việt đúng chuẩn ngách, sạch sẽ), 'hashtags' (chuỗi 5-8 hashtag cách nhau bởi dấu cách)."
+        f"- Trả đủ 3 trường: 'video_title' (tiếng Việt IN HOA thu hút 5-10 từ), "
+        f"'video_caption' (1-2 câu tiếng Việt đúng chuẩn ngách, sạch sẽ), 'hashtags' (chuỗi 3-8 hashtag cách nhau bởi dấu cách{ht_hint})."
     )

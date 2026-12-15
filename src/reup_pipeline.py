@@ -1798,14 +1798,15 @@ def extract_and_translate_segments(
         has_audio = False
 
     import reup_tts_localizer
-    genz_guide = reup_tts_localizer.build_genz_reup_prompt_guidelines(translation_mode)
     meta_rules = reup_tts_localizer.build_reup_metadata_prompt_guidelines(translation_mode)
+    prof_obj: Dict[str, Any] = {}
     try:
         import reup_translation_profiles
         prof_obj = reup_translation_profiles.get_profile(translation_mode)
         mode_desc = f"{prof_obj.get('label', translation_mode)}: {prof_obj.get('persona', '')}"
     except Exception:
         mode_desc = "Bản địa hóa tự nhiên tiếng Việt, ngắn gọn, cuốn hút."
+    is_sparse_visual = bool(prof_obj.get("sparse_visual_mode"))
 
     extra_note = f"\nYêu cầu thêm từ người dùng: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
     # Audio multimodal: prioritize gemini-3-flash-preview (~3s with MINIMAL thinking) ahead of slower 3.5/3.8 fallbacks (~47-69s)
@@ -2133,6 +2134,7 @@ def extract_and_translate_segments(
             ch_guide = reup_tts_localizer.build_genz_reup_prompt_guidelines(
                 translation_mode,
                 chunk_position=chunk_pos,
+                rotate_hook=(c_idx == 0),
             )
 
             ctx_hint = ""
@@ -2254,7 +2256,7 @@ def extract_and_translate_segments(
 
         if merged_segments:
             merged_segments.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
-            if align_to_audio_onsets and wav_seg is not None:
+            if align_to_audio_onsets and not is_sparse_visual and wav_seg is not None:
                 merged_segments = _align_segments_to_speech_onsets(merged_segments, wav_seg, total_dur_ms)
             for i_s, seg in enumerate(merged_segments, 1):
                 seg["id"] = i_s
@@ -2273,6 +2275,11 @@ def extract_and_translate_segments(
     dur_hint = f"{audio_dur_sec:.1f} giây" if audio_dur_sec > 0 else "tự xác định theo nội dung"
     max_total_ms = int(round(audio_dur_sec * 1000)) if audio_dur_sec > 0 else 600000
 
+    genz_guide = reup_tts_localizer.build_genz_reup_prompt_guidelines(
+        translation_mode,
+        chunk_position="full",
+        rotate_hook=True,
+    )
     meta_step_full = "5." if multi_voice_enabled else "4."
     full_sheet_bytes = (
         _extract_chunk_contact_sheet(
@@ -2282,21 +2289,33 @@ def extract_and_translate_segments(
             max(2.0, audio_dur_sec),
             os.path.join(work_dir, "vision_grid_full.jpg"),
         )
-        if has_audio
+        if (has_audio and not is_sparse_visual)
         else None
     )
     full_visual_note = (
         "\nQuan sát thêm ảnh lưới khung hình 2x2 đính kèm để nắm chính xác bối cảnh thật trên màn hình, không suy diễn sai ngữ cảnh."
         if full_sheet_bytes
-        else ""
+        else (
+            "\nQuan sát KỸ 6 ảnh khung hình đính kèm theo trình tự thời gian để bắt đúng thao tác tay, biến hóa & khoảnh khắc reveal."
+            if is_sparse_visual
+            else ""
+        )
+    )
+    task_1_instruction = (
+        "1. CHẾ ĐỘ VIDEO VISUAL-ONLY / DẪN CHUYỆN TỐI GIẢN (BẮT BUỘC): Hình ảnh là nhân vật chính. Tổng toàn bộ video CHỈ ĐƯỢC TẠO 2–4 câu dẫn chuyện tiếng Việt cực ngắn (3–9 từ/câu): "
+        "(a) 0–3s đầu: 1 câu Hook thách đố đúng mẫu xoay vòng ở trên; "
+        "(b) Giữa video: giữ im lặng là chính cho khán giả tự nhìn, tối đa 1–2 câu đệm/cảm thán cực ngắn ('Rồi nè...', 'Thấy chưa?', 'Ủa?') đúng nhịp tay, TUYỆT ĐỐI KHÔNG nói đè lên khoảnh khắc biến hóa/reveal và TUYỆT ĐỐI KHÔNG giải thích bí mật hay mánh ảo thuật; "
+        "(c) Cuối video: 1 câu CTA ngắn thách đoán hoặc rủ tua lại xem. Nếu bản gốc có giọng giải thích cách làm thì KHÔNG dịch phần giải thích đó, giữ đúng góc nhìn khán giả đang tò mò.\n"
+        if is_sparse_visual
+        else "1. Nghe toàn bộ lời thoại (hoặc quan sát các khung hình nếu không có thoại) trong file đính kèm và viết lại ĐẦY ĐỦ 100% MỌI CÂU THOẠI đúng Ngữ cảnh & Tone đã chọn. TUYỆT ĐỐI KHÔNG bỏ sót hoặc chỉ tóm tắt vài đoạn.\n"
     )
     prompt = (
         f"Bạn là biên tập viên Reup Video chuyên nghiệp. Tổng thời lượng video: {dur_hint} (0ms đến {max_total_ms}ms).\n"
         f"Chế độ dịch/viết lại: {mode_desc}{extra_note}{full_visual_note}\n\n"
         f"{genz_guide}\n\n"
         "NHIỆM VỤ BẮT BUỘC:\n"
-        "1. Nghe toàn bộ lời thoại (hoặc quan sát các khung hình nếu không có thoại) trong file đính kèm và viết lại ĐẦY ĐỦ 100% MỌI CÂU THOẠI đúng Ngữ cảnh & Tone đã chọn. TUYỆT ĐỐI KHÔNG bỏ sót hoặc chỉ tóm tắt vài đoạn.\n"
-        f"2. Mọi start_ms và end_ms PHẢI nằm trong khoảng [0, {max_total_ms}] khớp đúng thời điểm người nói cất lời.\n"
+        f"{task_1_instruction}"
+        f"2. Mọi start_ms và end_ms PHẢI nằm trong khoảng [0, {max_total_ms}] khớp đúng thời điểm người nói cất lời (hoặc nhịp hình nếu ít thoại).\n"
         f"3. Với mỗi đoạn, điền 'original_text' (ngôn ngữ gốc hoặc mô tả cảnh ngắn) và 'vi_text'. {pacing_rule}\n"
         f"{speaker_prompt_rule}"
         f"{meta_step_full} {meta_rules} Kèm 'bgm_mood' (mảng 1-2 tag trong: funny, upbeat, tension, horror, epic, lofi, curious, gentle, sad, phonk) và 'bgm_reason' (lý do ngắn tiếng Việt) hợp concept nội dung.\n"
@@ -2310,11 +2329,11 @@ def extract_and_translate_segments(
             parts.append(types.Part.from_bytes(data=f.read(), mime_type="audio/mp3"))
         if full_sheet_bytes:
             parts.append(types.Part.from_bytes(data=full_sheet_bytes, mime_type="image/jpeg"))
-    else:
-        # Fallback trích 6 frame đại diện khi video câm (scale <= 960px để không timeout trên 4K)
+    if (not has_audio) or is_sparse_visual:
+        # Trích 6 frame đại diện khi video câm hoặc video visual-only (ảo thuật/thị giác) để bắt chuẩn từng nhịp
         frames_dir = os.path.join(work_dir, "vision_frames")
         os.makedirs(frames_dir, exist_ok=True)
-        fps_expr = f"6/{max(duration_sec, 6.0):.2f}"
+        fps_expr = f"6/{max(audio_dur_sec or duration_sec, 6.0):.2f}"
         subprocess.run(
             [ffmpeg_exe, "-y", "-nostdin", "-i", video_path, "-vf", f"fps={fps_expr},scale=960:-2", "-frames:v", "6", "-q:v", "4", os.path.join(frames_dir, "f_%02d.jpg")],
             capture_output=True, timeout=90
@@ -2337,8 +2356,21 @@ def extract_and_translate_segments(
     raw_segs = parsed.get("segments") or []
     sanitized = _sanitize_segments(raw_segs, max_total_ms, offset_ms=0)
     if sanitized:
-        if align_to_audio_onsets and wav_seg is not None:
+        if align_to_audio_onsets and not is_sparse_visual and wav_seg is not None:
             sanitized = _align_segments_to_speech_onsets(sanitized, wav_seg, max_total_ms)
+        if is_sparse_visual and max_total_ms >= 8000 and len(sanitized) == 1:
+            cta_start = max(int(sanitized[0]["end_ms"]) + 1500, max_total_ms - 2800)
+            cta_end = max_total_ms - 250
+            if cta_end - cta_start >= 1400:
+                sanitized.append({
+                    "id": 2,
+                    "start_ms": int(cta_start),
+                    "end_ms": int(cta_end),
+                    "original_text": "",
+                    "vi_text": "Tua lại xem lần hai coi bạn thấy chỗ giấu không nha!",
+                    "speaker": str(sanitized[0].get("speaker") or "S1"),
+                    "gender": str(sanitized[0].get("gender") or "female"),
+                })
         for i_s, seg in enumerate(sanitized, 1):
             seg["id"] = i_s
         parsed["segments"] = sanitized
@@ -2436,10 +2468,11 @@ def regenerate_reup_metadata(
         "dramatic": "Khoảnh khắc quyết định không thể rời mắt: ",
         "natural": "",
     }.get(mode_norm, "")
+    profile_tags = str(prof.get("default_hashtags") or "").strip()
     return {
         "video_title": short_hook,
         "video_caption": f"{cap_prefix}{first_line}".strip(),
-        "hashtags": default_tags_by_tone.get(mode_norm, "#xuhuong #shorts #viral"),
+        "hashtags": profile_tags or default_tags_by_tone.get(mode_norm, "#xuhuong #shorts #viral"),
     }
 
 
@@ -3710,8 +3743,9 @@ def compute_effective_subtitle_layout(
     - `below_video`: Keeps mask boxes on top of original video text, placing new subtitles cleanly below
       the foreground video area (or using user's `subtitle_y_percent` if already below the video).
     """
+    raw_pos_mode = str(subtitle_position_mode or "auto_by_aspect").strip().lower()
     pos_mode = _resolve_subtitle_position_mode(
-        src_w, src_h, out_w, out_h, frame_mode, subtitle_position_mode
+        src_w, src_h, out_w, out_h, frame_mode, raw_pos_mode
     )
 
     if pos_mode == "at_old_sub":
@@ -3719,6 +3753,9 @@ def compute_effective_subtitle_layout(
             b for b in (mask_boxes or [])
             if isinstance(b, dict) and b.get("y_percent") is not None and b.get("height_percent") is not None
         ]
+        # Clean vertical video (no subtitle mask / note-only auto-skipped): place clean lower-center subs (like Image 3)
+        if not valid_boxes and (raw_pos_mode == "auto_by_aspect" or float(mask_y_percent or 0.76) < 0.60):
+            return {"subtitle_y_percent": 0.875, "margin_l": 60, "margin_r": 60, "mode": "clean_lower_center"}
         # Prefer explicit bottom_sub (>= 45% height) and pick widest/most representative box
         target_box: Dict[str, Any]
         if valid_boxes:

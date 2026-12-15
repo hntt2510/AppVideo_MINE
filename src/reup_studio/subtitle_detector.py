@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
@@ -17,6 +18,70 @@ from typing import Any, Dict, List, Optional, Tuple
 
 _EASYOCR_LOCK = threading.Lock()
 _EASYOCR_READER = None
+
+MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT = 0.60
+
+_EDITOR_NOTE_PAT = re.compile(
+    r"(?:视角|慢动作|慢放|注意看?|重点|演示|教学|步骤|"
+    r"第[一二三四五六七八九十1-9]步|双击|点赞|关注|特效|原速|加速|回放)"
+)
+
+
+def is_editor_note_text(text: str) -> bool:
+    """Return True if OCR text looks like a short on-screen editor/tutorial note rather than spoken subtitle."""
+    raw = re.sub(r"[\s\.,!?;:\"'`~·…\-—()\[\]{}]+", "", str(text or ""))
+    if not raw:
+        return False
+    cjk_chars = [ch for ch in raw if "\u4e00" <= ch <= "\u9fff"]
+    if 1 <= len(cjk_chars) <= 7 and _EDITOR_NOTE_PAT.search(raw):
+        return True
+    return False
+
+
+def _box_y_center(box: Dict[str, Any]) -> float:
+    try:
+        y = float(box.get("y_percent") or 0.0)
+        h = float(box.get("height_percent") or 0.0)
+        return y + h * 0.5
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_sparse_or_note_only_detections(
+    dynamic_tracks: List[Dict[str, Any]],
+    summary_boxes: List[Dict[str, Any]],
+    duration_sec: float,
+) -> bool:
+    """Return True when detections are empty, mid-screen notes, or sparse isolated popups rather than dialogue subtitles."""
+    valid_summary = [
+        b for b in (summary_boxes or [])
+        if _box_y_center(b) >= MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT
+        and not is_editor_note_text(str(b.get("sample_text") or ""))
+    ]
+    if not valid_summary:
+        return True
+
+    if dynamic_tracks:
+        valid_tracks = [
+            t for t in dynamic_tracks
+            if _box_y_center(t) >= MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT
+            and not is_editor_note_text(str(t.get("sample_text") or ""))
+        ]
+        if not valid_tracks:
+            return True
+        dur = float(duration_sec or 0.0)
+        if dur >= 10.0:
+            non_bridged = [
+                t for t in valid_tracks
+                if not t.get("anchor_bridged") and float(t.get("confidence") or 0.0) >= 0.30
+            ]
+            covered_sec = sum(
+                max(0.0, float(t.get("end_sec") or 0.0) - float(t.get("start_sec") or 0.0))
+                for t in non_bridged
+            )
+            if len(non_bridged) <= 1 or (len(non_bridged) <= 2 and covered_sec < dur * 0.16):
+                return True
+    return False
 
 
 def _extract_sample_frames(
@@ -319,15 +384,15 @@ def _detect_with_gemini_vision(sheet_path: Path) -> Optional[Dict[str, Any]]:
         "Inspect this SINGLE video frame (red ruler ticks on right edge mark Y=10%..90% height; cyan ticks on top mark X=20%,50%,80%).\n"
         "Act as a strict OCR detector for ONLY horizontal burned-in SPOKEN DIALOGUE SUBTITLES in Chinese (汉字) inside THIS SINGLE FRAME.\n"
         "IMPORTANT:\n"
-        "- Coordinates (x_percent, y_percent, width_percent, height_percent) MUST be tight around the Chinese subtitle glyph bounding box (0.0 to 1.0), typically height_percent=0.04..0.10 in lower half Y=58%..94%.\n"
-        "- Detect ONLY horizontal burned-in Chinese spoken subtitle lines (`bottom_sub`, wider than tall, containing actual Chinese characters 汉字).\n"
-        "- STRICTLY IGNORE gameplay HUD counters (`Ping: 0`, `Score`, `FPS`, coins `0/0`, HP/mana bars), UI buttons, menus, vertical decorative text, floating product labels, stickers, and corner channel watermarks/logos.\n"
-        "- Return TIGHT height around the subtitle line itself — NEVER expand upward into gameplay objects or empty floor.\n"
+        "- Coordinates (x_percent, y_percent, width_percent, height_percent) MUST be tight around the Chinese subtitle glyph bounding box (0.0 to 1.0), typically height_percent=0.04..0.10 in the LOWER third Y=60%..94%.\n"
+        "- Detect ONLY horizontal burned-in Chinese spoken subtitle lines (`bottom_sub`, wider than tall, y_center >= 60%, containing actual spoken dialogue in 汉字).\n"
+        "- STRICTLY IGNORE mid-screen editor notes / perspective tags (`观众视角`, `魔术师视角`, `第一视角`, `摩擦摩擦`, `慢动作`, `注意`, step labels), gameplay HUD counters (`Ping: 0`, `Score`, `FPS`, `0/0`), UI buttons, vertical decorative text, prop labels, T-shirt prints, and corner watermarks.\n"
+        "- Return TIGHT height around the subtitle line itself — NEVER expand upward into mid-screen hands, faces, objects or notes.\n"
         "Return STRICT JSON only:\n"
         '{"has_text": true, "regions": ['
         '{"x_percent": 0.10, "y_percent": 0.78, "width_percent": 0.80, "height_percent": 0.08, "region": "bottom_sub", "sample_text": "中文台词", "confidence": 0.92}'
         '], "has_subtitle": true, "y_top_percent": 0.78, "y_bottom_percent": 0.86, "confidence": 0.92}\n'
-        "If there is NO burned-in Chinese spoken subtitle line in this frame (for example clean gameplay with only HUD/numbers/buttons), you MUST return {\"has_text\": false, \"has_subtitle\": false, \"regions\": [], \"confidence\": 0.9}."
+        "If there is NO burned-in Chinese spoken dialogue subtitle line in the lower zone (Y >= 60%), you MUST return {\"has_text\": false, \"has_subtitle\": false, \"regions\": [], \"confidence\": 0.9}."
     )
 
     try:
@@ -478,6 +543,8 @@ def _detect_with_easyocr(frames: List[Path], *, preserve_tight_width: bool = Fal
                 yc = (y1 + y2) / 2.0
                 if yc >= 0.33 and not any("\u4e00" <= ch <= "\u9fff" for ch in txt_s):
                     continue
+                if yc < 0.68 and is_editor_note_text(txt_s):
+                    continue
                 hits.append((f_idx, x1, y1, x2, y2, txt_s, c_val))
         except Exception:
             continue
@@ -485,7 +552,7 @@ def _detect_with_easyocr(frames: List[Path], *, preserve_tight_width: bool = Fal
     if not hits:
         return {"detected": False, "source": "easyocr_none_found", "mask_boxes": []}
 
-    # Cluster into vertical bands: separate small corner watermarks from top_title/mid_text/bottom_sub
+    # Cluster into vertical bands: protect mid-screen visual zone (< 0.60) from being labeled bottom_sub
     bands: Dict[str, List[Tuple[int, float, float, float, float, str, float]]] = {}
     for item in hits:
         _f, hx1, hy1, hx2, hy2, _txt, _c = item
@@ -495,7 +562,7 @@ def _detect_with_easyocr(frames: List[Path], *, preserve_tight_width: bool = Fal
         if hw < 0.24 and hh < 0.16 and ((hy1 <= 0.25 and (hx1 <= 0.18 or hx2 >= 0.82 or hw < 0.20)) or (hy2 >= 0.85 and (hx1 <= 0.18 or hx2 >= 0.82))):
             bkey = "watermark"
         else:
-            bkey = "top_title" if yc < 0.33 else ("mid_text" if yc < 0.55 else "bottom_sub")
+            bkey = "top_title" if yc < 0.33 else ("mid_text" if yc < MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT else "bottom_sub")
         bands.setdefault(bkey, []).append(item)
 
     min_frames = 2 if len(frames[:4]) >= 2 else 1
@@ -1400,7 +1467,8 @@ def detect_subtitle_band(
                         b for b in gem_boxes
                         if not (ignore_watermarks and _is_corner_watermark(b))
                         and not _is_vertical_or_decorative_box(b)
-                        and (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.54
+                        and not is_editor_note_text(str(b.get("sample_text") or ""))
+                        and _box_y_center(b) >= MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT
                     ]
                     if not usable:
                         gemini_saw_clean = True
@@ -1454,23 +1522,17 @@ def detect_subtitle_band(
                 kept_boxes.append(b)
         raw_boxes = kept_boxes
 
-    # In subtitle-only modes, keep horizontal spoken subtitles (ignore vertical decorative overlays)
+    # In subtitle-only modes, keep ONLY lower spoken dialogue subtitles (protect mid-screen visual action & notes < 0.60)
     if tmode in ("dynamic_sub_only", "static_sub_only") and raw_boxes:
-        horiz_boxes = [b for b in raw_boxes if not _is_vertical_or_decorative_box(b)]
-        raw_boxes = horiz_boxes
-        low_cands = [
+        horiz_boxes = [
             b for b in raw_boxes
-            if (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.56
+            if not _is_vertical_or_decorative_box(b)
+            and not is_editor_note_text(str(b.get("sample_text") or ""))
         ]
-        if low_cands:
-            raw_boxes = low_cands
-        else:
-            sub_cands = [
-                b for b in raw_boxes
-                if str(b.get("region") or "").lower() == "bottom_sub"
-                or (float(b.get("y_percent") or 0.0) + float(b.get("height_percent") or 0.0) / 2.0) >= 0.48
-            ]
-            raw_boxes = sub_cands
+        raw_boxes = [
+            b for b in horiz_boxes
+            if _box_y_center(b) >= MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT
+        ]
 
     if not raw_boxes:
         sample_meta = _extract_ocr_sample_frames(
@@ -1484,7 +1546,7 @@ def detect_subtitle_band(
         )
         return {
             "detected": False,
-            "source": discovery.get("source") or "watermark_only",
+            "source": "mid_note_only_skipped" if discovery.get("mask_boxes") else (discovery.get("source") or "watermark_only"),
             "mask_boxes": [],
             "dynamic_mask_tracks": [],
             "ignored_watermarks_count": ignored_wm,
@@ -1581,6 +1643,26 @@ def detect_subtitle_band(
             "confidence": round(max(float(t.get("confidence") or 0.8) for t in dynamic_tracks), 2),
         }]
 
+    if tmode in ("dynamic_sub_only", "static_sub_only") and _is_sparse_or_note_only_detections(dynamic_tracks, summary_boxes, float(duration_sec or 0.0)):
+        sample_meta = _extract_ocr_sample_frames(
+            video_path,
+            work_dir,
+            duration_sec=float(duration_sec or 0.0),
+            dynamic_tracks=[],
+            summary_boxes=[],
+            ffmpeg_exe=ffmpeg_exe,
+            fallback_frames=frames,
+        )
+        return {
+            "detected": False,
+            "source": "note_only_skipped",
+            "mask_boxes": [],
+            "dynamic_mask_tracks": [],
+            "ignored_watermarks_count": ignored_wm,
+            "tracking_mode": tmode,
+            "ocr_sample_frames": sample_meta,
+        }
+
     out = _summarize_boxes_result(
         summary_boxes,
         str(discovery.get("source") or "easyocr"),
@@ -1673,6 +1755,25 @@ def retrack_dynamic_subtitles_with_segments(
         "sample_text": clean_tracks[0].get("sample_text") or anchor_box.get("sample_text") or "",
         "confidence": round(max(float(t.get("confidence") or 0.8) for t in clean_tracks), 2),
     }]
+
+    if _is_sparse_or_note_only_detections(clean_tracks, summary_boxes, dur_val):
+        return {
+            "detected": False,
+            "source": "note_only_skipped",
+            "mask_boxes": [],
+            "dynamic_mask_tracks": [],
+            "ignored_watermarks_count": int(prior_band.get("ignored_watermarks_count") or 0),
+            "tracking_mode": "dynamic_sub_only",
+            "tracked_with_segments": True,
+            "ocr_sample_frames": _extract_ocr_sample_frames(
+                video_path,
+                work_dir,
+                duration_sec=dur_val,
+                dynamic_tracks=[],
+                summary_boxes=[],
+                ffmpeg_exe=ffmpeg_exe or "ffmpeg",
+            ),
+        }
 
     out = _summarize_boxes_result(
         summary_boxes,
@@ -2096,7 +2197,7 @@ def _scan_masked_preview_for_leaked_subtitles(
         rgb = pv["masked_rgb"]
         fg_x0, fg_y0, fg_w, fg_h = pv["fg_x0"], pv["fg_y0"], pv["fg_w"], pv["fg_h"]
         pw, ph = pv["pw"], pv["ph"]
-        strip_y0_px = max(0, int(round(fg_y0 + 0.45 * fg_h)))
+        strip_y0_px = max(0, int(round(fg_y0 + 0.58 * fg_h)))
         strip_y1_px = min(ph, int(round(fg_y0 + fg_h)))
         if strip_y1_px <= strip_y0_px + 20:
             continue
@@ -2130,8 +2231,10 @@ def _scan_masked_preview_for_leaked_subtitles(
             has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
             if not has_cjk:
                 continue
-            # Bottom/mid dialogue subtitles sit in [0.50..0.92] (allowing up to 2-3 stacked lines)
-            if src_box["y_percent"] < 0.50:
+            if is_editor_note_text(t_clean):
+                continue
+            # Spoken subtitles sit in lower band [0.60..0.94] — never confuse mid-screen hands/props/notes
+            if _box_y_center(src_box) < MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT:
                 continue
             src_box["sample_text"] = t_clean[:40]
             src_box["confidence"] = round(c_val, 2)
@@ -2213,9 +2316,9 @@ def _run_gemini_vision_qa(
         f"The cyan box at ~{int(sub_y_canvas_pct * 100)}% marks where the new Vietnamese subtitle will sit.\n"
         "Inspect carefully:\n"
         "1. Does the source video have ANY burned-in spoken Chinese dialogue subtitle (汉字)? "
-        "(Strictly IGNORE gameplay HUD/Ping/Gold counters `0/0`, buttons, corner logos/watermarks, small printed product labels, AND text/brand logos printed on clothing, T-shirts, hats, or background signs such as 'BALENCIAGA' or English apparel prints).\n"
-        "   - If there are NO burned-in Chinese dialogue subtitles in the frame: set `chinese_sub_visible: false`, `exposed_sub_boxes: []`. If `has_mask=true` is needlessly blurring clean gameplay/empty floor, set `mask_wrong_position: true` and `passed: false`; if `has_mask=false`, set `passed: true` and `mask_wrong_position: false`.\n"
-        "2. If Chinese spoken subtitles ARE present, is ANY burned-in Chinese dialogue subtitle in the lower half (y >= 0.45) still visible/uncovered or peeking above/below the frosted box? Box ONLY the uncovered Chinese subtitle line tightly (do NOT include already-frosted blur boxes or T-shirt prints above it), and specify `frame_index` (0 or 1).\n"
+        "(Strictly IGNORE mid-screen editor/tutorial notes such as `观众视角`, `魔术师视角`, `摩擦摩擦`, `慢动作`, `注意`, step labels, prop labels, gameplay HUD counters `Ping: 0` / `0/0`, buttons, corner logos/watermarks, small printed product labels, AND text/brand logos printed on clothing/T-shirts/hats).\n"
+        "   - If there are NO burned-in Chinese dialogue subtitles in the lower zone (y >= 0.60): set `chinese_sub_visible: false`, `exposed_sub_boxes: []`. If `has_mask=true` is needlessly blurring mid-screen action/notes/clean gameplay/empty floor, set `mask_wrong_position: true` and `passed: false`; if `has_mask=false`, set `passed: true` and `mask_wrong_position: false`.\n"
+        "2. If Chinese spoken subtitles ARE present, is ANY burned-in Chinese dialogue subtitle in the lower zone (y >= 0.60) still visible/uncovered or peeking above/below the frosted box? Box ONLY the uncovered Chinese subtitle line tightly (do NOT include already-frosted blur boxes or mid-screen notes/T-shirt prints), and specify `frame_index` (0 or 1).\n"
         "3. Does the cyan VI SUB band overlap/replace the covered subtitle (for portrait) or sit cleanly in the blurred bottom margin (for landscape)?\n"
         "Return STRICT JSON ONLY:\n"
         "{\n"
@@ -2273,7 +2376,7 @@ def _run_gemini_vision_qa(
                         fg_x0=fg_x0, fg_y0=fg_y0, fg_w=fg_w, fg_h=fg_h, pw=pw, ph=ph,
                         crop_ratio=crop_ratio, mirror_video=mirror_video,
                     )
-                    if sb and sb["y_percent"] >= 0.45 and not _is_corner_watermark(sb):
+                    if sb and _box_y_center(sb) >= MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT and not _is_corner_watermark(sb):
                         f_idx_raw = rb.get("frame_index")
                         try:
                             f_idx = int(f_idx_raw) if f_idx_raw is not None else None
@@ -2319,7 +2422,7 @@ def _raw_samples_have_bottom_cjk(
         fh, fw = rgb_src.shape[:2]
         if fh < 64 or fw < 64:
             continue
-        sy0 = int(round(fh * 0.48))
+        sy0 = int(round(fh * 0.58))
         sy1 = int(round(fh * 0.96))
         strip = rgb_src[sy0:sy1, :]
         try:
@@ -2332,7 +2435,7 @@ def _raw_samples_have_bottom_cjk(
         for box, txt, _conf in (res or []):
             t_clean = str(txt or "").strip()
             cjk_n = sum(1 for ch in t_clean if "\u4e00" <= ch <= "\u9fff")
-            if cjk_n < 1:
+            if cjk_n < 1 or is_editor_note_text(t_clean):
                 continue
             xs = [pt[0] for pt in box]
             ys = [pt[1] for pt in box]
@@ -2525,6 +2628,19 @@ def qa_verify_and_refine_subtitle_mask(
         ) and all_leaks:
             needs_heal = True
 
+        # Do NOT invent a full-video frosted mask on an unmasked clean video from 1 isolated frame hit or note
+        if needs_heal and not cand_boxes and not cand_tracks and not cur_boxes:
+            lower_leaks = [
+                l for l in all_leaks
+                if _box_y_center(l) >= 0.62 and not is_editor_note_text(str(l.get("sample_text") or ""))
+            ]
+            distinct_ts = {round(float(l.get("ts") or -1.0), 1) for l in lower_leaks if l.get("ts") is not None}
+            if len(lower_leaks) < 2 or len(distinct_ts) < 2:
+                reasons.append("qa_kept_clean_unmasked_sparse_note")
+                needs_heal = False
+            else:
+                all_leaks = lower_leaks
+
         if not needs_heal:
             if gemini_res and gemini_res.get("passed") is False and cur_boxes:
                 reasons.append("qa_minor_flag")
@@ -2533,7 +2649,7 @@ def qa_verify_and_refine_subtitle_mask(
         # Build healed bottom_sub union box over leaked glyphs (+ existing valid bottom_sub if compatible)
         valid_dyn_tracks = [
             t for t in cur_tracks
-            if 0.45 <= float(t.get("y_percent") or 0.0) <= 0.94
+            if 0.56 <= float(t.get("y_percent") or 0.0) <= 0.94
         ]
         if cand_tracks and cur_tracks and valid_dyn_tracks:
             # Dynamic mode: NEVER smear an untimestamped QA box globally across all tracks in the video
@@ -2653,7 +2769,7 @@ def qa_verify_and_refine_subtitle_mask(
         valid_bottom_existing = [
             b for b in cur_boxes
             if str(b.get("region") or "bottom_sub") == "bottom_sub"
-            and 0.48 <= float(b.get("y_percent") or 0.0) <= 0.94
+            and 0.58 <= float(b.get("y_percent") or 0.0) <= 0.94
         ]
         # Drop mismatched old box if all leaks sit far outside (>0.12 away vertically)
         leak_y1 = min(float(l["y_percent"]) for l in all_leaks)
@@ -2665,7 +2781,7 @@ def qa_verify_and_refine_subtitle_mask(
         merge_pool = compatible_existing + all_leaks
         mx1 = max(0.02, min(float(b["x_percent"]) for b in merge_pool) - 0.02)
         mx2 = min(0.98, max(float(b["x_percent"]) + float(b["width_percent"]) for b in merge_pool) + 0.02)
-        my1 = max(0.48, min(float(b["y_percent"]) for b in merge_pool) - 0.008)
+        my1 = max(0.58, min(float(b["y_percent"]) for b in merge_pool) - 0.008)
         my2 = min(0.95, max(float(b["y_percent"]) + float(b["height_percent"]) for b in merge_pool) + 0.010)
 
         raw_h = my2 - my1
@@ -2673,7 +2789,7 @@ def qa_verify_and_refine_subtitle_mask(
         final_h = max(0.08, min(cap_h, raw_h))
         if final_h < raw_h:
             # Anchor near bottom of leaked subtitle strokes so descenders stay covered
-            my1 = max(0.48, my2 - final_h)
+            my1 = max(0.58, my2 - final_h)
 
         mw = max(0.30, min(1.0 - mx1, mx2 - mx1))
         if mw < 0.86:

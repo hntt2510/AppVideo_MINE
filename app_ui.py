@@ -2173,9 +2173,65 @@ HTML_TEMPLATE = """
                     <select v-model="editingTranslationTone" class="glass-input rounded-lg px-2.5 py-1 text-xs font-semibold max-w-[280px]">
                       <option v-for="(prof, pKey) in translationProfiles" :key="'tp-' + pKey" :value="pKey">{{ prof.label || pKey }}</option>
                     </select>
-                    <div class="flex items-center gap-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button type="button" @click="showSheetPersonaImportPanel = !showSheetPersonaImportPanel" class="px-2.5 py-1 rounded-lg border border-sky-500/40 text-sky-300 text-[11px] hover:bg-sky-500/15 cursor-pointer">📥 Import / Đồng bộ từ Sheet</button>
                       <button type="button" @click="cloneTranslationProfile()" class="px-2.5 py-1 rounded-lg border border-emerald-500/40 text-emerald-300 text-[11px] hover:bg-emerald-500/15 cursor-pointer">+ Nhân bản Bộ Giọng Mới</button>
                       <button type="button" @click="saveTranslationProfiles()" class="px-3 py-1 rounded-lg datta-btn-teal text-[11px] cursor-pointer">💾 Lưu Bộ Giọng</button>
+                    </div>
+                  </div>
+                  <div v-if="showSheetPersonaImportPanel" class="p-3 rounded-lg border border-sky-500/35 bg-sky-500/5 space-y-2.5">
+                    <div class="text-[11px] font-semibold text-sky-300">📥 Nhập Tiêu chí Văn phong AI từ Google Sheet ("tiêu chí format") hoặc Paste ô văn bản</div>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <input v-model="sheetPersonaUrl" type="text" placeholder="Link Google Sheet (https://docs.google.com/spreadsheets/d/.../edit?gid=...)" class="flex-1 min-w-[240px] glass-input rounded px-2.5 py-1.5 text-xs">
+                      <button type="button" :disabled="sheetPersonaBusy" @click="parseSheetPersonas('sheet')" class="px-3 py-1.5 rounded-lg bg-sky-600/80 hover:bg-sky-500 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer">
+                        {{ sheetPersonaBusy ? '⏳ Đang đọc...' : '🔄 Tải từ Google Sheet' }}
+                      </button>
+                    </div>
+                    <div>
+                      <textarea v-model="sheetPersonaRawText" rows="4" placeholder="Hoặc copy 1 hay nhiều ô từ Google Sheet rồi dán thẳng vào đây (giữ nguyên cả dấu ngoặc kép của Google Sheet)..." class="w-full glass-input rounded px-2.5 py-1.5 text-xs"></textarea>
+                      <div class="mt-1 flex items-center justify-end">
+                        <button type="button" :disabled="sheetPersonaBusy || !sheetPersonaRawText.trim()" @click="parseSheetPersonas('text')" class="px-3 py-1 rounded-lg border border-sky-400/50 text-sky-300 text-[11px] hover:bg-sky-500/15 disabled:opacity-40 cursor-pointer">🔍 Phân tích Text dán</button>
+                      </div>
+                    </div>
+                    <div v-if="sheetPersonaPreviewItems.length" class="space-y-2 pt-2 border-t border-sky-500/20">
+                      <div class="text-[11px] font-semibold text-emerald-300">Xem trước kết quả Parse ({{ sheetPersonaPreviewItems.filter(x => x.importable).length }} bộ chuẩn sẵn sàng / {{ sheetPersonaPreviewItems.length }} dòng):</div>
+                      <div class="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                        <div v-for="(item, idx) in sheetPersonaPreviewItems" :key="'sp-' + idx" class="p-2 rounded border text-[11px] flex flex-wrap items-center justify-between gap-2" :class="item.importable ? 'border-emerald-500/35 bg-emerald-500/5' : 'border-slate-500/25 bg-slate-500/5 opacity-70'">
+                          <label class="flex items-center gap-2 cursor-pointer flex-1 min-w-[220px]">
+                            <input v-if="item.importable" type="checkbox" v-model="item.selected" class="accent-emerald-500">
+                            <span v-else class="text-xs">⏭️</span>
+                            <div>
+                              <div class="font-semibold">{{ item.label || item.display_name }} <span class="opacity-60 font-mono text-[10px]">({{ item.id }})</span></div>
+                              <div v-if="item.importable" class="text-[10px] opacity-80 flex flex-wrap gap-1.5 mt-0.5">
+                                <span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">{{ item.hook_count }} hook • {{ item.hook_rotation ? 'Xoay vòng' : 'Cố định' }}</span>
+                                <span v-if="item.sparse_visual_mode" class="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300">🪄 Visual-Only ít thoại</span>
+                                <span v-if="item.default_hashtags" class="opacity-70">{{ item.default_hashtags }}</span>
+                              </div>
+                              <div v-else class="text-[10px] text-amber-300/90 mt-0.5">{{ item.skip_reason }}</div>
+                            </div>
+                          </label>
+                          <div v-if="item.importable" class="flex items-center gap-1.5">
+                            <span class="text-[10px] opacity-70">Gán Page:</span>
+                            <select v-model="item.matched_profile_slug" class="glass-input rounded px-2 py-1 text-[11px] max-w-[180px]">
+                              <option value="">-- Chỉ lưu Bộ Giọng --</option>
+                              <option v-for="vp in (vaultProfiles.reup || [])" :key="'svp-' + vp.slug" :value="vp.slug">{{ vp.name }}</option>
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div class="flex flex-wrap items-center gap-3 text-[11px]">
+                          <label class="flex items-center gap-1.5 cursor-pointer">
+                            <input type="checkbox" v-model="autoBindImportedPersonas" class="accent-emerald-500">
+                            <span>Tự gán làm Tone mặc định cho Page khớp</span>
+                          </label>
+                          <label class="flex items-center gap-1.5 cursor-pointer">
+                            <input type="checkbox" v-model="applyImportedRenderHints" class="accent-sky-500">
+                            <span>Áp dụng gợi ý âm thanh từ Lưu ý Render</span>
+                          </label>
+                        </div>
+                        <button type="button" :disabled="sheetPersonaBusy" @click="applyImportedSheetPersonas()" class="px-3 py-1.5 rounded-lg datta-btn-teal text-[11px] font-semibold cursor-pointer">✅ Lưu &amp; Áp dụng các Bộ Giọng đã chọn</button>
+                      </div>
                     </div>
                   </div>
                   <div class="grid grid-cols-2 gap-2">
@@ -2204,6 +2260,20 @@ HTML_TEMPLATE = """
                     <label class="block opacity-70 mb-0.5">Xưng hô cố định (Thoại &amp; Caption)</label>
                     <textarea v-model="activeEditingTranslationProfile.pronoun_policy" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
                   </div>
+                  <div class="flex flex-wrap items-center gap-4 text-[11px]">
+                    <label class="flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" v-model="activeEditingTranslationProfile.hook_rotation" class="accent-emerald-500">
+                      <span>🔄 Xoay vòng Mẫu Hook giữa các video liên tiếp</span>
+                    </label>
+                    <label class="flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" v-model="activeEditingTranslationProfile.sparse_visual_mode" class="accent-purple-500">
+                      <span>🪄 Chế độ Visual-Only ít thoại (2–4 câu dẫn ngắn, giữ khoảng lặng)</span>
+                    </label>
+                  </div>
+                  <div>
+                    <label class="block opacity-70 mb-0.5">Từ / Cụm từ nên dùng (Preferred Words)</label>
+                    <textarea v-model="activeEditingTranslationProfile.preferred_words" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                  </div>
                   <div>
                     <label class="block opacity-70 mb-0.5">Chính sách từ nhạy cảm / nói luyến / slang</label>
                     <textarea v-model="activeEditingTranslationProfile.profanity_policy" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
@@ -2215,6 +2285,14 @@ HTML_TEMPLATE = """
                   <div>
                     <label class="block opacity-70 mb-0.5">Phong cách Title, Caption &amp; Hashtags</label>
                     <textarea v-model="activeEditingTranslationProfile.title_hashtag_guide" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                  </div>
+                  <div>
+                    <label class="block opacity-70 mb-0.5">Quy tắc Gemini dịch thoại riêng (tùy chọn)</label>
+                    <textarea v-model="activeEditingTranslationProfile.gemini_translation_rules" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
+                  </div>
+                  <div>
+                    <label class="block opacity-70 mb-0.5">Lưu ý Render &amp; Nguồn QA (tùy chọn)</label>
+                    <textarea v-model="activeEditingTranslationProfile.render_notes" rows="2" class="w-full glass-input rounded px-2 py-1 text-xs"></textarea>
                   </div>
                   <div>
                     <label class="block opacity-70 mb-0.5">Bộ Văn Mẫu Few-Shot (Để AI bắt đúng giọng)</label>
@@ -2356,7 +2434,7 @@ HTML_TEMPLATE = """
               <div>
                 <label class="block opacity-70 mb-1">Vị trí đặt Sub Việt mới mặc định</label>
                 <select v-model="reupSettings.subtitle_position_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
-                  <option value="auto_by_aspect">✨ Tự động (Dọc đè khung mờ / Ngang đẩy nền dưới)</option>
+                  <option value="auto_by_aspect">✨ Tự động thông minh (Có sub đè khung mờ / Không sub hoặc chỉ Note để sạch giữa-dưới)</option>
                   <option value="at_old_sub">📍 Luôn đặt ngay trên vùng che sub cũ</option>
                   <option value="below_video">⬇️ Luôn đặt phía dưới khung video</option>
                 </select>
@@ -10140,6 +10218,13 @@ HTML_TEMPLATE = """
           showTranslationProfilesEditor: false,
           translationProfiles: {},
           editingTranslationTone: 'genz_viet',
+          showSheetPersonaImportPanel: false,
+          sheetPersonaUrl: 'https://docs.google.com/spreadsheets/d/1L8zW2MebZPSyCF00gqZNjAD7viFY88knE79mm6ZW6_E/edit?gid=217004116#gid=217004116',
+          sheetPersonaRawText: '',
+          sheetPersonaPreviewItems: [],
+          sheetPersonaBusy: false,
+          autoBindImportedPersonas: true,
+          applyImportedRenderHints: true,
           bgmList: [
             { id: 'random', name: '🎲 Ngẫu nhiên (Toàn bộ kho nhạc Drive)' },
             { id: 'none', name: '🔇 Tắt nhạc nền (Chỉ giọng đọc & SFX)' }
@@ -15310,7 +15395,8 @@ HTML_TEMPLATE = """
           }
           const clone = JSON.parse(JSON.stringify(base || {
             persona: '', hook_templates: '', rhythm_rules: '', pronoun_policy: '',
-            profanity_policy: '', forbidden_rules: '', title_hashtag_guide: '', sample_dialogues: '',
+            profanity_policy: '', preferred_words: '', forbidden_rules: '', title_hashtag_guide: '',
+            gemini_translation_rules: '', render_notes: '', sample_dialogues: '',
             enable_safety_fallback: true, safety_replacements: []
           }));
           clone.id = cleanId;
@@ -15318,6 +15404,68 @@ HTML_TEMPLATE = """
           this.translationProfiles = { ...(this.translationProfiles || {}), [cleanId]: clone };
           this.editingTranslationTone = cleanId;
           this.notify('✅ Đã nhân bản bộ giọng "' + cleanId + '". Hãy sửa nội dung rồi bấm 💾 Lưu Bộ Giọng.', 'success');
+        },
+        async parseSheetPersonas(mode = 'sheet') {
+          this.sheetPersonaBusy = true;
+          try {
+            const payload = mode === 'text'
+              ? { raw_text: this.sheetPersonaRawText }
+              : { sheet_url: this.sheetPersonaUrl };
+            const res = await fetch('/api/reup/translation_profiles/parse_sheet', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!data.success) {
+              this.notify(data.error || 'Không đọc được nội dung tiêu chí Sheet.', 'error');
+              return;
+            }
+            this.sheetPersonaPreviewItems = Array.isArray(data.items) ? data.items : [];
+            const okCount = this.sheetPersonaPreviewItems.filter(x => x.importable).length;
+            this.notify(`🔍 Đã phân tích ${this.sheetPersonaPreviewItems.length} dòng (${okCount} bộ giọng chuẩn sẵn sàng import).`, okCount ? 'success' : 'info');
+          } catch (e) {
+            this.notify('Lỗi phân tích Google Sheet / Text: ' + e, 'error');
+          } finally {
+            this.sheetPersonaBusy = false;
+          }
+        },
+        async applyImportedSheetPersonas() {
+          const selected = (this.sheetPersonaPreviewItems || []).filter(x => x.importable && x.selected);
+          if (!selected.length) {
+            this.notify('Chưa có bộ giọng chuẩn nào được chọn để lưu.', 'warning');
+            return;
+          }
+          this.sheetPersonaBusy = true;
+          try {
+            const res = await fetch('/api/reup/translation_profiles/apply_imported', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: selected,
+                auto_bind_pages: Boolean(this.autoBindImportedPersonas),
+                apply_render_hints: Boolean(this.applyImportedRenderHints)
+              })
+            });
+            const data = await res.json();
+            if (!data.success) {
+              this.notify(data.error || 'Lỗi áp dụng bộ giọng từ Sheet.', 'error');
+              return;
+            }
+            if (data.profiles) this.translationProfiles = data.profiles;
+            if (Array.isArray(data.saved_ids) && data.saved_ids.length) {
+              this.editingTranslationTone = data.saved_ids[0];
+            }
+            if (typeof this.loadReupSettings === 'function') {
+              try { await this.loadReupSettings(this.activeReupProfileSlug || 'default'); } catch (e) {}
+            }
+            const boundN = Array.isArray(data.bound_pages) ? data.bound_pages.length : 0;
+            this.notify(`✅ Đã lưu ${data.saved_ids?.length || 0} bộ giọng & tự gán cho ${boundN} Page!`, 'success');
+          } catch (e) {
+            this.notify('Lỗi lưu bộ giọng import: ' + e, 'error');
+          } finally {
+            this.sheetPersonaBusy = false;
+          }
         },
         async detectSelectedJobOcr() {
           if (!this.selectedReupJob) return;
@@ -20444,6 +20592,133 @@ def api_reup_translation_profiles():
     profs = body.get("profiles") if isinstance(body.get("profiles"), dict) else body
     saved = reup_translation_profiles.save_translation_profiles(profs)
     return jsonify({"success": True, "profiles": saved})
+
+
+def _attach_matched_vault_profiles(items: list) -> list:
+    import reup_translation_profiles
+    import vault_manager
+
+    reup_profs = vault_manager.load_profiles().get("reup", [])
+    by_slug = {}
+    for vp in reup_profs:
+        if not isinstance(vp, dict):
+            continue
+        sl = str(vp.get("slug") or "").strip()
+        nm = str(vp.get("name") or "").strip()
+        if sl:
+            by_slug[sl] = sl
+            by_slug[reup_translation_profiles.slugify_tone_id(sl)] = sl
+        if nm:
+            by_slug[reup_translation_profiles.slugify_tone_id(nm)] = sl
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cand_id = str(it.get("id") or "").strip()
+        cand_name = str(it.get("display_name") or "").strip()
+        matched = by_slug.get(cand_id) or by_slug.get(reup_translation_profiles.slugify_tone_id(cand_name)) or ""
+        it["matched_profile_slug"] = matched
+    return items
+
+
+@app.route("/api/reup/translation_profiles/parse_sheet", methods=["POST"])
+def api_reup_translation_profiles_parse_sheet():
+    """Parse 1..N khối tiêu chí văn phong từ Google Sheet URL công khai hoặc text copy-paste."""
+    import reup_translation_profiles
+
+    body = request.get_json(silent=True) or {}
+    raw_text = str(body.get("raw_text") or "").strip()
+    sheet_url = str(body.get("sheet_url") or "").strip()
+    try:
+        if raw_text:
+            items = reup_translation_profiles.parse_sheet_persona_specs(raw_text)
+        elif sheet_url:
+            res = reup_translation_profiles.fetch_and_parse_google_sheet_personas(sheet_url)
+            items = list(res.get("items") or [])
+        else:
+            return jsonify({"success": False, "error": "Cần nhập Link Google Sheet hoặc dán nội dung tiêu chí."}), 400
+    except PermissionError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"success": False, "error": f"Lỗi đọc/phân tích Sheet: {exc}"}), 502
+
+    _attach_matched_vault_profiles(items)
+    return jsonify({"success": True, "items": items})
+
+
+@app.route("/api/reup/translation_profiles/apply_imported", methods=["POST"])
+def api_reup_translation_profiles_apply_imported():
+    """Lưu các bộ giọng đã parse từ Sheet và tự động gán vào các Profile Page khớp tên."""
+    import reup_settings
+    import reup_translation_profiles
+    import vault_manager
+
+    body = request.get_json(silent=True) or {}
+    items = body.get("items") or []
+    auto_bind = bool(body.get("auto_bind_pages", True))
+    apply_render = bool(body.get("apply_render_hints", True))
+    if not isinstance(items, list) or not items:
+        return jsonify({"success": False, "error": "Danh sách bộ giọng trống."}), 400
+
+    to_save = {}
+    saved_ids = []
+    bound_pages = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if not item.get("importable", True) or not item.get("selected", True):
+            continue
+        prof = item.get("profile")
+        if not isinstance(prof, dict):
+            continue
+        pid = str(item.get("id") or prof.get("id") or "").strip()
+        if not pid:
+            continue
+        to_save[pid] = prof
+        saved_ids.append(pid)
+
+    if not to_save:
+        return jsonify({"success": False, "error": "Không có bộ giọng hợp lệ nào được chọn."}), 400
+
+    saved_profiles = reup_translation_profiles.save_translation_profiles(to_save)
+
+    if auto_bind:
+        existing_overrides = reup_settings.list_profile_reup_settings()
+        default_baseline = reup_settings.load_profile_reup_settings("default")
+        for item in items:
+            if not isinstance(item, dict) or not item.get("importable", True) or not item.get("selected", True):
+                continue
+            prof = item.get("profile") or {}
+            pid = str(item.get("id") or prof.get("id") or "").strip()
+            pslug = str(item.get("matched_profile_slug") or "").strip()
+            if not pid or not pslug:
+                continue
+            cur_cfg = (
+                reup_settings.load_profile_reup_settings(pslug)
+                if pslug in existing_overrides
+                else dict(default_baseline)
+            )
+            cur_cfg["translation_mode"] = pid
+            if apply_render:
+                overrides = item.get("suggested_render_overrides") or {}
+                for ok, ov in overrides.items():
+                    if ok in ("original_volume", "bgm_volume", "align_to_audio_onsets"):
+                        cur_cfg[ok] = ov
+            reup_settings.save_profile_reup_settings(pslug, cur_cfg)
+            bound_pages.append({"profile_slug": pslug, "translation_mode": pid})
+            ht = str(prof.get("default_hashtags") or "").strip()
+            if ht:
+                vp = vault_manager.get_profile("reup", pslug)
+                if vp and not str(vp.get("default_hashtags") or "").strip():
+                    vault_manager.upsert_profile("reup", {**vp, "default_hashtags": ht})
+
+    return jsonify({
+        "success": True,
+        "saved_ids": saved_ids,
+        "bound_pages": bound_pages,
+        "profiles": saved_profiles,
+    })
 
 
 @app.route("/api/reup/jobs/<job_id>/target_pages", methods=["PUT"])

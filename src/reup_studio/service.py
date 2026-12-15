@@ -914,6 +914,17 @@ def run_prepare_stage(
                         f"🎯 [OCR Pha 2] Đã căn khớp {len(dyn_tracks_out)} khung che 1:1 theo {len(segs)} câu thoại (bám sát chữ & bỏ khoảng lặng).",
                         work_root=work_root,
                     )
+                elif refined_band and refined_band.get("detected") is False and refined_band.get("source") == "note_only_skipped":
+                    detected_band_out = refined_band
+                    mask_boxes_out = []
+                    dyn_tracks_out = []
+                    if refined_band.get("ocr_sample_frames"):
+                        ocr_samples_existing = list(refined_band["ocr_sample_frames"])
+                    job_store.append_log(
+                        job_id,
+                        "ℹ️ [OCR Pha 2] Chỉ phát hiện note/chữ rời rạc -> tự bỏ khung che để giữ khung hình sạch (sub đặt giữa-dưới).",
+                        work_root=work_root,
+                    )
             except Exception as ret_exc:
                 job_store.append_log(job_id, f"⚠️ [OCR Pha 2] Giữ khung OCR sớm ({ret_exc})", work_root=work_root)
 
@@ -1248,7 +1259,7 @@ def run_render_stage(
             already_checked_clean = (
                 isinstance(job.get("detected_subtitle_band"), dict)
                 and job["detected_subtitle_band"].get("detected") is False
-                and str(job["detected_subtitle_band"].get("source") or "") in ("no_chinese_sub_detected", "gemini_vision_ocr", "easyocr_none_found")
+                and str(job["detected_subtitle_band"].get("source") or "") in ("no_chinese_sub_detected", "gemini_vision_ocr", "easyocr_none_found", "note_only_skipped", "mid_note_only_skipped")
             )
             if not render_boxes and not already_checked_clean and cfg.get("mask_old_sub", True) and cfg.get("auto_detect_sub_box", True) and str(cfg.get("subtitle_cover_mode", "blur_band")) != "none":
                 try:
