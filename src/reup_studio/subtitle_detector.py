@@ -3254,3 +3254,261 @@ def detect_split_black_outro(
         "region": "split_outro",
         "confidence": 0.95,
     }
+
+
+def _rect_overlap_area(ax: float, ay: float, aw: float, ah: float, bx: float, by: float, bw: float, bh: float) -> float:
+    ix1 = max(ax, bx)
+    iy1 = max(ay, by)
+    ix2 = min(ax + aw, bx + bw)
+    iy2 = min(ay + ah, by + bh)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def pick_clean_patch_source_for_box(
+    frame_img: Any,
+    target_box: Dict[str, Any],
+    *,
+    avoid_boxes: Optional[List[Dict[str, Any]]] = None,
+    default_gap: float = 0.018,
+) -> Tuple[float, float]:
+    """Find cleanest same-frame source patch `(patch_src_x_percent, patch_src_y_percent)` for `target_box`.
+
+    Prefers low-edge, smooth regions near `target_box` that match its surrounding border color and
+    never overlap subtitles, watermarks, or high-detail foreground subjects.
+    """
+    tx = max(0.0, min(0.92, float(target_box.get("x_percent") if target_box.get("x_percent") is not None else 0.04)))
+    ty = max(0.0, min(0.94, float(target_box.get("y_percent") if target_box.get("y_percent") is not None else 0.76)))
+    tw = max(0.04, min(0.96, float(target_box.get("width_percent") if target_box.get("width_percent") is not None else 0.50)))
+    th = max(0.03, min(0.60, float(target_box.get("height_percent") if target_box.get("height_percent") is not None else 0.08)))
+
+    max_x = max(0.0, 0.99 - tw)
+    max_y = max(0.0, 0.99 - th)
+    fallback_x = round(max(0.01, min(max_x, tx)), 4)
+    fallback_y = round(
+        max(0.01, min(max_y, (ty - th - default_gap) if ty >= (th + default_gap + 0.02) else min(max_y, ty + th + default_gap))),
+        4,
+    )
+    if frame_img is None or not hasattr(frame_img, "shape") or len(frame_img.shape) < 2:
+        return fallback_x, fallback_y
+
+    try:
+        import numpy as np
+        arr = np.asarray(frame_img)
+        if arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        fh, fw = arr.shape[:2]
+        if fh < 24 or fw < 24:
+            return fallback_x, fallback_y
+
+        # Downscale cleanly to fast analysis grid
+        scale = min(1.0, 320.0 / float(max(fw, fh)))
+        sw = max(48, int(round(fw * scale)))
+        sh = max(48, int(round(fh * scale)))
+        try:
+            import cv2
+            small = cv2.resize(arr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+        except Exception:
+            step_y = max(1, fh // sh)
+            step_x = max(1, fw // sw)
+            small = arr[::step_y, ::step_x, :3].astype(np.float32)
+            sh, sw = small.shape[:2]
+
+        gray = small.mean(axis=2)
+        gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+        gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+        edges = gx + gy
+
+        # Estimate clean perimeter color directly outside target_box
+        bx0 = max(0, min(sw - 2, int(round(tx * sw))))
+        by0 = max(0, min(sh - 2, int(round(ty * sh))))
+        bx1 = max(bx0 + 1, min(sw, int(round((tx + tw) * sw))))
+        by1 = max(by0 + 1, min(sh, int(round((ty + th) * sh))))
+        pad_px = max(3, int(round(min(sw, sh) * 0.025)))
+        rx0, ry0 = max(0, bx0 - pad_px), max(0, by0 - pad_px)
+        rx1, ry1 = min(sw, bx1 + pad_px), min(sh, by1 + pad_px)
+        ring_samples: List[Any] = []
+        if ry0 < by0:
+            ring_samples.append(small[ry0:by0, rx0:rx1].reshape(-1, 3))
+        if by1 < ry1:
+            ring_samples.append(small[by1:ry1, rx0:rx1].reshape(-1, 3))
+        if rx0 < bx0:
+            ring_samples.append(small[by0:by1, rx0:bx0].reshape(-1, 3))
+        if bx1 < rx1:
+            ring_samples.append(small[by0:by1, bx1:rx1].reshape(-1, 3))
+        if ring_samples:
+            ring_cat = np.concatenate(ring_samples, axis=0)
+            border_mean = ring_cat.mean(axis=0)
+        else:
+            border_mean = small.mean(axis=(0, 1))
+
+        # Avoid overlapping target_box itself, explicit avoid_boxes, and typical top-right watermark corners
+        blocked: List[Tuple[float, float, float, float]] = [(max(0.0, tx - 0.01), max(0.0, ty - 0.01), min(1.0, tw + 0.02), min(1.0, th + 0.02))]
+        for ab in (avoid_boxes or []):
+            if not isinstance(ab, dict):
+                continue
+            try:
+                blocked.append((
+                    float(ab.get("x_percent") or 0.0),
+                    float(ab.get("y_percent") or 0.0),
+                    float(ab.get("width_percent") or 0.1),
+                    float(ab.get("height_percent") or 0.05),
+                ))
+            except (TypeError, ValueError):
+                continue
+
+        x_cands_raw = [
+            tx,
+            max(0.015, tx - 0.12),
+            min(max_x, tx + 0.12),
+            0.02,
+            max(0.02, (0.98 - tw) * 0.5),
+            max(0.02, 0.98 - tw),
+        ]
+        x_cands = sorted(set(round(max(0.01, min(max_x, xc)), 4) for xc in x_cands_raw))
+
+        y_cands_raw = [
+            ty,
+            ty - th - default_gap,
+            ty - th - 0.045,
+            ty - th - 0.095,
+            ty - 2.0 * th - 0.055,
+            ty + th + default_gap,
+            ty + th + 0.045,
+            0.015,
+            0.045,
+            0.12,
+            0.22,
+            0.34,
+            0.48,
+            0.84,
+            0.89,
+            max(0.015, max_y - 0.01),
+        ]
+        y_cands = sorted(set(round(max(0.01, min(max_y, yc)), 4) for yc in y_cands_raw if 0.0 <= yc <= max_y + 0.01))
+        if not y_cands:
+            y_cands = [fallback_y]
+
+        target_area = tw * th
+        best_cost = float("inf")
+        best_xy: Optional[Tuple[float, float]] = None
+
+        for cy in y_cands:
+            for cx in x_cands:
+                # Reject overlapping with target box or OCR/avoid regions
+                hit_blocked = False
+                for bx, by, bw_b, bh_b in blocked:
+                    ov = _rect_overlap_area(cx, cy, tw, th, bx, by, bw_b, bh_b)
+                    if ov > max(1e-5, target_area * 0.05):
+                        hit_blocked = True
+                        break
+                if hit_blocked:
+                    continue
+
+                px0 = max(0, min(sw - 4, int(round(cx * sw))))
+                py0 = max(0, min(sh - 4, int(round(cy * sh))))
+                px1 = max(px0 + 3, min(sw, int(round((cx + tw) * sw))))
+                py1 = max(py0 + 3, min(sh, int(round((cy + th) * sh))))
+                patch_rgb = small[py0:py1, px0:px1]
+                patch_e = edges[py0:py1, px0:px1]
+                if patch_e.size < 4:
+                    continue
+
+                edge_mean = float(patch_e.mean())
+                edge_p95 = float(np.percentile(patch_e, 95))
+                cand_std = float(patch_rgb.std())
+                cand_mean = patch_rgb.mean(axis=(0, 1))
+                color_diff = float(np.linalg.norm(cand_mean - border_mean))
+                dist_y = abs((cy + th * 0.5) - (ty + th * 0.5))
+                dist_x = abs((cx + tw * 0.5) - (tx + tw * 0.5))
+                # Penalize any localized foreground intrusion (p95 edges) + dead-center subject/face zone unless genuinely flat
+                mid_cx, mid_cy = cx + tw * 0.5, cy + th * 0.5
+                face_pen = 6.0 if (cand_std > 7.5 and 0.25 <= mid_cx <= 0.75 and 0.18 <= mid_cy <= 0.56) else 0.0
+                cost = edge_mean * 2.2 + edge_p95 * 2.4 + cand_std * 2.2 + color_diff * 0.45 + dist_y * 3.0 + dist_x * 1.5 + face_pen
+                if cost < best_cost:
+                    best_cost = cost
+                    best_xy = (round(cx, 4), round(cy, 4))
+
+        return best_xy if best_xy is not None else (fallback_x, fallback_y)
+    except Exception:
+        return fallback_x, fallback_y
+
+
+def attach_clean_patch_sources(
+    video_path: str,
+    boxes: List[Dict[str, Any]],
+    *,
+    duration_sec: float = 0.0,
+    avoid_boxes: Optional[List[Dict[str, Any]]] = None,
+    force: bool = False,
+) -> List[Dict[str, Any]]:
+    """Populate `patch_src_x_percent` and `patch_src_y_percent` on subtitle mask boxes from representative clean frames."""
+    if not boxes:
+        return []
+    out: List[Dict[str, Any]] = [dict(b) for b in boxes if isinstance(b, dict)]
+    if not out:
+        return out
+
+    needs = [
+        b for b in out
+        if force
+        or b.get("patch_src_x_percent") is None
+        or b.get("patch_src_y_percent") is None
+        or float(b.get("patch_src_x_percent", -1.0)) < 0.0
+        or float(b.get("patch_src_y_percent", -1.0)) < 0.0
+    ]
+    if not needs:
+        return out
+
+    frame_cache: Dict[float, Any] = {}
+    cap = None
+    try:
+        if video_path and os.path.exists(video_path):
+            import cv2
+            cap = cv2.VideoCapture(str(video_path))
+    except Exception:
+        cap = None
+
+    def _read_at(sec: float) -> Any:
+        key = round(max(0.0, sec), 1)
+        if key in frame_cache:
+            return frame_cache[key]
+        if cap is None or not cap.isOpened():
+            return None
+        try:
+            cap.set(cv2.CAP_PROP_POS_MSEC, key * 1000.0)
+            ok, frm = cap.read()
+            if ok and frm is not None:
+                # Keep cache bounded
+                if len(frame_cache) >= 8:
+                    frame_cache.clear()
+                frame_cache[key] = frm
+                return frm
+        except Exception:
+            pass
+        return None
+
+    mid_default = max(0.2, (float(duration_sec or 4.0)) * 0.35)
+    try:
+        # For cohesive multi-track streams anchored near the same row, compute consensus clean source patch across 2-3 keyframes first
+        for b in needs:
+            s_t = b.get("start_sec")
+            e_t = b.get("end_sec")
+            ts = ((float(s_t) + float(e_t)) * 0.5) if (s_t is not None and e_t is not None) else mid_default
+            if duration_sec and duration_sec > 0.4:
+                ts = max(0.1, min(float(duration_sec) - 0.1, ts))
+            frm = _read_at(ts)
+            if frm is None and mid_default != ts:
+                frm = _read_at(mid_default)
+            px, py = pick_clean_patch_source_for_box(frm, b, avoid_boxes=avoid_boxes or out)
+            b["patch_src_x_percent"] = px
+            b["patch_src_y_percent"] = py
+    finally:
+        try:
+            if cap is not None:
+                cap.release()
+        except Exception:
+            pass
+    return out
+

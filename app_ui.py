@@ -1600,28 +1600,41 @@ HTML_TEMPLATE = """
                           @error="$event.target.style.display='none'"
                           class="w-full h-full object-cover pointer-events-none">
 
-                        <!-- Hộp Che Thủ Công Tương Tác Kéo & Resize 8 Tay Nắm -->
+                        <!-- Hộp Che Thủ Công + Khung Trắng cắt nền (khi Vá nền cùng khung) -->
                         <template v-if="reupSettings.subtitle_cover_mode !== 'none'">
-                          <div v-for="(mbox, mIdx) in activeManualMaskBoxes" :key="'mbox-' + mIdx"
-                            @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'move')"
-                            :style="{ left: ((mbox.x_percent ?? 0.04) * 100) + '%', width: ((mbox.width_percent ?? 0.92) * 100) + '%', top: ((mbox.y_percent ?? 0.72) * 100) + '%', height: ((mbox.height_percent ?? 0.14) * 100) + '%' }"
-                            :class="['reup-manual-mask-box absolute cursor-move select-none flex items-center justify-center group shadow',
-                              reupSettings.subtitle_cover_mode === 'frosted_white' ? 'rounded-2xl backdrop-blur-md border border-white/85 bg-white/40 shadow-[0_0_18px_rgba(255,255,255,0.45)]' : (reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md border border-rose-300/85 bg-white/10' : 'border-2 border-rose-400 bg-rose-500/25')]">
-                            <span class="text-[10px] font-bold text-white bg-black/70 px-1.5 py-0.5 rounded pointer-events-none">
-                              ✋ Che #{{ mIdx + 1 }} ({{ Math.round((mbox.width_percent ?? 0.92) * 100) }}%×{{ Math.round((mbox.height_percent ?? 0.14) * 100) }}%)
-                            </span>
-                            <button v-if="activeManualMaskBoxes.length > 1" type="button" @pointerdown.stop @click.stop="removeManualMaskBox(mIdx)"
-                              class="absolute -top-2.5 right-1 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] leading-none flex items-center justify-center cursor-pointer shadow">×</button>
-                            <!-- 8 Resize Handles -->
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'nw')" class="reup-handle-nw absolute -top-1.5 -left-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nwse-resize"></span>
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'n')" class="reup-handle-n absolute -top-1.5 left-1/2 -translate-x-1/2 w-5 h-2.5 bg-white border border-rose-500 rounded-sm cursor-ns-resize"></span>
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'ne')" class="reup-handle-ne absolute -top-1.5 -right-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nesw-resize"></span>
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'e')" class="reup-handle-e absolute top-1/2 -translate-y-1/2 -right-1.5 w-2.5 h-5 bg-white border border-rose-500 rounded-sm cursor-ew-resize"></span>
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'se')" class="reup-handle-se absolute -bottom-1.5 -right-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nwse-resize"></span>
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 's')" class="reup-handle-s absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-5 h-2.5 bg-white border border-rose-500 rounded-sm cursor-ns-resize"></span>
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'sw')" class="reup-handle-sw absolute -bottom-1.5 -left-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nesw-resize"></span>
-                            <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'w')" class="reup-handle-w absolute top-1/2 -translate-y-1/2 -left-1.5 w-2.5 h-5 bg-white border border-rose-500 rounded-sm cursor-ew-resize"></span>
-                          </div>
+                          <template v-for="(mbox, mIdx) in activeManualMaskBoxes" :key="'mbox-' + mIdx">
+                            <!-- Khung Trắng: vùng cắt ảnh sạch cùng frame đè lên Khung Đỏ -->
+                            <div v-if="reupPreviewIsPatchClone"
+                              @pointerdown.stop.prevent="startPatchSrcDrag($event, mIdx)"
+                              :style="{ left: ((mbox.patch_src_x_percent >= 0 ? mbox.patch_src_x_percent : (mbox.x_percent ?? 0.04)) * 100) + '%', width: ((mbox.width_percent ?? 0.92) * 100) + '%', top: ((mbox.patch_src_y_percent >= 0 ? mbox.patch_src_y_percent : Math.max(0.02, (mbox.y_percent ?? 0.72) - (mbox.height_percent ?? 0.14) - 0.02)) * 100) + '%', height: ((mbox.height_percent ?? 0.14) * 100) + '%' }"
+                              class="reup-patch-source-box absolute cursor-move select-none flex items-center justify-center border-2 border-dashed border-white bg-white/15 shadow-[0_0_12px_rgba(255,255,255,0.65)]"
+                              title="Kéo Khung Trắng tới vùng nền sạch để cắt đè lên sub gốc (kích thước tự khớp 1:1 Khung Đỏ)">
+                              <span class="text-[10px] font-bold text-slate-900 bg-white/95 px-1.5 py-0.5 rounded pointer-events-none shadow">
+                                ⬜ Nền cắt #{{ mIdx + 1 }}
+                              </span>
+                            </div>
+                            <!-- Khung Đỏ: vùng sub gốc cần đè -->
+                            <div
+                              @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'move')"
+                              :style="{ left: ((mbox.x_percent ?? 0.04) * 100) + '%', width: ((mbox.width_percent ?? 0.92) * 100) + '%', top: ((mbox.y_percent ?? 0.72) * 100) + '%', height: ((mbox.height_percent ?? 0.14) * 100) + '%' }"
+                              :class="['reup-manual-mask-box absolute cursor-move select-none flex items-center justify-center group shadow',
+                                reupPreviewIsPatchClone ? 'border-2 border-rose-500 bg-rose-500/20' : (reupSettings.subtitle_cover_mode === 'frosted_white' ? 'rounded-2xl backdrop-blur-md border border-white/85 bg-white/40 shadow-[0_0_18px_rgba(255,255,255,0.45)]' : (reupSettings.subtitle_cover_mode === 'feathered_blur' ? 'rounded-xl backdrop-blur-md border border-rose-300/85 bg-white/10' : 'border-2 border-rose-400 bg-rose-500/25'))]">
+                              <span class="text-[10px] font-bold text-white bg-black/70 px-1.5 py-0.5 rounded pointer-events-none">
+                                {{ reupPreviewIsPatchClone ? '🟥 Đè sub' : '✋ Che' }} #{{ mIdx + 1 }} ({{ Math.round((mbox.width_percent ?? 0.92) * 100) }}%×{{ Math.round((mbox.height_percent ?? 0.14) * 100) }}%)
+                              </span>
+                              <button v-if="activeManualMaskBoxes.length > 1" type="button" @pointerdown.stop @click.stop="removeManualMaskBox(mIdx)"
+                                class="absolute -top-2.5 right-1 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] leading-none flex items-center justify-center cursor-pointer shadow">×</button>
+                              <!-- 8 Resize Handles -->
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'nw')" class="reup-handle-nw absolute -top-1.5 -left-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nwse-resize"></span>
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'n')" class="reup-handle-n absolute -top-1.5 left-1/2 -translate-x-1/2 w-5 h-2.5 bg-white border border-rose-500 rounded-sm cursor-ns-resize"></span>
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'ne')" class="reup-handle-ne absolute -top-1.5 -right-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nesw-resize"></span>
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'e')" class="reup-handle-e absolute top-1/2 -translate-y-1/2 -right-1.5 w-2.5 h-5 bg-white border border-rose-500 rounded-sm cursor-ew-resize"></span>
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'se')" class="reup-handle-se absolute -bottom-1.5 -right-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nwse-resize"></span>
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 's')" class="reup-handle-s absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-5 h-2.5 bg-white border border-rose-500 rounded-sm cursor-ns-resize"></span>
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'sw')" class="reup-handle-sw absolute -bottom-1.5 -left-1.5 w-3 h-3 bg-white border-2 border-rose-500 rounded-sm cursor-nesw-resize"></span>
+                              <span @pointerdown.stop.prevent="startMaskBoxDrag($event, mIdx, 'w')" class="reup-handle-w absolute top-1/2 -translate-y-1/2 -left-1.5 w-2.5 h-5 bg-white border border-rose-500 rounded-sm cursor-ew-resize"></span>
+                            </div>
+                          </template>
                         </template>
                       </div>
 
@@ -1666,6 +1679,14 @@ HTML_TEMPLATE = """
                       class="w-full py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 font-semibold cursor-pointer disabled:opacity-50">
                       {{ isDetectingJobOcr ? '⏳ Đang quét AI OCR...' : '🔍 Quét AI OCR phát hiện chữ ngay' }}
                     </button>
+                  </div>
+
+                  <div v-if="reupPreviewIsPatchClone" class="p-2 rounded-lg border border-sky-500/30 bg-sky-500/5 space-y-1">
+                    <div class="flex items-center justify-between gap-1.5">
+                      <span class="font-semibold text-sky-300">✂️ Vá nền cùng khung (Video dọc):</span>
+                      <button type="button" @click="resetPatchSrcToAuto()" class="px-2 py-0.5 rounded border border-sky-400/50 bg-sky-500/15 text-sky-200 font-semibold cursor-pointer">🎯 Tự tìm Khung Trắng</button>
+                    </div>
+                    <div class="text-[10px] opacity-80">Chọn ✋ Thủ công để kéo Khung Trắng tới vùng sạch, hoặc bật 📐 Viền OCR ở trên để xem Khung Trắng → Khung Đỏ.</div>
                   </div>
 
                   <!-- Tùy chọn Vị trí Sub Việt Mới -->
@@ -2361,6 +2382,8 @@ HTML_TEMPLATE = """
               <div>
                 <label class="block opacity-70 mb-1">Chế độ che sub cũ (dùng chung Thủ công &amp; OCR)</label>
                 <select v-model="reupSettings.subtitle_cover_mode" class="w-full glass-input rounded-lg px-2 py-1.5">
+                  <option value="auto_by_aspect">✨ Tự động theo khung (Dọc: Vá nền cùng khung / Ngang: Mờ sương)</option>
+                  <option value="patch_clone">✂️ Luôn vá nền cùng khung (Cắt vùng sạch đè sub gốc)</option>
                   <option value="frosted_white">☁️ Mờ trắng sương (Nền mờ trắng tan viền)</option>
                   <option value="feathered_blur">🌫️ Mờ mềm giữ màu gốc (Feathered Blur)</option>
                   <option value="blur_band">Làm mờ hộp (Blur Band cũ)</option>
@@ -2372,15 +2395,15 @@ HTML_TEMPLATE = """
                 <label class="block opacity-70 mb-1">Vị trí che Y (0-0.9)</label>
                 <input v-model.number="reupSettings.mask_y_percent" type="number" step="0.02" min="0" max="0.9" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
-              <div v-if="['frosted_white', 'feathered_blur'].includes(reupSettings.subtitle_cover_mode)">
+              <div v-if="['auto_by_aspect', 'frosted_white', 'feathered_blur'].includes(reupSettings.subtitle_cover_mode)">
                 <label class="block opacity-70 mb-1">Độ mờ khung che (4-35)</label>
                 <input v-model.number="reupSettings.mask_blur_strength" type="number" step="1" min="4" max="35" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
-              <div v-if="['frosted_white', 'feathered_blur'].includes(reupSettings.subtitle_cover_mode)">
+              <div v-if="['auto_by_aspect', 'patch_clone', 'frosted_white', 'feathered_blur'].includes(reupSettings.subtitle_cover_mode)">
                 <label class="block opacity-70 mb-1">Độ tan viền mềm (px)</label>
                 <input v-model.number="reupSettings.mask_feather_px" type="number" step="2" min="6" max="96" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
-              <div v-if="reupSettings.subtitle_cover_mode === 'frosted_white'">
+              <div v-if="['auto_by_aspect', 'frosted_white'].includes(reupSettings.subtitle_cover_mode)">
                 <label class="block opacity-70 mb-1">Độ trắng sương (0.10 - 0.70)</label>
                 <input v-model.number="reupSettings.mask_frost_opacity" type="number" step="0.02" min="0.10" max="0.70" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
@@ -9939,7 +9962,10 @@ HTML_TEMPLATE = """
             ocr_tracking_mode: 'static_sub_only',
             mask_ignore_watermarks: true,
             auto_detect_sub_box: true,
-            subtitle_cover_mode: 'frosted_white',
+            subtitle_cover_mode: 'auto_by_aspect',
+            patch_src_mode: 'auto',
+            patch_src_x_percent: -1,
+            patch_src_y_percent: -1,
             mask_blur_strength: 18,
             mask_feather_px: 16,
             mask_frost_opacity: 0.22,
@@ -10494,20 +10520,24 @@ HTML_TEMPLATE = """
           const subPos = encodeURIComponent(job.subtitle_position_mode || rs.subtitle_position_mode || 'auto_by_aspect');
           const fSz = Number(job.subtitle_font_size || rs.subtitle_font_size || 44);
           const subY = Number(job.subtitle_y_percent ?? rs.subtitle_y_percent ?? 0.76);
-          const coverMode = encodeURIComponent(rs.subtitle_cover_mode || 'frosted_white');
+          const coverMode = encodeURIComponent(job.settings_snapshot?.subtitle_cover_mode || rs.subtitle_cover_mode || 'auto_by_aspect');
           const frostOp = Number(rs.mask_frost_opacity ?? 0.22);
           const blurStr = Number(rs.mask_blur_strength ?? 18);
           const featherPx = Number(rs.mask_feather_px ?? 16);
           const frameMode = encodeURIComponent(this.reup?.frameMode || job.settings_snapshot?.frame_mode || rs.frame_mode || 'blur_bg');
           const maskMode = encodeURIComponent(job.mask_mode || rs.mask_mode || 'auto_ocr');
           const subEn = (rs.subtitles_enabled === false) ? '0' : '1';
+          const patchMode = encodeURIComponent(job.settings_snapshot?.patch_src_mode || rs.patch_src_mode || 'auto');
+          const pxQ = Number(job.patch_src_x_percent ?? job.settings_snapshot?.patch_src_x_percent ?? rs.patch_src_x_percent ?? -1);
+          const pyQ = Number(job.patch_src_y_percent ?? job.settings_snapshot?.patch_src_y_percent ?? rs.patch_src_y_percent ?? -1);
+          const qsPatch = (pxQ >= 0 && pyQ >= 0) ? ('&patch_mode=' + patchMode + '&patch_src_x=' + pxQ + '&patch_src_y=' + pyQ) : ('&patch_mode=' + patchMode);
           return '/api/reup/jobs/' + encodeURIComponent(job.job_id) +
             '/preview_frame?t=' + this.reupPreviewBust + qsSample +
             '&wysiwyg=1&mode=' + vMode + '&boxes=' + boxes +
             '&sub_pos=' + subPos + '&font_size=' + fSz + '&sub_y=' + subY +
             '&cover_mode=' + coverMode + '&frost_op=' + frostOp + '&blur_str=' + blurStr +
             '&feather_px=' + featherPx + '&frame_mode=' + frameMode +
-            '&mask_mode=' + maskMode + '&sub_enabled=' + subEn;
+            '&mask_mode=' + maskMode + '&sub_enabled=' + subEn + qsPatch;
         },
         reupPreviewOverlayBoxes() {
           const job = this.selectedReupJob;
@@ -10890,8 +10920,20 @@ HTML_TEMPLATE = """
             y_percent: Number(this.reupSettings?.mask_y_percent ?? 0.72),
             width_percent: Number(this.reupSettings?.mask_width_percent ?? 0.92),
             height_percent: Number(this.reupSettings?.mask_height_percent ?? 0.14),
+            patch_src_x_percent: Number(this.reupSettings?.patch_src_x_percent ?? -1),
+            patch_src_y_percent: Number(this.reupSettings?.patch_src_y_percent ?? -1),
             region: 'manual_1'
           }];
+        },
+        reupPreviewIsPatchClone() {
+          const job = this.selectedReupJob || {};
+          const cm = String(job.settings_snapshot?.subtitle_cover_mode || this.reupSettings?.subtitle_cover_mode || 'auto_by_aspect').toLowerCase();
+          if (cm === 'patch_clone') return true;
+          if (cm !== 'auto_by_aspect') return false;
+          const sw = Number(job.source_width || 0);
+          const sh = Number(job.source_height || 0);
+          if (sw > 0 && sh > 0) return sh > sw;
+          return true;
         },
         reupPreviewSubStyle() {
           const job = this.selectedReupJob || {};
@@ -15269,6 +15311,12 @@ HTML_TEMPLATE = """
               width_percent: Number(w.toFixed(4)),
               height_percent: Number(h.toFixed(4))
             };
+            if (nextBox.patch_src_x_percent >= 0) {
+              nextBox.patch_src_x_percent = Number(Math.max(0, Math.min(1 - w, Number(nextBox.patch_src_x_percent))).toFixed(4));
+            }
+            if (nextBox.patch_src_y_percent >= 0) {
+              nextBox.patch_src_y_percent = Number(Math.max(0, Math.min(1 - h, Number(nextBox.patch_src_y_percent))).toFixed(4));
+            }
             this.selectedReupJob.manual_mask_boxes[boxIdx] = nextBox;
             this._syncManualBoxToReupSettings(nextBox);
           };
@@ -15280,6 +15328,63 @@ HTML_TEMPLATE = """
           };
           window.addEventListener('pointermove', onMove);
           window.addEventListener('pointerup', onUp);
+        },
+        startPatchSrcDrag(ev, boxIdx) {
+          if (!this.selectedReupJob || !this.$refs.reupPreviewStage) return;
+          if (!Array.isArray(this.selectedReupJob.manual_mask_boxes) || !this.selectedReupJob.manual_mask_boxes.length) {
+            this.selectedReupJob.manual_mask_boxes = this.activeManualMaskBoxes.map(b => ({ ...b }));
+          }
+          const stageRect = this.$refs.reupPreviewStage.getBoundingClientRect();
+          const fg = this.reupPreviewFgRect;
+          const fgW = Math.max(40, stageRect.width * fg.w / 100);
+          const fgH = Math.max(40, stageRect.height * fg.h / 100);
+          const box0 = { ...this.selectedReupJob.manual_mask_boxes[boxIdx] };
+          const bw = Number(box0.width_percent ?? 0.92);
+          const bh = Number(box0.height_percent ?? 0.14);
+          const startPx = (box0.patch_src_x_percent >= 0) ? Number(box0.patch_src_x_percent) : Number(box0.x_percent ?? 0.04);
+          const startPy = (box0.patch_src_y_percent >= 0) ? Number(box0.patch_src_y_percent) : Math.max(0.02, Number(box0.y_percent ?? 0.72) - bh - 0.02);
+          this.isMaskDragging = true;
+          this.reupMaskDirty = true;
+
+          const onMove = (mv) => {
+            const dx = (mv.clientX - ev.clientX) / fgW;
+            const dy = (mv.clientY - ev.clientY) / fgH;
+            const nx = Number(Math.max(0, Math.min(1 - bw, startPx + dx)).toFixed(4));
+            const ny = Number(Math.max(0, Math.min(1 - bh, startPy + dy)).toFixed(4));
+            const nextBox = { ...box0, patch_src_x_percent: nx, patch_src_y_percent: ny };
+            this.selectedReupJob.manual_mask_boxes[boxIdx] = nextBox;
+            this.selectedReupJob.patch_src_x_percent = nx;
+            this.selectedReupJob.patch_src_y_percent = ny;
+            this.reupSettings.patch_src_mode = 'manual';
+            this.reupSettings.patch_src_x_percent = nx;
+            this.reupSettings.patch_src_y_percent = ny;
+          };
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            this.isMaskDragging = false;
+            this.saveReupJobMaskConfig({ syncToSettings: Boolean(this.reupSettings.auto_sync_manual_mask_to_settings !== false) });
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        },
+        async resetPatchSrcToAuto() {
+          if (!this.selectedReupJob) return;
+          this.reupSettings.patch_src_mode = 'auto';
+          this.reupSettings.patch_src_x_percent = -1;
+          this.reupSettings.patch_src_y_percent = -1;
+          this.selectedReupJob.patch_src_x_percent = -1;
+          this.selectedReupJob.patch_src_y_percent = -1;
+          if (Array.isArray(this.selectedReupJob.manual_mask_boxes)) {
+            this.selectedReupJob.manual_mask_boxes = this.selectedReupJob.manual_mask_boxes.map(b => {
+              const cp = { ...b };
+              delete cp.patch_src_x_percent;
+              delete cp.patch_src_y_percent;
+              return cp;
+            });
+          }
+          await this.saveReupJobMaskConfig({ syncToSettings: false });
+          this.notify('🎯 Đã đặt lại Khung Trắng về chế độ AI tự tìm vùng nền sạch nhất!', 'success');
         },
         startSubBarDrag(ev) {
           if (!this.selectedReupJob || !this.$refs.reupPreviewStage) return;
@@ -15314,9 +15419,13 @@ HTML_TEMPLATE = """
               body: JSON.stringify({
                 mask_mode: this.selectedReupJob.mask_mode || this.reupSettings.mask_mode || 'auto_ocr',
                 manual_mask_boxes: this.selectedReupJob.manual_mask_boxes || [],
-                subtitle_position_mode: this.selectedReupJob.subtitle_position_mode || this.reupSettings.subtitle_position_mode || 'at_old_sub',
+                subtitle_cover_mode: this.selectedReupJob.settings_snapshot?.subtitle_cover_mode || this.reupSettings.subtitle_cover_mode || 'auto_by_aspect',
+                patch_src_mode: this.reupSettings.patch_src_mode || 'auto',
+                patch_src_x_percent: this.selectedReupJob.patch_src_x_percent ?? this.reupSettings.patch_src_x_percent ?? -1,
+                patch_src_y_percent: this.selectedReupJob.patch_src_y_percent ?? this.reupSettings.patch_src_y_percent ?? -1,
+                subtitle_position_mode: this.selectedReupJob.subtitle_position_mode || this.reupSettings.subtitle_position_mode || 'auto_by_aspect',
                 subtitle_y_percent: this.selectedReupJob.subtitle_y_percent ?? this.reupSettings.subtitle_y_percent ?? 0.76,
-                subtitle_font_size: this.selectedReupJob.subtitle_font_size ?? this.reupSettings.subtitle_font_size ?? 58,
+                subtitle_font_size: this.selectedReupJob.subtitle_font_size ?? this.reupSettings.subtitle_font_size ?? 44,
                 sync_to_settings: syncToSettings
               })
             });
@@ -15324,6 +15433,7 @@ HTML_TEMPLATE = """
             if (data.success && data.job) {
               this.reupMaskDirty = false;
               this.selectedReupJob.settings_snapshot = data.job.settings_snapshot;
+              this.reupPreviewBust = Date.now();
             }
           } catch (e) {}
         },
@@ -20549,6 +20659,10 @@ def api_reup_job_mask_config(job_id: str):
         mask_mode=body.get("mask_mode"),
         manual_mask_boxes=body.get("manual_mask_boxes"),
         mask_boxes=body.get("mask_boxes"),
+        subtitle_cover_mode=body.get("subtitle_cover_mode"),
+        patch_src_mode=body.get("patch_src_mode"),
+        patch_src_x_percent=body.get("patch_src_x_percent"),
+        patch_src_y_percent=body.get("patch_src_y_percent"),
         subtitle_position_mode=body.get("subtitle_position_mode"),
         subtitle_y_percent=body.get("subtitle_y_percent"),
         subtitle_font_size=body.get("subtitle_font_size"),
@@ -21577,6 +21691,9 @@ def api_reup_job_preview_frame(job_id: str):
             "mask_y": ("mask_y_percent", float),
             "mask_w": ("mask_width_percent", float),
             "mask_h": ("mask_height_percent", float),
+            "patch_mode": ("patch_src_mode", str),
+            "patch_src_x": ("patch_src_x_percent", float),
+            "patch_src_y": ("patch_src_y_percent", float),
         }
         for qk, (ck, caster) in arg_map.items():
             qv = request.args.get(qk)

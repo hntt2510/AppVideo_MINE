@@ -49,7 +49,10 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "mask_ignore_watermarks": True,
     "auto_detect_sub_box": True,
     "qa_verify_ocr_before_render": True,
-    "subtitle_cover_mode": "frosted_white",  # frosted_white | feathered_blur | blur_band | solid_box | none
+    "subtitle_cover_mode": "auto_by_aspect",  # auto_by_aspect (Dọc: patch_clone / Ngang: frosted_white) | patch_clone | frosted_white | feathered_blur | blur_band | solid_box | none
+    "patch_src_mode": "auto",  # auto | manual
+    "patch_src_x_percent": -1.0,  # < 0 = auto clean neighbor search; [0.0..0.96] = manual Khung Trắng X
+    "patch_src_y_percent": -1.0,  # < 0 = auto clean neighbor search; [0.0..0.96] = manual Khung Trắng Y
     "mask_blur_strength": 18,
     "mask_feather_px": 16,
     "mask_frost_opacity": 0.22,
@@ -158,8 +161,16 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     merged["mask_frost_opacity"] = max(0.10, min(float(merged.get("mask_frost_opacity") or 0.22), 0.70))
     merged["mask_blur_strength"] = max(4, min(int(merged.get("mask_blur_strength") or 18), 35))
     merged["mask_feather_px"] = max(6, min(int(merged.get("mask_feather_px") or 16), 96))
-    if merged.get("subtitle_cover_mode") not in ("frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
-        merged["subtitle_cover_mode"] = "frosted_white"
+    if merged.get("subtitle_cover_mode") not in ("auto_by_aspect", "patch_clone", "frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
+        merged["subtitle_cover_mode"] = "auto_by_aspect"
+    if merged.get("patch_src_mode") not in ("auto", "manual"):
+        merged["patch_src_mode"] = "auto"
+    for _pk in ("patch_src_x_percent", "patch_src_y_percent"):
+        try:
+            _pv = float(merged.get(_pk) if merged.get(_pk) is not None else -1.0)
+            merged[_pk] = round(max(0.0, min(_pv, 0.96)), 4) if _pv >= 0.0 else -1.0
+        except (TypeError, ValueError):
+            merged[_pk] = -1.0
     merged["subtitle_y_percent"] = max(0.05, min(float(merged["subtitle_y_percent"]), 0.95))
     merged["subtitle_font_size"] = max(24, min(int(merged["subtitle_font_size"]), 120))
     if merged.get("subtitle_display_mode") not in ("progressive_1line", "karaoke_1line", "static_1line", "kinetic_2line"):
@@ -195,13 +206,22 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             by = max(0.0, min(float(box.get("y_percent", 0.72)), 0.92))
             bw = max(0.06, min(float(box.get("width_percent", 0.92)), 1.0 - bx))
             bh = max(0.04, min(float(box.get("height_percent", 0.14)), 1.0 - by))
-            clean_boxes.append({
+            box_item = {
                 "x_percent": round(bx, 3),
                 "y_percent": round(by, 3),
                 "width_percent": round(bw, 3),
                 "height_percent": round(bh, 3),
                 "region": str(box.get("region") or "manual")[:24],
-            })
+            }
+            for _pk, _limit in (("patch_src_x_percent", 1.0 - bw), ("patch_src_y_percent", 1.0 - bh)):
+                if box.get(_pk) is not None:
+                    try:
+                        _pv = float(box.get(_pk))
+                        if _pv >= 0.0:
+                            box_item[_pk] = round(max(0.0, min(_pv, max(0.0, _limit))), 4)
+                    except (TypeError, ValueError):
+                        pass
+            clean_boxes.append(box_item)
         except (TypeError, ValueError):
             continue
     merged["manual_mask_boxes"] = clean_boxes

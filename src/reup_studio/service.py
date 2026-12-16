@@ -456,14 +456,26 @@ def _normalize_mask_boxes_payload(raw_boxes: Any) -> list[Dict[str, Any]]:
             y = max(0.0, min(0.94, float(b.get("y_percent") if b.get("y_percent") is not None else 0.72)))
             w = max(0.06, min(1.0 - x, float(b.get("width_percent") if b.get("width_percent") is not None else 0.92)))
             h = max(0.04, min(1.0 - y, float(b.get("height_percent") if b.get("height_percent") is not None else 0.14)))
-            clean.append({
+            item_clean = {
                 "x_percent": round(x, 4),
                 "y_percent": round(y, 4),
                 "width_percent": round(w, 4),
                 "height_percent": round(h, 4),
                 "region": str(b.get("region") or f"manual_{idx}"),
                 "sample_text": str(b.get("sample_text") or ""),
-            })
+            }
+            for pk, lim in (("patch_src_x_percent", 1.0 - w), ("patch_src_y_percent", 1.0 - h)):
+                if b.get(pk) is not None:
+                    try:
+                        pv = float(b.get(pk))
+                        if pv >= 0.0:
+                            item_clean[pk] = round(max(0.0, min(pv, max(0.0, lim))), 4)
+                    except (TypeError, ValueError):
+                        pass
+            for tk in ("start_sec", "end_sec", "line_count", "confidence"):
+                if b.get(tk) is not None:
+                    item_clean[tk] = b.get(tk)
+            clean.append(item_clean)
         except (TypeError, ValueError):
             continue
     return clean
@@ -475,6 +487,10 @@ def update_mask_config(
     mask_mode: Optional[str] = None,
     manual_mask_boxes: Optional[list[Dict[str, Any]]] = None,
     mask_boxes: Optional[list[Dict[str, Any]]] = None,
+    subtitle_cover_mode: Optional[str] = None,
+    patch_src_mode: Optional[str] = None,
+    patch_src_x_percent: Optional[float] = None,
+    patch_src_y_percent: Optional[float] = None,
     subtitle_position_mode: Optional[str] = None,
     subtitle_y_percent: Optional[float] = None,
     subtitle_font_size: Optional[int] = None,
@@ -501,15 +517,57 @@ def update_mask_config(
     if manual_mask_boxes is not None:
         clean_manual = _normalize_mask_boxes_payload(manual_mask_boxes)
         updates["manual_mask_boxes"] = clean_manual
+        snap["manual_mask_boxes"] = clean_manual
+        settings_patch["manual_mask_boxes"] = clean_manual
         if clean_manual:
             primary = clean_manual[-1]
             for k in ("x_percent", "y_percent", "width_percent", "height_percent"):
                 sk = f"mask_{k}"
                 snap[sk] = primary[k]
                 settings_patch[sk] = primary[k]
+            if primary.get("patch_src_x_percent") is not None and primary.get("patch_src_y_percent") is not None:
+                snap["patch_src_x_percent"] = primary["patch_src_x_percent"]
+                snap["patch_src_y_percent"] = primary["patch_src_y_percent"]
+                settings_patch["patch_src_x_percent"] = primary["patch_src_x_percent"]
+                settings_patch["patch_src_y_percent"] = primary["patch_src_y_percent"]
 
     if mask_boxes is not None:
-        updates["mask_boxes"] = _normalize_mask_boxes_payload(mask_boxes)
+        clean_mb = _normalize_mask_boxes_payload(mask_boxes)
+        updates["mask_boxes"] = clean_mb
+        # Mirror manual Khung Trắng coordinate onto matching dynamic_mask_tracks if active
+        if clean_mb and job.get("dynamic_mask_tracks"):
+            px0 = clean_mb[0].get("patch_src_x_percent")
+            py0 = clean_mb[0].get("patch_src_y_percent")
+            if px0 is not None and py0 is not None and float(px0) >= 0.0 and float(py0) >= 0.0:
+                updates["dynamic_mask_tracks"] = [
+                    {**t, "patch_src_x_percent": float(px0), "patch_src_y_percent": float(py0)}
+                    if isinstance(t, dict) and str(t.get("region") or "") != "split_outro" else t
+                    for t in (job.get("dynamic_mask_tracks") or [])
+                ]
+
+    if subtitle_cover_mode is not None:
+        cm = str(subtitle_cover_mode).strip().lower()
+        if cm in ("auto_by_aspect", "patch_clone", "frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
+            updates["subtitle_cover_mode"] = cm
+            snap["subtitle_cover_mode"] = cm
+            settings_patch["subtitle_cover_mode"] = cm
+
+    if patch_src_mode is not None:
+        psm = "manual" if str(patch_src_mode).strip().lower() == "manual" else "auto"
+        snap["patch_src_mode"] = psm
+        settings_patch["patch_src_mode"] = psm
+
+    for pk in ("patch_src_x_percent", "patch_src_y_percent"):
+        pval = patch_src_x_percent if pk == "patch_src_x_percent" else patch_src_y_percent
+        if pval is not None:
+            try:
+                pf = float(pval)
+                norm_pv = round(max(0.0, min(pf, 0.96)), 4) if pf >= 0.0 else -1.0
+                snap[pk] = norm_pv
+                settings_patch[pk] = norm_pv
+                updates[pk] = norm_pv
+            except (TypeError, ValueError):
+                pass
 
     if subtitle_position_mode is not None:
         raw_spm = str(subtitle_position_mode).strip().lower()
@@ -624,6 +682,48 @@ def detect_job_ocr(
         upd_payload,
         work_root=work_root,
     )
+
+
+def _maybe_attach_patch_sources(
+    source_video: str,
+    cfg: Dict[str, Any],
+    src_w: int,
+    src_h: int,
+    dur_sec: float,
+    boxes: List[Dict[str, Any]],
+    *,
+    avoid_boxes: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Populate clean same-frame patch coordinates when effective cover mode resolves to `patch_clone`."""
+    if not boxes:
+        return boxes
+    try:
+        import reup_pipeline
+        eff_cover = reup_pipeline._resolve_subtitle_cover_mode(
+            str(cfg.get("subtitle_cover_mode") or "auto_by_aspect"),
+            src_w=int(src_w or 0),
+            src_h=int(src_h or 0),
+        )
+        if eff_cover != "patch_clone":
+            return boxes
+        if str(cfg.get("patch_src_mode") or "auto").strip().lower() == "manual":
+            px = cfg.get("patch_src_x_percent")
+            py = cfg.get("patch_src_y_percent")
+            if px is not None and py is not None and float(px) >= 0.0 and float(py) >= 0.0:
+                return [
+                    {**b, "patch_src_x_percent": float(px), "patch_src_y_percent": float(py)}
+                    if isinstance(b, dict) and str(b.get("region") or "") != "split_outro" else b
+                    for b in boxes
+                ]
+        from .subtitle_detector import attach_clean_patch_sources
+        return attach_clean_patch_sources(
+            source_video,
+            boxes,
+            duration_sec=float(dur_sec or 0.0),
+            avoid_boxes=avoid_boxes or boxes,
+        )
+    except Exception:
+        return boxes
 
 
 def _sync_preview_with_ocr_sample(work_dir: str, ocr_samples: List[Dict[str, Any]], fallback_preview: str = "") -> str:
@@ -834,15 +934,27 @@ def run_prepare_stage(
                             f"🎯 [OCR Sớm] {detected_band.get('source')}: {tracks_cnt} đoạn sub động ({boxes_cnt} vùng tổng) • Y={int(cfg['mask_y_percent']*100)}% • {len(ocr_samples)} ảnh mẫu • bỏ qua {detected_band.get('ignored_watermarks_count', 0)} logo góc",
                             work_root=work_root,
                         )
+                        ocr_updates["mask_boxes"] = _maybe_attach_patch_sources(
+                            source_video, cfg,
+                            int(cur_job.get("source_width") or 0), int(cur_job.get("source_height") or 0),
+                            dur_sec, list(detected_band.get("mask_boxes") or []),
+                        )
+                        ocr_updates["dynamic_mask_tracks"] = _maybe_attach_patch_sources(
+                            source_video, cfg,
+                            int(cur_job.get("source_width") or 0), int(cur_job.get("source_height") or 0),
+                            dur_sec, list(detected_band.get("dynamic_mask_tracks") or []),
+                            avoid_boxes=ocr_updates["mask_boxes"],
+                        )
+                        ocr_updates["settings_snapshot"] = cfg
                     else:
                         job_store.append_log(
                             job_id,
                             f"ℹ️ [OCR Sớm] Không thấy sub Trung cố định ({detected_band.get('source', 'none')}) — giữ khung sạch.",
                             work_root=work_root,
                         )
-                    ocr_updates["mask_boxes"] = list(detected_band.get("mask_boxes") or [])
-                    ocr_updates["dynamic_mask_tracks"] = list(detected_band.get("dynamic_mask_tracks") or [])
-                    ocr_updates["settings_snapshot"] = cfg
+                        ocr_updates["mask_boxes"] = list(detected_band.get("mask_boxes") or [])
+                        ocr_updates["dynamic_mask_tracks"] = list(detected_band.get("dynamic_mask_tracks") or [])
+                        ocr_updates["settings_snapshot"] = cfg
                 cur_job = job_store.update_job(job_id, ocr_updates, work_root=work_root) or cur_job
 
             # Re-read live job state so tagging `Check OCR` while downloading still pauses cleanly!
@@ -1018,8 +1130,17 @@ def run_prepare_stage(
                 )
                 if refined_band and refined_band.get("dynamic_mask_tracks"):
                     detected_band_out = refined_band
-                    mask_boxes_out = list(refined_band.get("mask_boxes") or mask_boxes_out)
-                    dyn_tracks_out = list(refined_band.get("dynamic_mask_tracks") or [])
+                    mask_boxes_out = _maybe_attach_patch_sources(
+                        source_video, cfg,
+                        int(cur_job.get("source_width") or 0), int(cur_job.get("source_height") or 0),
+                        dur_sec, list(refined_band.get("mask_boxes") or mask_boxes_out),
+                    )
+                    dyn_tracks_out = _maybe_attach_patch_sources(
+                        source_video, cfg,
+                        int(cur_job.get("source_width") or 0), int(cur_job.get("source_height") or 0),
+                        dur_sec, list(refined_band.get("dynamic_mask_tracks") or []),
+                        avoid_boxes=mask_boxes_out,
+                    )
                     if refined_band.get("ocr_sample_frames"):
                         ocr_samples_existing = list(refined_band["ocr_sample_frames"])
                     if refined_band.get("mask_y_percent") is not None:
@@ -1535,6 +1656,9 @@ def run_render_stage(
             except Exception as qa_exc:
                 job_store.append_log(job_id, f"⚠️ [AI QA] Bỏ qua bước kiểm tra phụ ({qa_exc})", work_root=work_root)
 
+        render_boxes = _maybe_attach_patch_sources(
+            source_video, cfg, src_w, src_h, dur_sec, render_boxes, avoid_boxes=layout_boxes or render_boxes
+        )
         _, scaled_render_boxes, _, _ = reup_pipeline.scale_timeline_for_video_speed([], render_boxes, video_speed=eff_speed)
         scaled_dyn_tracks = [b for b in scaled_render_boxes if "start_sec" in b and "end_sec" in b]
         ass_path = os.path.join(work_dir, "reup_subs.ass")
@@ -1610,7 +1734,7 @@ def run_render_stage(
             anti_reup_brightness=float(cfg.get("anti_reup_brightness", 0.02)),
             anti_reup_contrast=float(cfg.get("anti_reup_contrast", 1.04)),
             anti_reup_saturation=float(cfg.get("anti_reup_saturation", 1.07)),
-            subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
+            subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "auto_by_aspect")),
             mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
             mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
             mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
@@ -1618,6 +1742,8 @@ def run_render_stage(
             mask_feather_px=int(cfg.get("mask_feather_px", 16)),
             mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.22)),
             mask_boxes=scaled_render_boxes,
+            patch_src_x_percent=float(cfg.get("patch_src_x_percent")) if str(cfg.get("patch_src_mode") or "auto") == "manual" and float(cfg.get("patch_src_x_percent") or -1.0) >= 0.0 else None,
+            patch_src_y_percent=float(cfg.get("patch_src_y_percent")) if str(cfg.get("patch_src_mode") or "auto") == "manual" and float(cfg.get("patch_src_y_percent") or -1.0) >= 0.0 else None,
             zoom_percent=int(cfg.get("zoom_percent", 102)),
             meme_inserts=meme_inserts,
             logo_path=_eff_logo,
@@ -2612,8 +2738,14 @@ def render_job_wysiwyg_preview(
 
     prof_slug = str(job.get("profile_slug") or "").strip()
     cfg = reup_settings.load_profile_reup_settings(prof_slug)
+    snap_j = job.get("settings_snapshot")
+    if isinstance(snap_j, dict):
+        for k, v in snap_j.items():
+            if v is not None:
+                cfg[k] = v
     for k in (
         "frame_mode", "mask_mode", "mask_old_sub", "subtitle_cover_mode",
+        "patch_src_mode", "patch_src_x_percent", "patch_src_y_percent", "manual_mask_boxes",
         "mask_blur_strength", "mask_feather_px", "mask_frost_opacity", "mask_bg_opacity",
         "mask_x_percent", "mask_y_percent", "mask_width_percent", "mask_height_percent",
         "subtitles_enabled", "subtitle_position_mode", "subtitle_y_percent",
@@ -2718,7 +2850,8 @@ def render_job_wysiwyg_preview(
 
     active_boxes: List[Dict[str, Any]] = []
     mask_mode = str(cfg.get("mask_mode") or "auto_ocr").strip().lower()
-    cover_mode = str(cfg.get("subtitle_cover_mode") or "frosted_white").strip().lower()
+    raw_cover_mode = str(cfg.get("subtitle_cover_mode") or "auto_by_aspect").strip().lower()
+    cover_mode = reup_pipeline._resolve_subtitle_cover_mode(raw_cover_mode, src_w=fg_img.width, src_h=fg_img.height)
     if bool(cfg.get("mask_old_sub", True)) and mask_mode != "none" and cover_mode != "none":
         if mask_mode == "manual":
             mboxes = [b for b in (job.get("mask_boxes") or cfg.get("manual_mask_boxes") or []) if isinstance(b, dict)]
@@ -2759,11 +2892,46 @@ def render_job_wysiwyg_preview(
     solid_op = max(0.25, min(1.0, float(cfg.get("mask_bg_opacity") if cfg.get("mask_bg_opacity") is not None else 0.85)))
 
     computed_rects: List[Tuple[int, int, int, int, Dict[str, Any]]] = []
+    patch_rects: List[Tuple[int, int, int, int, int, int, Dict[str, Any]]] = []
+    canvas_clean = canvas.copy() if (cover_mode == "patch_clone" and mode != "raw") else canvas
+    fg_arr_rgb = None
+    if cover_mode == "patch_clone" and active_boxes:
+        try:
+            import numpy as _np
+            fg_arr_rgb = _np.asarray(fg_img)
+        except Exception:
+            fg_arr_rgb = None
+
+    manual_px = cfg.get("patch_src_x_percent")
+    manual_py = cfg.get("patch_src_y_percent")
+    has_manual_patch = (
+        manual_px is not None
+        and manual_py is not None
+        and float(manual_px) >= 0.0
+        and float(manual_py) >= 0.0
+        and (
+            str(cfg.get("patch_src_mode") or "auto").strip().lower() == "manual"
+            or (isinstance(override_cfg, dict) and "patch_src_x_percent" in override_cfg)
+        )
+    )
+
     for bx_item in active_boxes:
         bx_pct = float(bx_item.get("x_percent") if bx_item.get("x_percent") is not None else cfg.get("mask_x_percent") or 0.04)
         by_pct = float(bx_item.get("y_percent") if bx_item.get("y_percent") is not None else cfg.get("mask_y_percent") or 0.76)
         bw_pct = float(bx_item.get("width_percent") if bx_item.get("width_percent") is not None else cfg.get("mask_width_percent") or 0.92)
         bh_pct = float(bx_item.get("height_percent") if bx_item.get("height_percent") is not None else cfg.get("mask_height_percent") or 0.08)
+
+        px_item = bx_item.get("patch_src_x_percent")
+        py_item = bx_item.get("patch_src_y_percent")
+        if has_manual_patch:
+            eff_px, eff_py = float(manual_px), float(manual_py)
+        elif px_item is not None and py_item is not None and float(px_item) >= 0.0 and float(py_item) >= 0.0:
+            eff_px, eff_py = float(px_item), float(py_item)
+        elif cover_mode == "patch_clone" and str(bx_item.get("region") or "") != "split_outro":
+            from .subtitle_detector import pick_clean_patch_source_for_box
+            eff_px, eff_py = pick_clean_patch_source_for_box(fg_arr_rgb, bx_item, avoid_boxes=active_boxes)
+        else:
+            eff_px, eff_py = None, None
 
         if mode == "raw":
             rx1 = max(0, int(round(fg_x0 + fg_w * bx_pct)))
@@ -2771,6 +2939,13 @@ def render_job_wysiwyg_preview(
             rw_b = max(16, min(out_w - rx1, int(round(fg_w * bw_pct))))
             rh_b = max(12, min(out_h - ry1, int(round(fg_h * bh_pct))))
             computed_rects.append((rx1, ry1, rw_b, rh_b, bx_item))
+            if cover_mode == "patch_clone" and str(bx_item.get("region") or "") != "split_outro":
+                sx1, sy1 = reup_pipeline._compute_patch_source_rect(
+                    fg_img.width, fg_img.height, out_w, out_h, frame_mode, 1.0,
+                    rx1, ry1, rw_b, rh_b,
+                    patch_src_x_percent=eff_px, patch_src_y_percent=eff_py, mirror_video=False,
+                )
+                patch_rects.append((rx1, ry1, rw_b, rh_b, sx1, sy1, bx_item))
         else:
             rx1, ry1, rw_b, rh_b = reup_pipeline._compute_subtitle_mask_rect(
                 fg_img.width, fg_img.height, out_w, out_h, frame_mode,
@@ -2784,18 +2959,30 @@ def render_job_wysiwyg_preview(
             rh_b = max(4, min(out_h - ry1, rh_b & ~1))
             computed_rects.append((rx1, ry1, rw_b, rh_b, bx_item))
 
-            patch = canvas.crop((rx1, ry1, rx1 + rw_b, ry1 + rh_b))
-            if cover_mode == "solid_box":
-                solid = Image.new("RGB", (rw_b, rh_b), (242, 245, 248))
-                covered = Image.blend(patch, solid, solid_op)
+            if cover_mode == "patch_clone" and str(bx_item.get("region") or "") != "split_outro":
+                sx1, sy1 = reup_pipeline._compute_patch_source_rect(
+                    fg_img.width, fg_img.height, out_w, out_h, frame_mode, crop_ratio,
+                    rx1, ry1, rw_b, rh_b,
+                    patch_src_x_percent=eff_px, patch_src_y_percent=eff_py, mirror_video=mirror_video,
+                )
+                covered = canvas_clean.crop((sx1, sy1, sx1 + rw_b, sy1 + rh_b))
+                eff_feather = max(6, min(feather_px, 16))
+                alpha = reup_pipeline._build_feathered_alpha_mask_image(rw_b, rh_b, eff_feather)
+                canvas.paste(covered, (rx1, ry1), alpha)
+                patch_rects.append((rx1, ry1, rw_b, rh_b, sx1, sy1, bx_item))
             else:
-                rad = max(4.0, min(26.0, float(blur_str) * 0.72))
-                covered = patch.filter(ImageFilter.GaussianBlur(radius=rad))
-                if cover_mode == "frosted_white":
-                    white_tint = Image.new("RGB", (rw_b, rh_b), (255, 255, 255))
-                    covered = Image.blend(covered, white_tint, frost_op)
-            alpha = reup_pipeline._build_feathered_alpha_mask_image(rw_b, rh_b, feather_px)
-            canvas.paste(covered, (rx1, ry1), alpha)
+                patch = canvas.crop((rx1, ry1, rx1 + rw_b, ry1 + rh_b))
+                if cover_mode == "solid_box":
+                    solid = Image.new("RGB", (rw_b, rh_b), (242, 245, 248))
+                    covered = Image.blend(patch, solid, solid_op)
+                else:
+                    rad = max(4.0, min(26.0, float(blur_str) * 0.72))
+                    covered = patch.filter(ImageFilter.GaussianBlur(radius=rad))
+                    if cover_mode == "frosted_white":
+                        white_tint = Image.new("RGB", (rw_b, rh_b), (255, 255, 255))
+                        covered = Image.blend(covered, white_tint, frost_op)
+                alpha = reup_pipeline._build_feathered_alpha_mask_image(rw_b, rh_b, feather_px)
+                canvas.paste(covered, (rx1, ry1), alpha)
 
     if mode == "full":
         _draw_wysiwyg_watermark(canvas, job, cfg)
@@ -2858,11 +3045,29 @@ def render_job_wysiwyg_preview(
     if show_ocr_boxes and (computed_rects or (sample_obj and sample_obj.get("boxes"))):
         bdraw = ImageDraw.Draw(canvas)
         badge_font = _resolve_wysiwyg_ass_font(22)
-        for rx1, ry1, rw_b, rh_b, meta in computed_rects:
-            bdraw.rectangle([rx1, ry1, rx1 + rw_b, ry1 + rh_b], outline=(16, 235, 145), width=4)
-            lbl = f"OCR y={float(meta.get('y_percent') or 0):.2f} h={float(meta.get('height_percent') or 0):.2f}"
-            bdraw.rectangle([rx1, max(0, ry1 - 28), min(out_w, rx1 + 235), ry1], fill=(10, 25, 20))
-            bdraw.text((rx1 + 6, max(2, ry1 - 25)), lbl, font=badge_font, fill=(52, 255, 170))
+        if patch_rects:
+            for rx1, ry1, rw_b, rh_b, sx1, sy1, meta in patch_rects:
+                # Khung Trắng (source clean patch) + Khung Đỏ (target subtitle area) + connector
+                bdraw.rectangle([sx1, sy1, sx1 + rw_b, sy1 + rh_b], outline=(20, 20, 20), width=6)
+                bdraw.rectangle([sx1, sy1, sx1 + rw_b, sy1 + rh_b], outline=(255, 255, 255), width=3)
+                w_lbl = "Khung trang • Nen cat"
+                w_bb = bdraw.textbbox((0, 0), w_lbl, font=badge_font)
+                w_bw = max(180, (w_bb[2] - w_bb[0]) + 16)
+                bdraw.rectangle([sx1, max(0, sy1 - 30), min(out_w, sx1 + w_bw), sy1], fill=(245, 245, 245))
+                bdraw.text((sx1 + 6, max(2, sy1 - 27)), w_lbl, font=badge_font, fill=(15, 23, 42))
+                bdraw.rectangle([rx1, ry1, rx1 + rw_b, ry1 + rh_b], outline=(239, 68, 68), width=4)
+                r_lbl = "Khung do • De sub"
+                r_bb = bdraw.textbbox((0, 0), r_lbl, font=badge_font)
+                r_bw = max(170, (r_bb[2] - r_bb[0]) + 16)
+                bdraw.rectangle([rx1, max(0, ry1 - 30), min(out_w, rx1 + r_bw), ry1], fill=(127, 29, 29))
+                bdraw.text((rx1 + 6, max(2, ry1 - 27)), r_lbl, font=badge_font, fill=(255, 230, 230))
+                bdraw.line([(sx1 + rw_b // 2, sy1 + rh_b // 2), (rx1 + rw_b // 2, ry1 + rh_b // 2)], fill=(255, 255, 255), width=2)
+        else:
+            for rx1, ry1, rw_b, rh_b, meta in computed_rects:
+                bdraw.rectangle([rx1, ry1, rx1 + rw_b, ry1 + rh_b], outline=(16, 235, 145), width=4)
+                lbl = f"OCR y={float(meta.get('y_percent') or 0):.2f} h={float(meta.get('height_percent') or 0):.2f}"
+                bdraw.rectangle([rx1, max(0, ry1 - 28), min(out_w, rx1 + 235), ry1], fill=(10, 25, 20))
+                bdraw.text((rx1 + 6, max(2, ry1 - 25)), lbl, font=badge_font, fill=(52, 255, 170))
         if mode != "raw" and sample_obj and isinstance(sample_obj.get("boxes"), list):
             for sbox in sample_obj["boxes"]:
                 if not isinstance(sbox, dict):

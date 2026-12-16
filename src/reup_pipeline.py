@@ -4198,6 +4198,88 @@ def _compute_subtitle_mask_rect(
     return band_x, band_y, band_w, band_h
 
 
+def _resolve_subtitle_cover_mode(
+    subtitle_cover_mode: str = "auto_by_aspect",
+    src_w: int = 1080,
+    src_h: int = 1920,
+) -> str:
+    """Resolve `auto_by_aspect` into `patch_clone` (vertical/portrait src_h > src_w) or `frosted_white` (landscape/square)."""
+    cm = str(subtitle_cover_mode or "auto_by_aspect").strip().lower()
+    if cm not in ("auto_by_aspect", "patch_clone", "frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
+        cm = "auto_by_aspect"
+    if cm == "auto_by_aspect":
+        w = int(src_w or 0)
+        h = int(src_h or 0)
+        return "patch_clone" if (h > 0 and w > 0 and h > w) else "frosted_white"
+    return cm
+
+
+def _compute_patch_source_rect(
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    frame_mode: str,
+    crop_ratio: float,
+    dst_x: int,
+    dst_y: int,
+    box_w: int,
+    box_h: int,
+    *,
+    patch_src_x_percent: Optional[float] = None,
+    patch_src_y_percent: Optional[float] = None,
+    mirror_video: bool = False,
+) -> Tuple[int, int]:
+    """Compute even-aligned `(sx, sy)` of size `(box_w, box_h)` inside rendered foreground for Same-Frame Patch Clone."""
+    fg_x0, fg_y0, fg_w, fg_h = compute_canvas_layout(src_w, src_h, out_w, out_h, frame_mode)
+    fg_l = max(0, int(round(fg_x0)) + 2)
+    fg_t = max(0, int(round(fg_y0)) + 2)
+    fg_r = min(out_w, int(round(fg_x0 + fg_w)) - 2)
+    fg_b = min(out_h, int(round(fg_y0 + fg_h)) - 2)
+    if (fg_r - fg_l) < box_w:
+        fg_l, fg_r = 0, out_w
+    if (fg_b - fg_t) < box_h:
+        fg_t, fg_b = 0, out_h
+
+    max_sx = max(fg_l, fg_r - box_w)
+    max_sy = max(fg_t, fg_b - box_h)
+
+    has_explicit = (
+        patch_src_x_percent is not None
+        and patch_src_y_percent is not None
+        and float(patch_src_x_percent) >= 0.0
+        and float(patch_src_y_percent) >= 0.0
+    )
+    if has_explicit:
+        w_src_pct = max(0.04, min(0.96, float(box_w) / max(1.0, float(fg_w) * max(0.5, float(crop_ratio or 1.0)))))
+        h_src_pct = max(0.03, min(0.60, float(box_h) / max(1.0, float(fg_h) * max(0.5, float(crop_ratio or 1.0)))))
+        raw_sx, raw_sy, _, _ = _compute_subtitle_mask_rect(
+            src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
+            float(patch_src_y_percent),
+            h_src_pct,
+            mask_x_percent=float(patch_src_x_percent),
+            mask_width_percent=w_src_pct,
+            mirror_video=mirror_video,
+        )
+        sx = max(fg_l, min(max_sx, raw_sx)) & ~1
+        sy = max(fg_t, min(max_sy, raw_sy)) & ~1
+        return sx, sy
+
+    # Clean fallback: directly above destination box inside foreground (never touching blurred border)
+    sx = max(fg_l, min(max_sx, dst_x)) & ~1
+    gap = max(10, int(round(box_h * 0.22)))
+    cand_above = dst_y - box_h - gap
+    cand_below = dst_y + box_h + gap
+    if cand_above >= fg_t:
+        sy = cand_above
+    elif cand_below <= max_sy:
+        sy = cand_below
+    else:
+        sy = fg_t
+    sy = max(fg_t, min(max_sy, sy)) & ~1
+    return sx, sy
+
+
 def _resolve_subtitle_position_mode(
     src_w: int,
     src_h: int,
@@ -4543,7 +4625,7 @@ def render_reup_video(
     anti_reup_brightness: float = 0.02,
     anti_reup_contrast: float = 1.04,
     anti_reup_saturation: float = 1.07,
-    subtitle_cover_mode: str = "frosted_white",
+    subtitle_cover_mode: str = "auto_by_aspect",
     mask_y_percent: float = 0.76,
     mask_height_percent: float = 0.08,
     mask_bg_opacity: float = 0.75,
@@ -4551,6 +4633,8 @@ def render_reup_video(
     mask_feather_px: int = 16,
     mask_frost_opacity: float = 0.22,
     mask_boxes: Optional[List[Dict]] = None,
+    patch_src_x_percent: Optional[float] = None,
+    patch_src_y_percent: Optional[float] = None,
     zoom_percent: int = 102,
     meme_inserts: Optional[List[Dict]] = None,
     logo_path: str = "",
@@ -4632,13 +4716,11 @@ def render_reup_video(
         filters.append(f"{cur}{','.join(anti_ops)}[anti_v]")
         cur = "[anti_v]"
 
-    # 3. Che chữ / phụ đề cũ (hỗ trợ frosted_white mờ trắng sương, feathered_blur, blur_band, solid_box)
-    cover_mode = (subtitle_cover_mode or "frosted_white").lower()
-    if cover_mode not in ("frosted_white", "feathered_blur", "blur_band", "solid_box", "none"):
-        cover_mode = "frosted_white"
+    # 3. Che chữ / phụ đề cũ (hỗ trợ auto_by_aspect, patch_clone vá nền cùng khung, frosted_white, feathered_blur, blur_band, solid_box)
+    cover_mode = _resolve_subtitle_cover_mode(subtitle_cover_mode, src_w, src_h)
     if mask_old_sub and cover_mode != "none":
         raw_boxes = [
-            b for b in (mask_boxes or [])
+            dict(b) for b in (mask_boxes or [])
             if isinstance(b, dict) and b.get("y_percent") is not None and b.get("height_percent") is not None
         ]
         # Respect explicit empty list `mask_boxes=[]` (e.g. AI OCR confirmed NO Chinese subtitles -> leave clean frame)
@@ -4663,6 +4745,32 @@ def render_reup_video(
                 pass
         if not raw_boxes:
             mask_old_sub = False
+        elif cover_mode == "patch_clone":
+            # Apply explicit global patch_src override if provided on settings, or auto-pick cleanest background patch on source
+            if (
+                patch_src_x_percent is not None
+                and patch_src_y_percent is not None
+                and float(patch_src_x_percent) >= 0.0
+                and float(patch_src_y_percent) >= 0.0
+            ):
+                for rb in raw_boxes:
+                    if str(rb.get("region") or "") != "split_outro":
+                        rb.setdefault("patch_src_x_percent", float(patch_src_x_percent))
+                        rb.setdefault("patch_src_y_percent", float(patch_src_y_percent))
+            try:
+                from reup_studio import subtitle_detector as _sd_patch
+                non_outro = [rb for rb in raw_boxes if str(rb.get("region") or "") != "split_outro"]
+                if non_outro:
+                    updated_no = _sd_patch.attach_clean_patch_sources(
+                        source_video, non_outro, duration_sec=float(raw_vid_dur or duration_sec or 0.0), avoid_boxes=raw_boxes
+                    )
+                    it_no = iter(updated_no)
+                    raw_boxes = [
+                        rb if str(rb.get("region") or "") == "split_outro" else next(it_no)
+                        for rb in raw_boxes
+                    ]
+            except Exception:
+                pass
     if mask_old_sub and cover_mode != "none":
         if cover_mode == "solid_box":
             op = max(0.1, min(float(mask_bg_opacity or 0.75), 1.0))
@@ -4685,9 +4793,14 @@ def render_reup_video(
                 out_lbl = f"[masked_v_{idx_b}]"
                 filters.append(f"{cur}drawbox=x={band_x}:y={band_y}:w={band_w}:h={band_h}:color=black@{op:.2f}:t=fill{en_part}{out_lbl}")
                 cur = out_lbl
-        elif cover_mode in ("frosted_white", "feathered_blur", "blur_band"):
+        elif cover_mode in ("frosted_white", "feathered_blur", "blur_band", "patch_clone"):
             blur_strength = max(4, min(int(mask_blur_strength or 18), 35))
-            feather_px = 4 if cover_mode == "blur_band" else max(6, min(int(mask_feather_px or 16), 96))
+            if cover_mode == "blur_band":
+                feather_px = 4
+            elif cover_mode == "patch_clone":
+                feather_px = max(6, min(int(mask_feather_px or 12), 16))
+            else:
+                feather_px = max(6, min(int(mask_feather_px or 16), 96))
             sigma = max(12.0, min(32.0, blur_strength * (0.95 if cover_mode == "frosted_white" else 0.80)))
             frost_op = max(0.10, min(float(mask_frost_opacity or 0.22), 0.70))
             keep = max(0.20, 1.0 - frost_op)
@@ -4697,10 +4810,17 @@ def render_reup_video(
             mask_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
             os.makedirs(mask_dir, exist_ok=True)
             # Push feather border OUTWARD around the detected box so 100%-opaque center fully hugs glyph top/bottom/sides
-            exp_x_pad = 0 if cover_mode == "blur_band" else max(8, min(int(round(feather_px * 0.65)), 14))
-            exp_y_pad = 0 if cover_mode == "blur_band" else max(7, min(int(round(feather_px * 0.50)), 12))
+            if cover_mode == "blur_band":
+                exp_x_pad, exp_y_pad = 0, 0
+            elif cover_mode == "patch_clone":
+                exp_x_pad = max(6, min(int(round(feather_px * 0.55)), 10))
+                exp_y_pad = max(5, min(int(round(feather_px * 0.45)), 8))
+            else:
+                exp_x_pad = max(8, min(int(round(feather_px * 0.65)), 14))
+                exp_y_pad = max(7, min(int(round(feather_px * 0.50)), 12))
 
-            resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], str]] = []
+            # (ex1, ey1, ew, eh, s_f, e_f, region, sx1, sy1)
+            resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], str, int, int]] = []
             for box in raw_boxes:
                 bx, by, bw, bh = _compute_subtitle_mask_rect(
                     src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
@@ -4720,39 +4840,88 @@ def render_reup_video(
                     ex1 = max(0, (out_w - ew) & ~1)
                 if ey1 + eh > out_h:
                     ey1 = max(0, (out_h - eh) & ~1)
+                sx1, sy1 = ex1, ey1
+                reg_name = str(box.get("region") or "bottom_sub").lower()
+                if cover_mode == "patch_clone" and reg_name != "split_outro":
+                    sx1, sy1 = _compute_patch_source_rect(
+                        src_w, src_h, out_w, out_h, frame_mode, crop_ratio,
+                        ex1, ey1, ew, eh,
+                        patch_src_x_percent=box.get("patch_src_x_percent"),
+                        patch_src_y_percent=box.get("patch_src_y_percent"),
+                        mirror_video=mirror_video,
+                    )
                 s_v = box.get("start_sec")
                 e_v = box.get("end_sec")
                 s_f = float(s_v) if (s_v is not None and e_v is not None and float(e_v) > float(s_v)) else None
                 e_f = float(e_v) if s_f is not None else None
-                resolved_rects.append((ex1, ey1, ew, eh, s_f, e_f, str(box.get("region") or "bottom_sub").lower()))
+                resolved_rects.append((ex1, ey1, ew, eh, s_f, e_f, reg_name, sx1, sy1))
 
             # Compress N (>=2) timed subtitle tracks inside the main subtitle strip into 1 Cropped Timeline Alpha Matte
             timed_cands = [r for r in resolved_rects if r[4] is not None and r[5] is not None and r[6] != "split_outro"]
             timeline_band: List[Tuple[int, int, int, int, float, float]] = []
-            outlier_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], str]] = []
+            outlier_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], str, int, int]] = []
+            band_patch_src: Optional[Tuple[int, int]] = None
             if len(timed_cands) >= 2:
                 y_centers = sorted(r[1] + r[3] * 0.5 for r in timed_cands)
                 med_yc = y_centers[len(y_centers) // 2]
-                band_set: List[Tuple[int, int, int, int, Optional[float], Optional[float], str]] = []
+                band_set: List[Tuple[int, int, int, int, Optional[float], Optional[float], str, int, int]] = []
                 for r in resolved_rects:
                     yc = r[1] + r[3] * 0.5
                     if r[4] is not None and r[5] is not None and r[6] != "split_outro" and abs(yc - med_yc) <= (out_h * 0.16) and r[3] <= (out_h * 0.30):
                         band_set.append(r)
                     else:
                         outlier_rects.append(r)
-                if len(band_set) >= 2:
+                can_single_band = len(band_set) >= 2
+                if can_single_band and cover_mode == "patch_clone":
+                    # Single-pass union crop only works cleanly when all tracks share one coherent vertical/horizontal offset inside foreground
+                    ux0 = min(r[0] for r in band_set) & ~1
+                    uy0 = min(r[1] for r in band_set) & ~1
+                    ux1 = min(out_w, max(r[0] + r[2] for r in band_set) + 1) & ~1
+                    uy1 = min(out_h, max(r[1] + r[3] for r in band_set) + 1) & ~1
+                    uw0 = max(32, (ux1 - ux0) & ~1)
+                    uh0 = max(32, (uy1 - uy0) & ~1)
+                    dxs = sorted(r[7] - r[0] for r in band_set)
+                    dys = sorted(r[8] - r[1] for r in band_set)
+                    med_dx = dxs[len(dxs) // 2]
+                    med_dy = dys[len(dys) // 2]
+                    fg_x0, fg_y0, fg_w, fg_h = compute_canvas_layout(src_w, src_h, out_w, out_h, frame_mode)
+                    fg_l = max(0, int(round(fg_x0)) + 2)
+                    fg_t = max(0, int(round(fg_y0)) + 2)
+                    fg_r = min(out_w, int(round(fg_x0 + fg_w)) - 2)
+                    fg_b = min(out_h, int(round(fg_y0 + fg_h)) - 2)
+                    cand_sx = max(fg_l, min(max(fg_l, fg_r - uw0), ux0 + med_dx)) & ~1
+                    cand_sy = max(fg_t, min(max(fg_t, fg_b - uh0), uy0 + med_dy)) & ~1
+                    coherent = (
+                        (max(ux0, cand_sx) >= min(ux0 + uw0, cand_sx + uw0) or max(uy0, cand_sy) >= min(uy0 + uh0, cand_sy + uh0))
+                        and all(
+                            abs((cand_sx - ux0) - (r[7] - r[0])) <= 16
+                            and abs((cand_sy - uy0) - (r[8] - r[1])) <= 16
+                            for r in band_set
+                        )
+                    )
+                    if coherent:
+                        band_patch_src = (cand_sx, cand_sy)
+                    else:
+                        # Group / render tracks individually so each narrow or custom White Box copies its exact target coordinates
+                        can_single_band = False
+                        outlier_rects = list(resolved_rects)
+                if can_single_band:
                     timeline_band = [(r[0], r[1], r[2], r[3], float(r[4]), float(r[5])) for r in band_set]
                 else:
                     outlier_rects = list(resolved_rects)
             else:
                 outlier_rects = list(resolved_rects)
 
-            def _cropped_blur_filter(src_lbl: str, tx: int, ty: int, tw: int, th: int, out_blur_lbl: str) -> str:
-                pad_ctx = 40
+            def _cropped_patch_or_blur_filter(src_lbl: str, tx: int, ty: int, tw: int, th: int, out_blur_lbl: str, *, sx: int = 0, sy: int = 0, reg_name: str = "bottom_sub") -> str:
                 tx = max(0, tx & ~1)
                 ty = max(0, ty & ~1)
                 tw = max(32, tw & ~1)
                 th = max(32, th & ~1)
+                if cover_mode == "patch_clone" and reg_name != "split_outro":
+                    csx = max(0, min(out_w - tw, sx & ~1))
+                    csy = max(0, min(out_h - th, sy & ~1))
+                    return f"{src_lbl}crop={tw}:{th}:{csx}:{csy},format=rgba{out_blur_lbl}"
+                pad_ctx = 40
                 px0 = max(0, (tx - pad_ctx) & ~1)
                 py0 = max(0, (ty - pad_ctx) & ~1)
                 px1 = min(out_w, (tx + tw + pad_ctx + 1) & ~1)
@@ -4799,7 +4968,8 @@ def render_reup_video(
                 )
                 b_src = f"[blur_src_{blur_src_idx}]"
                 blur_src_idx += 1
-                filters.append(_cropped_blur_filter(b_src, ux, uy, uw, uh, "[tblur_0]"))
+                bsx, bsy = band_patch_src if band_patch_src is not None else (ux, uy)
+                filters.append(_cropped_patch_or_blur_filter(b_src, ux, uy, uw, uh, "[tblur_0]", sx=bsx, sy=bsy))
                 extra_inputs.extend(["-f", "concat", "-safe", "0", "-i", ffconcat_path])
                 tmatte_in = f"[{next_idx}:v]"
                 next_idx += 1
@@ -4829,7 +4999,7 @@ def render_reup_video(
                             filters.append(f"{raw_lbl}format=gray,split={cnt}{''.join(split_lbls)}")
                             mask_stream_pool[(ew, eh)] = split_lbls
 
-                for idx_b, (ex1, ey1, ew, eh, s_t, e_t, _reg) in enumerate(outlier_rects):
+                for idx_b, (ex1, ey1, ew, eh, s_t, e_t, reg_n, sx1, sy1) in enumerate(outlier_rects):
                     en_ov = (
                         f":enable='between(t,{float(s_t):.2f},{float(e_t):.2f})'"
                         if (s_t is not None and e_t is not None and float(e_t) > float(s_t))
@@ -4839,7 +5009,7 @@ def render_reup_video(
                     blur_src_idx += 1
                     f_lbl = f"[fblur_{idx_b}]"
                     out_lbl = f"[masked_v_{idx_b}]"
-                    filters.append(_cropped_blur_filter(b_src, ex1, ey1, ew, eh, f_lbl))
+                    filters.append(_cropped_patch_or_blur_filter(b_src, ex1, ey1, ew, eh, f_lbl, sx=sx1, sy=sy1, reg_name=reg_n))
                     if cover_mode == "blur_band":
                         filters.append(f"{cur}{f_lbl}overlay={ex1}:{ey1}{en_ov}{out_lbl}")
                     else:
@@ -5571,7 +5741,7 @@ def run_reup_pipeline(
         anti_reup_brightness=float(cfg.get("anti_reup_brightness", 0.02)),
         anti_reup_contrast=float(cfg.get("anti_reup_contrast", 1.04)),
         anti_reup_saturation=float(cfg.get("anti_reup_saturation", 1.07)),
-        subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "frosted_white")),
+        subtitle_cover_mode=str(cfg.get("subtitle_cover_mode", "auto_by_aspect")),
         mask_y_percent=float(cfg.get("mask_y_percent", 0.76)),
         mask_height_percent=float(cfg.get("mask_height_percent", 0.08)),
         mask_bg_opacity=float(cfg.get("mask_bg_opacity", 0.75)),
@@ -5579,6 +5749,8 @@ def run_reup_pipeline(
         mask_feather_px=int(cfg.get("mask_feather_px", 16)),
         mask_frost_opacity=float(cfg.get("mask_frost_opacity", 0.22)),
         mask_boxes=scaled_render_boxes,
+        patch_src_x_percent=float(cfg.get("patch_src_x_percent")) if str(cfg.get("patch_src_mode") or "auto") == "manual" and float(cfg.get("patch_src_x_percent") or -1.0) >= 0.0 else None,
+        patch_src_y_percent=float(cfg.get("patch_src_y_percent")) if str(cfg.get("patch_src_mode") or "auto") == "manual" and float(cfg.get("patch_src_y_percent") or -1.0) >= 0.0 else None,
         zoom_percent=int(cfg.get("zoom_percent", 102)),
         meme_inserts=meme_inserts,
         logo_path=_eff_logo,
