@@ -92,7 +92,16 @@ def evaluate_video_filters(
 
     raw_item = item.get("raw_item") if isinstance(item.get("raw_item"), dict) else {}
     crawl_method = str(item.get("crawl_method") or raw_item.get("crawl_method") or "").strip().lower()
-    is_douyin_web_grid = (plat == "douyin" and crawl_method == "douyin_web_ui")
+    metrics_source = str(item.get("metrics_source") or raw_item.get("metrics_source") or "").strip().lower()
+    is_douyin_web_grid = (
+        plat == "douyin"
+        and (
+            crawl_method == "douyin_web_ui"
+            or crawl_method.startswith("douyin_web_ui")
+            or "grid" in crawl_method
+            or metrics_source == "grid"
+        )
+    )
     below_floor_kept_for_series = bool(
         item.get("below_floor_kept_for_series") is True
         or raw_item.get("below_floor_kept_for_series") is True

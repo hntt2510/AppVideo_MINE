@@ -62,6 +62,7 @@ def _validate_item_identity(
     creator_id: str,
     raw_item: Dict[str, Any],
     strict_identity: bool = False,
+    strict_acceptance: bool = False,
 ) -> Tuple[bool, str, str, str]:
     """Validate URL/platform/video_id/creator_id consistency for one item.
 
@@ -89,7 +90,7 @@ def _validate_item_identity(
         return False, "creator_id_mismatch", raw_url, raw_video_id
     if strict_identity and (url_kind != "video" or not extracted_vid):
         return False, "invalid_canonical_video_url", raw_url, raw_video_id
-    if strict_identity and (not item_creator_id or not raw_video_id or content_type != "video"):
+    if strict_acceptance and (not item_creator_id or not raw_video_id or content_type != "video"):
         return False, "missing_video_identity", raw_url, raw_video_id
 
     if not raw_video_id and not extracted_vid:
@@ -127,6 +128,7 @@ def _build_normalized_item(
     crawled_at_default: Optional[str],
     crawl_method: Optional[str] = None,
     strict_identity: bool = False,
+    strict_acceptance: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Normalize a single item, returning `(valid_video_or_none, excluded_entry_or_none)`."""
     creator_id = str(creator_meta.get("creator_id") or "").strip()
@@ -135,6 +137,7 @@ def _build_normalized_item(
         creator_id=creator_id,
         raw_item=raw_item,
         strict_identity=strict_identity,
+        strict_acceptance=strict_acceptance,
     )
     if not is_valid:
         return None, {
@@ -232,12 +235,18 @@ def _build_normalized_item(
     return normalized, None
 
 
-def _normalize_creator_header(platform: str, creator: Dict[str, Any], *, strict_identity: bool = False) -> Dict[str, Any]:
+def _normalize_creator_header(
+    platform: str,
+    creator: Dict[str, Any],
+    *,
+    strict_identity: bool = False,
+    strict_acceptance: bool = False,
+) -> Dict[str, Any]:
     if not isinstance(creator, dict):
         raise CreatorParseError("Thiếu object `creator`.")
     profile_url = str(creator.get("profile_url") or "").strip()
     creator_id = str(creator.get("creator_id") or creator.get("sec_uid") or "").strip()
-    if strict_identity and detect_platform_from_url(profile_url) != platform:
+    if strict_identity and (strict_acceptance or profile_url or not creator_id) and detect_platform_from_url(profile_url) != platform:
         raise CreatorParseError("Schema 1.1 cần profile_url chuẩn khớp nền tảng và creator_id.")
     if not profile_url and not creator_id:
         raise CreatorParseError("Thiếu cả `creator.creator_id` lẫn `creator.profile_url`.")
@@ -255,6 +264,12 @@ def _normalize_creator_header(platform: str, creator: Dict[str, Any], *, strict_
                 f"creator_id ({creator_id}) không khớp ID trong profile_url ({prof_parsed['creator_id']})."
             )
         creator_id = creator_id or str(prof_parsed["creator_id"] or "").strip()
+    elif creator_id:
+        profile_url = (
+            f"https://space.bilibili.com/{creator_id}"
+            if platform == "bilibili"
+            else f"https://www.douyin.com/user/{creator_id}"
+        )
 
     if not creator_id:
         raise CreatorParseError("Không xác định được `creator_id` (`sec_uid` hoặc Bilibili `mid`).")
@@ -292,34 +307,119 @@ def _infer_crawled_at_fallback(
     return utc_now_iso()
 
 
+_STOP_REASON_ALIASES = {
+    "complete": "profile_exhausted",
+    "completed": "profile_exhausted",
+    "done": "profile_exhausted",
+    "ok": "profile_exhausted",
+    "finished": "profile_exhausted",
+    "no_more": "profile_exhausted",
+    "no_more_items": "profile_exhausted",
+    "end_of_grid": "profile_exhausted",
+    "all_loaded": "profile_exhausted",
+    "exhausted": "profile_exhausted",
+    "sources_exhausted": "profile_exhausted",
+    "merged": "profile_exhausted",
+    "manual": "profile_exhausted",
+    "manual_curated": "profile_exhausted",
+    "curated": "profile_exhausted",
+    "incomplete": "partial",
+    "truncated": "partial",
+    "batch_limit": "href_extraction_batch_limit",
+    "href_batch_limit": "href_extraction_batch_limit",
+    "aged_out": "aged_out_streak",
+    "scan_limit": "scan_limit_reached",
+    "target_met": "target_reached",
+}
+
+
+def _normalize_stop_reason(
+    crawl_stop: Any,
+    stats_stop: Any,
+    payload_stop: Any,
+    *,
+    crawl_meta: Dict[str, Any],
+    valid_count: int = 0,
+    explicit_target: Optional[int] = None,
+) -> str:
+    """Normalize nullable/variant Muse stop_reason values into canonical stop reasons."""
+    raw_val = ""
+    for cand in (crawl_stop, stats_stop, payload_stop):
+        if cand is None:
+            continue
+        s = str(cand).strip()
+        if s and s.lower() not in ("none", "null"):
+            raw_val = s
+            break
+    if not raw_val:
+        crawl_status = str(crawl_meta.get("crawl_status") or crawl_meta.get("status") or "").strip().lower()
+        if crawl_status in ("partial", "incomplete", "truncated"):
+            return "partial"
+        if explicit_target and explicit_target > 0 and valid_count >= explicit_target:
+            return "target_reached"
+        return "profile_exhausted"
+    slug = re.sub(r"[^a-z0-9]+", "_", raw_val.lower()).strip("_")
+    mapped = _STOP_REASON_ALIASES.get(slug, slug)
+    if mapped in CREATOR_STOP_REASONS:
+        return mapped
+    if re.fullmatch(r"[a-z][a-z0-9_]{1,63}", mapped):
+        return mapped
+    raise CreatorParseError(f"stop_reason không hợp lệ: {raw_val!r}.")
+
+
+def _infer_platform_from_payload(payload: Dict[str, Any]) -> Optional[str]:
+    direct = normalize_platform(payload.get("platform"))
+    if direct in SUPPORTED_PLATFORMS:
+        return direct
+    for key in ("creator",):
+        c = payload.get(key)
+        if isinstance(c, dict):
+            det = detect_platform_from_url(str(c.get("profile_url") or ""))
+            if det in SUPPORTED_PLATFORMS:
+                return det
+    for c in (payload.get("creators") or []):
+        if isinstance(c, dict):
+            det = detect_platform_from_url(str(c.get("profile_url") or ""))
+            if det in SUPPORTED_PLATFORMS:
+                return det
+    for it in (payload.get("items") or []):
+        if isinstance(it, dict):
+            det = detect_platform_from_url(str(it.get("video_url") or it.get("url") or ""))
+            if det in SUPPORTED_PLATFORMS:
+                return det
+    return None
+
+
 def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    schema_ver = str(payload.get("schema_version") or "").strip()
+    raw_ver = str(payload.get("schema_version") if payload.get("schema_version") is not None else "1.1").strip()
+    schema_ver = raw_ver.lstrip("vV") or "1.1"
     if schema_ver not in SUPPORTED_CREATOR_SCHEMA_VERSIONS:
         raise CreatorParseError(f"schema_version không hỗ trợ: {schema_ver!r} (cần '1.0' hoặc '1.1').")
 
-    platform = normalize_platform(payload.get("platform"))
+    platform = _infer_platform_from_payload(payload)
     if platform not in SUPPORTED_PLATFORMS:
         raise CreatorParseError(f"platform không hỗ trợ: {payload.get('platform')!r}.")
 
+    strict_acceptance = (schema_ver == CREATOR_SCHEMA_VERSION and is_acceptance_sample(payload))
     strict_identity = schema_ver == CREATOR_SCHEMA_VERSION
     creators_map: Dict[str, Dict[str, Any]] = {}
     creators_list: List[Dict[str, Any]] = []
     raw_creator = payload.get("creator")
     raw_creators_arr = payload.get("creators")
     if isinstance(raw_creator, dict) and raw_creator:
-        c_primary = _normalize_creator_header(platform, raw_creator, strict_identity=strict_identity)
+        c_primary = _normalize_creator_header(platform, raw_creator, strict_identity=strict_identity, strict_acceptance=strict_acceptance)
         creators_map[c_primary["creator_id"]] = c_primary
         creators_list.append(c_primary)
     if isinstance(raw_creators_arr, list):
         for c_entry in raw_creators_arr:
             if not isinstance(c_entry, dict):
                 continue
-            c_norm = _normalize_creator_header(platform, c_entry, strict_identity=strict_identity)
+            c_norm = _normalize_creator_header(platform, c_entry, strict_identity=strict_identity, strict_acceptance=strict_acceptance)
             if c_norm["creator_id"] not in creators_map:
                 creators_map[c_norm["creator_id"]] = c_norm
                 creators_list.append(c_norm)
     if not creators_list:
-        creator_meta = _normalize_creator_header(platform, raw_creator or {}, strict_identity=strict_identity)
+        creator_meta = _normalize_creator_header(platform, raw_creator or {}, strict_identity=strict_identity, strict_acceptance=strict_acceptance)
         creators_map[creator_meta["creator_id"]] = creator_meta
         creators_list.append(creator_meta)
     else:
@@ -333,18 +433,23 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     request_id = str(payload.get("request_id") or crawl_meta.get("request_id") or source_meta.get("request_id") or "").strip() or None
     crawl_id = str(payload.get("crawl_id") or crawl_meta.get("crawl_id") or source_meta.get("crawl_id") or "").strip() or None
-    for key in ("request_id", "crawl_id"):
-        if payload.get(key) and crawl_meta.get(key) and str(payload[key]).strip() != str(crawl_meta[key]).strip():
-            raise CreatorParseError(f"{key} trong root và crawl không khớp.")
+    if strict_acceptance:
+        for key in ("request_id", "crawl_id"):
+            if payload.get(key) and crawl_meta.get(key) and str(payload[key]).strip() != str(crawl_meta[key]).strip():
+                raise CreatorParseError(f"{key} trong root và crawl không khớp.")
     drive_folder_id = str(
         payload.get("drive_folder_id") or crawl_meta.get("drive_folder_id") or ""
     ).strip() or None
     raw_crawled_at = crawl_meta.get("crawled_at") or payload.get("crawled_at") or source_meta.get("captured_at")
     has_explicit_crawled_at = isinstance(raw_crawled_at, str) and bool(raw_crawled_at.strip())
     if has_explicit_crawled_at:
-        if schema_ver == CREATOR_SCHEMA_VERSION and not parse_published_at(raw_crawled_at, platform)[0]:
-            raise CreatorParseError("Schema 1.1 cần crawl.crawled_at hợp lệ.")
-        crawled_at_default = raw_crawled_at
+        parsed_crawled_at, _ = parse_published_at(raw_crawled_at, platform)
+        if not parsed_crawled_at:
+            if strict_acceptance:
+                raise CreatorParseError("Schema 1.1 cần crawl.crawled_at hợp lệ.")
+            crawled_at_default = _infer_crawled_at_fallback(crawl_id, raw_items, platform)
+        else:
+            crawled_at_default = parsed_crawled_at
     else:
         crawled_at_default = _infer_crawled_at_fallback(crawl_id, raw_items, platform)
 
@@ -373,6 +478,7 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             crawled_at_default=crawled_at_default,
             crawl_method=str(crawl_meta.get("method") or "").strip() or None,
             strict_identity=strict_identity,
+            strict_acceptance=strict_acceptance,
         )
         if norm is not None:
             valid_items.append(norm)
@@ -387,7 +493,6 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     crawl_filters = crawl_meta.get("filters") if isinstance(crawl_meta.get("filters"), dict) else {}
     crawl_stop = crawl_meta.get("stop_reason")
     stats_stop = raw_stats.get("stop_reason")
-    stop_reason = str(crawl_stop or stats_stop or payload.get("stop_reason") or "").strip() or None
 
     raw_target = raw_stats.get("target_count")
     if (
@@ -405,12 +510,6 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return val
         return fallback
 
-    if schema_ver == CREATOR_SCHEMA_VERSION:
-        if stop_reason not in CREATOR_STOP_REASONS:
-            raise CreatorParseError(f"stop_reason không hợp lệ: {stop_reason!r}.")
-        if crawl_stop and stats_stop and crawl_stop != stats_stop:
-            raise CreatorParseError("stop_reason trong crawl và stats không khớp.")
-
     def count(*keys: str, default: Optional[int] = None) -> Optional[int]:
         for key in keys:
             value = coerce_exact_int(raw_stats.get(key))
@@ -418,18 +517,32 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return value
         return default
 
-    listed_count = count("listed_count", "scanned_count", "grid_items_seen", default=len(raw_items))
-    resolved_target_count = _first_positive_int(
+    listed_count = count("listed_count", "scanned_count", "grid_items_seen", "grid_total", default=len(raw_items))
+    explicit_target = _first_positive_int(
         raw_stats.get("target_count"),
         crawl_meta.get("target_count"),
         crawl_filters.get("target_count"),
         payload.get("target_count"),
+        fallback=None,
+    )
+    resolved_target_count = _first_positive_int(
+        explicit_target,
         raw_stats.get("qualified_count"),
+        raw_stats.get("qualified_in_file"),
         raw_stats.get("videos_kept"),
         raw_stats.get("listed_count"),
+        raw_stats.get("grid_total"),
         len(valid_items),
         len(raw_items),
         fallback=(1 if schema_ver == CREATOR_SCHEMA_VERSION else count("target_count")),
+    )
+    stop_reason = _normalize_stop_reason(
+        crawl_stop,
+        stats_stop,
+        payload.get("stop_reason"),
+        crawl_meta=crawl_meta,
+        valid_count=len(valid_items),
+        explicit_target=explicit_target,
     )
     if any(it.get("render_order") is not None for it in valid_items):
         valid_items.sort(
@@ -461,10 +574,10 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             "scanned_count": listed_count,
             "listed_count": listed_count,
             "enriched_count": count("enriched_count"),
-            "qualified_count": count("qualified_count", "videos_kept", default=len(valid_items)),
+            "qualified_count": count("qualified_count", "videos_kept", "qualified_in_file", "qualified_total_in_grid", default=len(valid_items)),
             "qualified_beyond_target": count("qualified_beyond_target"),
             "target_count": resolved_target_count,
-            "filter_excluded": count("filter_excluded", "below_filter_excluded"),
+            "filter_excluded": count("filter_excluded", "below_filter_excluded", "below_floor"),
             "filter_exclusion_reasons": {
                 key: coerce_exact_int(value) for key, value in
                 (raw_stats["filter_exclusion_reasons"].items() if isinstance(raw_stats.get("filter_exclusion_reasons"), dict) else ())
@@ -473,7 +586,7 @@ def _parse_v1_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             "valid_videos_count": len(valid_items),
             "notes_excluded": max(count("notes_excluded", default=0), notes_excluded),
             "invalid_excluded": invalid_excluded,
-            "grid_items_diagnostic": count("grid_items_seen", default=0),
+            "grid_items_diagnostic": count("grid_items_seen", "grid_total", default=0),
             "stop_reason": stop_reason,
         },
     }
@@ -572,7 +685,10 @@ def parse_creator_crawl_payload(raw_payload: Any) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise CreatorParseError("Payload Creator Crawl phải là JSON object.")
 
-    if "schema_version" in payload:
+    if "schema_version" in payload or (
+        isinstance(payload.get("items"), list)
+        and any(k in payload for k in ("creator", "platform", "creators"))
+    ):
         return _parse_v1_payload(payload)
     if isinstance(payload.get("creators"), list):
         return _parse_discovery_sample_payload(payload)

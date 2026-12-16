@@ -801,3 +801,97 @@ def test_replace_existing_only_clears_target_profile_and_summary_respects_profil
     assert q_empty["videos"] == []
     assert q_empty["summary"]["total_videos"] == 0
     assert q_empty["summary"]["new_count"] == 0
+
+
+def test_muse_v11_null_or_complete_stop_reason_and_browser_grid_filtered_10k_import(tmp_path):
+    from creator_reup.parser import parse_creator_crawl_payload
+
+    app_ui.reset_creator_reup_runtime_for_tests(data_dir=str(tmp_path / "cr"))
+    client = app_ui.app.test_client()
+
+    cid = "MS4wLjABAAAA6X729yxHQpMi3P-HUVEhZkl8PbcXUcJ5TJsXJo2JExI"
+    base_payload = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "crawl_id": "ccr_20261215_1458_douyin_tanzhen_pingce",
+        "crawl": {
+            "crawl_status": "complete",
+            "method": "browser_grid_filtered_10k",
+            "stop_reason": None,
+        },
+        "creator": {
+            "creator_id": cid,
+            "display_name": "探针评测",
+            "profile_url": f"https://www.douyin.com/user/{cid}",
+        },
+        "stats": {
+            "grid_total": 77,
+            "qualified_total_in_grid": 77,
+            "qualified_in_file": 2,
+            "below_floor": 0,
+            "enriched_count": 0,
+        },
+        "items": [
+            {
+                "video_id": "7539029126650121482",
+                "video_url": "https://www.douyin.com/video/7539029126650121482",
+                "creator_id": cid,
+                "creator_name": "探针评测",
+                "content_type": "video",
+                "title": "Grid item with duration & date",
+                "likes": None,
+                "likes_approx": 137800,
+                "likes_display": "137.8K",
+                "metrics_precision": "display_rounded",
+                "metrics_source": "grid",
+                "duration_seconds": 55,
+                "published_at": "2026-08-16",
+                "render_order": 1,
+            },
+            {
+                "video_id": "7713875844414807657",
+                "video_url": "https://www.douyin.com/video/7713875844414807657",
+                "creator_id": cid,
+                "creator_name": "探针评测",
+                "content_type": "video",
+                "title": "Grid item without duration & date",
+                "likes": None,
+                "likes_approx": 47900,
+                "likes_display": "47.9K",
+                "metrics_precision": "display_rounded",
+                "metrics_source": "grid",
+                "duration_seconds": None,
+                "published_at": None,
+                "render_order": 2,
+            },
+        ],
+    }
+
+    res = client.post(
+        "/api/creator_reup/import_json",
+        json={"payload": base_payload, "target_profile_slug": "tam_chuyen", "replace_existing": True},
+    )
+    assert res.status_code == 200, res.get_json()
+    ir = res.get_json()["import_result"]
+    assert ir["stop_reason"] == "profile_exhausted"
+    assert ir["stats"]["listed_count"] == 77
+    assert ir["stats"]["qualified_count"] == 2
+    assert ir["passed_count"] == 2
+    assert ir["needs_verification_count"] == 0
+
+    # Variant stop_reason + omitted schema_version + crawl_status="partial"
+    partial_parsed = parse_creator_crawl_payload({
+        "platform": "douyin",
+        "crawl_id": "ccr_20261215_1600_partial",
+        "crawl": {"crawl_status": "partial", "method": "browser_grid_filtered_10k", "stop_reason": None},
+        "creator": {"creator_id": cid},
+        "items": [{"video_url": "https://www.douyin.com/video/7713875844414807657", "likes_approx": 25000}],
+    })
+    assert partial_parsed["stop_reason"] == "partial"
+    assert len(partial_parsed["items"]) == 1
+
+    future_reason = parse_creator_crawl_payload({
+        **base_payload,
+        "crawl": {"method": "browser_grid_filtered_10k", "stop_reason": "custom_muse_reason"},
+    })
+    assert future_reason["stop_reason"] == "custom_muse_reason"
