@@ -918,6 +918,8 @@ def run_prepare_stage(
             log_cb=lambda m: job_store.append_log(job_id, m, work_root=work_root),
             multi_voice_enabled=bool(cfg.get("multi_voice_enabled", False)),
             align_to_audio_onsets=bool(cfg.get("align_to_audio_onsets", True)),
+            profile_slug=str(cur_job.get("profile_slug") or ""),
+            exclude_job_id=str(job_id or ""),
         )
 
         segs = []

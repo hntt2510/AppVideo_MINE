@@ -81,6 +81,7 @@ def build_genz_reup_prompt_guidelines(
     *,
     chunk_position: str = "full",
     rotate_hook: bool = False,
+    recent_history_block: str = "",
 ) -> str:
     """Return data-driven Transcreation guidelines for the requested `translation_mode` and chunk position."""
     import reup_translation_profiles
@@ -88,6 +89,7 @@ def build_genz_reup_prompt_guidelines(
         translation_mode,
         chunk_position=chunk_position,
         rotate_hook=rotate_hook,
+        recent_history_block=recent_history_block,
     )
 
 

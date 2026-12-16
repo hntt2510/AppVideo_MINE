@@ -20575,6 +20575,8 @@ def api_reup_job_regenerate_meta(job_id: str):
         translation_mode=tmode,
         original_title=str(job.get("title") or ""),
         custom_prompt=str(body.get("custom_prompt") or job.get("custom_prompt") or ""),
+        profile_slug=str(job.get("profile_slug") or ""),
+        exclude_job_id=str(job_id or ""),
     )
     updated = reup_studio.job_store.update_job(
         job_id,

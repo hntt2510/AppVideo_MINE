@@ -65,8 +65,23 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "(kiểu mấy đứa bạn đang ngồi hóng drama, cà khịa duyên hoặc review cuốn)."
             ),
             "hook_templates": (
-                "- Câu hỏi/tình huống tò mò ngay 3s đầu ('Mấy bà tin được không...', 'Ủa tới đoạn này là xỉu ngang luôn á!')."
+                "Chọn 1 góc mở bài tự nhiên 3s đầu khớp ngay cảnh đầu tiên của video:\n"
+                "1. Bắt lỗi / phản ứng sốc ngay giây đầu: 'Ủa khoan, tới khúc này là thấy có điềm rồi nha!'\n"
+                "2. Tò mò đối lập bất ngờ: 'Nhìn tưởng hiền khô vậy thôi chứ pha sau mới gọi là khét.'\n"
+                "3. Thách đố / kéo người xem vào cuộc: 'Khoan lướt nha, bạn đoán coi ông chú này xử lý sao?'\n"
+                "4. Vào thẳng cao trào diễn biến: 'Chưa kịp chớp mắt là tình huống đã quay xe khét lẹt rồi.'\n"
+                "5. Bắt đúng biểu cảm thật trên màn hình: 'Nhìn cái mặt là biết sắp có biến căng tới nơi.'\n"
+                "6. Hỏi xoáy đời thường kiểu bạn bè: 'Gặp cảnh này ngoài đời chắc nhiều người cũng đứng hình y chang.'"
             ),
+            "hook_list": [
+                "Bắt phản ứng sốc ngay cảnh đầu: 'Ủa khoan, mới vào mà thấy có điềm bất ổn rồi nha!'",
+                "Đặt tương phản bất ngờ: 'Nhìn ban đầu tưởng êm ru, ai dè khúc sau quay xe khét lẹt.'",
+                "Kéo người xem đoán tình huống: 'Khoan lướt vội, coi thử pha này xử lý kiểu gì mới hay.'",
+                "Vào thẳng cao trào đang diễn ra trước mắt, bỏ qua mọi câu chào hỏi dài dòng.",
+                "Bắt đúng biểu cảm / chi tiết đắt giá nhất trong 3 giây đầu của video gốc.",
+                "Gọi tên tình huống quen thuộc ngoài đời khiến người xem thấy mình trong đó."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- KHÔNG DỊCH SÁT NGHĨA WORD-BY-WORD: ưu tiên thoát ý, tự nhiên, câu gãy gọn 8–20 từ để TTS đọc có nhịp.\n"
                 "- Đọc thành tiếng phải xuôi tai ngay lần đầu, tránh từ Hán-Việt nặng nề hoặc câu dài lê thê."
@@ -120,12 +135,32 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "KHÔNG dùng giọng đầu bếp nhà hàng sang chảnh hay thuật ngữ hoa mỹ; mục tiêu là người xem lưu công thức để cuối tuần nấu thử."
             ),
             "hook_templates": (
-                "Chọn 1 mẫu hook 3 giây đầu ĐÚNG với nội dung thật trong transcript:\n"
-                "1. 'Sống nửa đời mới biết, [tên món] nấu kiểu này mới ngon.'\n"
-                "2. '...bí quyết nằm ở bước cuối, đừng tua nha.'\n"
-                "3. '[Số] bước có ngay [tên món] ngon chuẩn vị tại nhà.'\n"
-                "KHÔNG hứa 'ngon như nhà hàng/mẹ nấu' quá mức bản gốc thể hiện."
+                "Chọn 1 góc mở bài ấm áp 3 giây đầu ĐÚNG với món ăn và sự thật trong transcript (KHÔNG rập khuôn 1 câu cố định):\n"
+                "1. Bám câu dẫn mở thật của chủ bếp gốc (Việt hóa ấm áp, tự nhiên)\n"
+                "2. Đổi vị nguyên liệu quen: '[Nguyên liệu] đừng chỉ luộc hay kho mãi, thử đổi sang kiểu này đưa cơm lắm nha.'\n"
+                "3. Bắt lỗi bếp hay gặp (khi gốc có xử lý): 'Xào/chiên [tên món] hay bị dai, ra nước hoặc sát chảo là do thiếu bước nhỏ này nè.'\n"
+                "4. Tả thành phẩm hao cơm: 'Miếng [tên món] bên ngoài vàng giòn, bên trong mềm ngọt thấm vị, ăn với cơm nóng hết sảy.'\n"
+                "5. Gợi ý thực đơn cơm nhà: 'Chiều nay chưa biết nấu món gì cho cả nhà thì thử ngay đĩa [tên món] nóng hổi này nha.'\n"
+                "6. Điểm khác biệt ở 1 thao tác nhỏ: 'Cùng là [tên món] quen thuộc nhưng chỉ cần làm kỹ bước ướp/chần này là vị ngon khác hẳn.'\n"
+                "7. Khử mùi tanh / giữ vị ngọt (hải sản, cá, gan...): 'Làm [tên món] kiểu này vừa sạch mùi vừa giữ trọn độ ngọt mềm tự nhiên.'\n"
+                "8. Nhanh gọn đếm bước: 'Chỉ [số bước thật] bước gọn lẹ trong bếp là có ngay đĩa [tên món] đậm đà cho bữa cơm nhà.'\n"
+                "9. Nguyên liệu giản dị ra món bắt cơm: 'Chỉ từ vài nguyên liệu sẵn trong bếp mà kết hợp kiểu này ra đĩa [tên món] bắt cơm cực kỳ.'\n"
+                "10. Nhấn khúc chốt lửa / gia vị cuối: 'Món [tên món] muốn lên màu đẹp và dậy mùi thơm thì quan trọng nhất là khúc chốt lửa này nè.'\n"
+                "CẤM mở bài bằng cụm sáo rỗng 'Sống nửa đời (người) mới biết...' và KHÔNG hứa quá mức bản gốc thể hiện."
             ),
+            "hook_list": [
+                "Việt hóa ấm áp đúng câu dẫn mở đầu thật của chủ bếp gốc (chia sẻ lại món nhiều người hỏi, món tủ gia đình hay nấu...)",
+                "Đổi vị từ nguyên liệu quen: '[Nguyên liệu] đừng chỉ luộc hay kho mãi, hôm nay đổi sang kiểu này mềm thơm đưa cơm lắm nha.'",
+                "Bắt đúng lỗi bếp hay gặp & cách cứu món (chỉ nêu lỗi gốc có xử lý): 'Xào hay chiên [tên món] dễ bị dai, ra nước hoặc sát chảo là do thiếu bước nhỏ này nè.'",
+                "Tả thẳng cảm giác thành phẩm hao cơm: 'Miếng [tên món] bên ngoài vàng giòn, bên trong mềm ngọt thấm vị, ăn với cơm nóng là hết sảy.'",
+                "Gợi ý mâm cơm chiều gần gũi: 'Chiều nay chưa biết nấu món gì cho cả nhà thì thử ngay đĩa [tên món] nóng hổi, dễ làm này nha.'",
+                "Một thao tác nhỏ tạo khác biệt thật của món: 'Cùng là [tên món] quen thuộc nhưng chỉ cần làm kỹ bước ướp và canh lửa này là vị ngon khác hẳn.'",
+                "Khử mùi / giữ trọn vị ngọt tự nhiên (hợp cá, tôm, hải sản, nội tạng): 'Làm [tên món] kiểu này vừa sạch mùi tanh vừa giữ trọn độ ngọt mềm tự nhiên.'",
+                "Nhanh gọn đếm bước cho ngày bận: 'Chỉ [số bước thật] bước gọn gàng trong bếp là có ngay đĩa [tên món] đậm đà cho bữa cơm nhà.'",
+                "Nguyên liệu giản dị ra món bắt cơm: 'Chỉ từ vài nguyên liệu sẵn trong bếp mà kết hợp kiểu này ra đĩa [tên món] bắt cơm cực kỳ.'",
+                "Điểm ăn tiền nằm ở bước chốt gia vị / canh lửa: 'Món [tên món] muốn lên màu đẹp và dậy mùi thơm thì quan trọng nhất là khúc chốt lửa này nè.'"
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Đánh số bước nấu rõ ràng ('Bước một, ướp thịt với...', 'Bước hai, bắc chảo nóng...').\n"
                 "- Mỗi bước 1–2 câu ngắn (8–15 từ): động từ mệnh lệnh + định lượng/thời gian/mốc nhận biết ('chiên tới khi vàng đều hai mặt', 'nêm vừa miệng là được').\n"
@@ -145,16 +180,19 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "- KHÔNG bịa nguyên liệu, định lượng, thời gian nấu, hoặc mẹo vặt ngoài transcript gốc.\n"
                 "- Giữ nguyên định lượng/nguyên liệu gốc (chỉ quy đổi đơn vị khi chắc chắn đúng; nguyên liệu hiếm giữ nguyên tên, không tự thay).\n"
                 "- KHÔNG khẳng định công dụng chữa bệnh/sức khỏe nếu gốc không nói; gốc có nói cũng không thổi phồng.\n"
-                "- KHÔNG đổi xưng hô giữa chừng."
+                "- KHÔNG đổi xưng hô giữa chừng.\n"
+                "- CẤM mở đầu rập khuôn bằng cụm sáo rỗng 'Sống nửa đời (người) mới biết...' hoặc lặp cùng một khuôn tiêu đề 'BÍ QUYẾT ... NGON CHUẨN VỊ' cho mọi món ăn."
             ),
             "title_hashtag_guide": (
-                "Tiêu đề in hoa ngắn gọn nêu tên món + điểm hấp dẫn thật; Caption 1 câu hook + tên món (ghi tóm tắt định lượng chính nếu gốc rõ để tăng lượt lưu), "
-                "ví dụ: 'Thịt kho kiểu này hao cơm lắm cả nhà ơi, bí quyết ở bước cuối!' kèm #nauan #congthuc #vaobep #xuhuong."
+                "Tiêu đề in hoa ngắn gọn 5–10 từ nêu đúng tên món + điểm hấp dẫn thật; XOAY VÒNG cấu trúc tiêu đề đa dạng "
+                "(ví dụ: '[TÊN MÓN] GIÒN RỤM KHÔNG CẦN LÒ NƯỚNG', 'CÁCH XÀO [MÓN] MỀM NGỌT KHÔNG DAI', 'ĐỔI VỊ CƠM NHÀ VỚI [TÊN MÓN] HAO CƠM', 'LÀM [MÓN] KHÔNG TANH CHỈ 3 BƯỚC') — "
+                "TRÁNH lặp đi lặp lại tiền tố 'BÍ QUYẾT ... NGON CHUẨN VỊ' cho mọi video. Caption 1 câu hook + tên món (ghi tóm tắt định lượng chính nếu gốc rõ để tăng lượt lưu), "
+                "ví dụ: 'Thịt kho kiểu này lên màu đẹp mà mềm tan hao cơm lắm cả nhà ơi!' kèm #nauan #congthuc #vaobep #xuhuong."
             ),
             "sample_dialogues": (
-                "[Mẫu 1 - Món chiên/trứng]: 'Sống nửa đời mới biết, trứng chiên muốn xốp phải làm kiểu này. Bước một, đánh trứng với chút nước ấm. Bước hai, chảo thật nóng mới cho dầu. Bước cuối mới là bí quyết: tắt bếp trước khi trứng chín hẳn, nó tự chín tiếp, mềm tan luôn.'\n"
-                "[Mẫu 2 - Món kho/xào]: 'Thịt kho kiểu này lên màu đẹp mà không hề bị đắng nha cả nhà. Bước một, chần sơ thịt với gừng cho hết mùi. Bước hai, thắng đường lửa nhỏ tới khi chuyển màu cánh gián thì thả thịt vào đảo săn. Thêm nước ấm xâm xấp rồi om nhỏ lửa ba mươi phút, ăn với cơm nóng là hết sảy.'\n"
-                "[Mẫu 3 - Hải sản/hấp]: 'Ba bước hấp tôm giữ trọn vị ngọt mà thịt không bị khô. Một, chừa nguyên vỏ và rút sạch chỉ lưng. Hai, lót sả đập dập dưới đáy nồi, không cần đổ thêm nước. Hấp lửa lớn đúng năm phút là vừa chín tới, chấm muối tiêu chanh ngon hết nấc.'"
+                "[Mẫu 1 - Món chiên/trứng (Góc bắt lỗi bếp & độ xốp mềm)]: 'Chiên trứng muốn phồng xốp mà không bị khô xác thì chỉ cần lưu ý hai điểm nhỏ này thôi. Bước một, đánh đều trứng với một muỗng nước ấm. Bước hai, đợi chảo thật nóng mới tráng dầu. Lúc trứng vừa se mặt thì tắt bếp ngay, hơi nóng còn lại sẽ làm trứng chín mềm tan luôn.'\n"
+                "[Mẫu 2 - Món kho/xào (Góc cảm giác thành phẩm & canh lửa)]: 'Thịt kho kiểu này lên màu cánh gián bóng đẹp mà không hề bị đắng nha cả nhà. Bước một, chần sơ thịt với vài lát gừng cho thơm sạch. Bước hai, thắng đường lửa nhỏ vừa chuyển màu thì thả thịt vào đảo săn. Châm nước ấm xâm xấp rồi om nhỏ lửa ba mươi phút, ăn kèm cơm nóng hao cơm lắm.'\n"
+                "[Mẫu 3 - Hải sản/hấp (Góc giữ vị ngọt nhanh gọn)]: 'Hấp tôm tại nhà giữ trọn vị ngọt tự nhiên mà thịt vẫn chắc giòn, không cần giọt nước nào. Bước một, để nguyên vỏ và rút sạch chỉ lưng. Bước hai, lót kín sả đập dập dưới đáy nồi rồi xếp tôm lên trên. Đậy nắp hấp lửa lớn đúng năm phút là chín tới, chấm muối tiêu chanh ngon hết sảy.'"
             ),
             "enable_safety_fallback": True,
             "safety_replacements": [
@@ -179,8 +217,20 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "Chọn 1 mẫu hook 3 giây đầu khớp sự thật trong transcript:\n"
                 "1. Sốc bẩn + hứa biến đổi: 'Căn phòng này [X] năm chưa ai dám bước vào...' (CHỈ nói số năm khi gốc có cơ sở)\n"
                 "2. Giữ hàng kết quả cuối: 'Đợi xem lúc dọn xong, không nhận ra nổi luôn.'\n"
-                "3. Đếm bước: '[Số] bước biến bãi rác thành phòng ngủ sạch bong.'"
+                "3. Đếm bước: '[Số] bước biến bãi rác thành phòng ngủ sạch bong.'\n"
+                "4. Bắt đúng điểm bẩn nhất trước mắt: 'Nhìn lớp dầu mỡ đóng cặn trên bếp là thấy xót giùm luôn.'\n"
+                "5. Bắt câu mở tự nhiên của người dọn: 'Hôm nay mình nhận dọn một căn phòng nhìn vào chỉ biết thở dài.'\n"
+                "6. Hứa cảm giác đã mắt sau biến đổi: 'Dọn tới đâu sáng bóng tới đó, coi tới cuối bao đã mắt nha.'"
             ),
+            "hook_list": [
+                "Sốc bẩn + mốc thời gian thật trong gốc: 'Căn phòng này nhìn qua tưởng bỏ hoang nhiều năm rồi...' (chỉ nêu số năm khi gốc có nói).",
+                "Bắt thẳng điểm bẩn nhất ngay khung hình đầu: lớp dầu mỡ, gầm giường hay góc bếp ngổn ngang.",
+                "Việt hóa câu tâm sự mở đầu thật của người dọn trong video gốc.",
+                "Hứa hẹn cảm giác thỏa mãn trước/sau: 'Coi tới đoạn cuối lúc dọn xong mới thấy khác một trời một vực.'",
+                "Đếm bước gọn gàng: 'Từng bước dọn sạch không gian bừa bộn thành góc ở gọn gàng sáng sủa.'",
+                "Đồng cảm nhẹ nhàng không phán xét: 'Nhìn căn bếp/căn phòng kiểu này xót thật sự, giờ bắt tay hồi sinh lại từ đầu.'"
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Chia chương / đánh số bước rõ ràng để giữ nhịp xem video dài ('Bước một, gom hết rác ra ngoài...'), mỗi bước 1–2 câu.\n"
                 "- Câu ngắn 8–15 từ để phụ đề Việt 1 dòng nằm gọn trong vệt che mờ, tuyệt đối không tràn dài 2 dòng.\n"
@@ -231,8 +281,19 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
             "hook_templates": (
                 "Chọn 1 mẫu hook 3 giây đầu (chữ ngắn đọc trong 1 giây):\n"
                 "1. Phủ định niềm tin cũ: 'Không phải do xui, mà là do vật lý!' / 'Không phải ảo thuật, đây là thí nghiệm thật.'\n"
-                "2. Câu hỏi đời thường: 'Vì sao [hiện tượng]?' / '[Chi tiết nhỏ] trên [đồ vật] để làm gì?'"
+                "2. Câu hỏi đời thường: 'Vì sao [hiện tượng]?' / '[Chi tiết nhỏ] trên [đồ vật] để làm gì?'\n"
+                "3. Chi tiết quen bị hiểu nhầm: 'Nhiều người tưởng chi tiết này làm cho đẹp, thật ra là thiết kế cứu mạng.'\n"
+                "4. Nêu nghịch lý trực quan trước mắt: 'Nhìn qua tưởng vô lý nhưng đằng sau lại là nguyên lý cực hay.'\n"
+                "5. Con số/hiện tượng gây bất ngờ (đúng gốc): bám đúng thông số nổi bật nhất mở video."
             ),
+            "hook_list": [
+                "Phủ định niềm tin/hiểu lầm phổ biến: 'Không phải ngẫu nhiên hay ảo thuật đâu, phía sau là nguyên lý vật lý/cơ học thật.'",
+                "Câu hỏi trực diện về hiện tượng đang diễn ra: 'Vì sao [hiện tượng thật trong video] lại xảy ra như vậy?'",
+                "Chỉ thẳng vào chi tiết nhỏ ít ai để ý trên đồ vật quen thuộc và hỏi công dụng thật của nó.",
+                "Nêu nghịch lý gây tò mò từ khung hình đầu rồi giải thích bằng chuỗi nhân–quả ngắn gọn.",
+                "Bám câu hỏi mở tự nhiên của bản gốc, gọt sắc nét trong 1 câu ngắn dưới 12 từ."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Đi đúng chuỗi nhân–quả: câu hỏi -> hiện tượng gây bất ngờ -> cơ chế hoạt động -> hệ quả/ứng dụng (chỉ khi gốc có).\n"
                 "- Câu 12–20 từ, mỗi câu chỉ truyền tải 1 ý nhân–quả mạch lạc.\n"
@@ -285,8 +346,19 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "Câu thoại đầu tiên PHẢI vào thẳng tình huống/xung đột ngay (không chào hỏi, không giới thiệu nhân vật):\n"
                 "- 'Nguy rồi. Có chuyện lớn rồi...'\n"
                 "- 'Đại ca bị thằng kia hại rồi!'\n"
-                "- 'Mày giấu cái gì sau lưng, khai mau!'"
+                "- 'Mày giấu cái gì sau lưng, khai mau!'\n"
+                "- 'Khoan đã, tại sao đồ ăn trong bát lại biến mất?'\n"
+                "- 'Nói mau, ai xúi mày phá cái tủ nhà đại ca?'\n"
+                "- 'Im hết đi, có biến trước cửa rồi kìa!'"
             ),
+            "hook_list": [
+                "Vào thẳng câu báo biến khẩn cấp giữa các nhân vật ('Nguy rồi...', 'Có biến trước cửa rồi kìa!').",
+                "Mở bằng lời tra hỏi/bắt quả tang trực diện đúng cảnh đầu tiên ('Giấu cái gì sau lưng, khai mau!').",
+                "Mở bằng sự cố mất đồ/hỏng việc đầy bức xúc ('Tại sao chỗ pate của bổn thiếu gia lại biến mất?').",
+                "Mở bằng câu thách thức/cảnh cáo căng đét đúng chất giang hồ thu nhỏ của nhân vật.",
+                "Bám thẳng lời thoại mở màn của nhân vật trong tập gốc, rút gọn câu 6–10 từ cực bén."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Đối thoại qua lại dứt khoát, câu cực ngắn 6–10 từ, mỗi lượt 1 ý, nhiều hỏi–đáp cụt ('Sao phải trốn?' — '...bị đưa lên viện đấy').\n"
                 "- Bám sát diễn biến thật của tập gốc; được phép Việt hóa cách tung hứng nhưng không bịa tình tiết mới.\n"
@@ -342,12 +414,24 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "Bạn là người bạn hàng xóm rành việc nhà: nói nhanh gọn, thực tế, hơi hóm ở câu chốt, KHÔNG lên lớp, KHÔNG bán hàng lộ trong thoại."
             ),
             "hook_templates": (
-                "Chọn 1 mẫu hook 3 giây đầu đúng với số mẹo/năm trong transcript:\n"
-                "1. 'Sống nửa đời mới biết...' / 'Sống [X] năm mới biết...'\n"
-                "2. '...đặc biệt mẹo cuối cùng mới là đỉnh nhất.'\n"
-                "3. '[Số] mẹo cuộc sống, ít ai nói cho bạn biết!'\n"
-                "4. 'Thiên tài nào nghĩ ra cách này vậy trời.'"
+                "Chọn 1 góc mở bài tự nhiên 3 giây đầu đúng với số mẹo/vấn đề thật trong transcript (KHÔNG lặp 1 cụm mở đầu):\n"
+                "1. Bắt đúng lỗi/phiền toái đời thường: 'Giặt cổ áo bị ố vàng hoặc rỉ sét đừng vội bỏ nha.'\n"
+                "2. Tận dụng đồ bỏ đi / thứ sẵn trong nhà: 'Chai nhựa với mấy tờ khăn giấy thôi mà giải quyết gọn chuyện này.'\n"
+                "3. Tổng hợp đếm số mẹo thật (chỉ nêu số khi gốc đủ mẹo): '[Số] mẹo vặt trong nhà nhỏ nhưng cực tiện.'\n"
+                "4. Cảm thán sáng tạo từ thao tác gốc: 'Thiên tài nào nghĩ ra cách xử lý gọn ơ kiểu này vậy trời.'\n"
+                "5. Bám câu mở thực tế của người chia sẻ gốc: 'Mẹo nhỏ này làm đúng một phút mà đỡ tốn bao nhiêu công dọn.'\n"
+                "6. Giữ sự chú ý cho mẹo hay cuối clip (khi có nhiều mẹo): 'Xem tới mẹo cuối cùng mới thấy tiện thật sự.'\n"
+                "CẤM lặp câu sáo rỗng 'Sống nửa đời mới biết...'."
             ),
+            "hook_list": [
+                "Đi thẳng vào phiền toái quen thuộc hằng ngày ('Áo trắng ố vàng / nắp hũ kẹt cứng đừng vội bỏ nha').",
+                "Bắt đầu từ món đồ bình dân sẵn trong nhà mang lại công dụng bất ngờ.",
+                "Tán thưởng ý tưởng thông minh ngay từ thao tác đầu tiên trên màn hình.",
+                "Việt hóa câu dẫn thực tế của người quay gốc, nhấn vào độ nhanh gọn và tiết kiệm công sức.",
+                "Nếu video có chuỗi mẹo, mở bằng tổng quan ngắn gọn kèm gợi mở mẹo cuối hữu ích nhất.",
+                "Đặt câu hỏi gợi tò mò về một thao tác lạ ngay 3 giây đầu rồi hướng dẫn cách làm liền."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Video nhiều mẹo rời: đánh số từng mẹo ('Một,... Hai,... Ba,...'). Video 1 mẹo duy nhất: đi thẳng vấn đề -> cách làm -> kết quả.\n"
                 "- Mỗi mẹo tối đa 2 câu: động từ mệnh lệnh đứng trước ('Dán băng keo...', 'Bọc khăn giấy ướt...') + lợi ích/mốc thời gian chốt ('để cả nửa tháng vẫn tươi như mới' — CHỈ nêu mốc thời gian khi gốc có).\n"
@@ -368,11 +452,11 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "- Mẹo có rủi ro an toàn: giữ trung tính, không cổ vũ làm ẩu."
             ),
             "title_hashtag_guide": (
-                "Tiêu đề in hoa ngắn kiểu tò mò; Caption ĐÚNG 1 câu hook ngắn (không chép thoại, không kể dài), ví dụ: "
-                "'Sống nửa đời mới biết quanh ta có quá nhiều mẹo vặt!' kèm hashtag dày #meovat #lifehack #xuhuong #meohay."
+                "Tiêu đề in hoa ngắn kiểu tò mò thực tế; Caption ĐÚNG 1 câu hook ngắn gọn gắn thẳng vấn đề của mẹo "
+                "(không lặp cụm sáo rỗng 'Sống nửa đời mới biết', ví dụ: 'Một thao tác nhỏ với đồ sẵn trong bếp mà đỡ tốn khối công chị em ơi!') kèm #meovat #lifehack #xuhuong #meohay."
             ),
             "sample_dialogues": (
-                "[Mẫu 1 - Chuỗi nhiều mẹo]: 'Sống nửa đời mới biết, tủ lạnh cũng có cách xếp cho đỡ tốn điện. Một, đừng nhét đồ sát vách tủ, chừa khe cho hơi lạnh chạy. Hai, đồ nóng để nguội hẳn mới cho vào. Ba, mẹo cuối này mới đỉnh: đặt một chai nước đầy trong ngăn mát, mất điện cả buổi đồ vẫn lạnh.'\n"
+                "[Mẫu 1 - Chuỗi nhiều mẹo]: 'Xếp tủ lạnh đúng cách vừa đỡ tốn điện vừa giữ đồ tươi lâu hơn hẳn. Một, đừng nhét đồ sát vách tủ, chừa khe cho hơi lạnh chạy. Hai, đồ nóng để nguội hẳn mới cho vào. Ba, mẹo cuối này mới tiện: đặt một chai nước đầy trong ngăn mát, mất điện cả buổi đồ vẫn giữ lạnh tốt.'\n"
                 "[Mẫu 2 - 1 mẹo chuyên sâu]: 'Giặt cổ áo bị ố vàng đừng vội vứt bỏ nha. Pha chút giấm trắng với nước rửa chén theo tỷ lệ đều nhau, chà nhẹ bằng bàn chải cũ rồi ngâm mười phút. Xả lại nước sạch là cổ áo trắng tinh như mới luôn.'\n"
                 "[Mẫu 3 - Review mẹo đồ dùng nhỏ]: 'Thiên tài nào nghĩ ra cái móc dán kiểu này vậy trời. Lau khô tường gạch trước khi dán rồi miết chặt hai mươi giây cho hết bọt khí. Treo nguyên bình nước đầy vẫn chắc như đinh, không cần khoan đục tường.'"
             ),
@@ -402,8 +486,18 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "- Phản ứng fail ngay: 'Ủa alo, mới spawn đã tự hủy rồi hả ông nội?'\n"
                 "- Gáy sớm ăn gì: 'Tưởng cao thủ thế nào, ai dè pha này cười ỉa anh em ơi!'\n"
                 "- Tình huống vô tri: 'Ai thiết kế cái màn này chắc đang cay cú lắm nè!'\n"
+                "- Nhập vai bình luận trực tiếp: 'Chưa kịp khởi động đã thấy mùi cút sớm rồi nha.'\n"
+                "- Bắt lỗi thao tác/luật chơi: 'Nhìn màn hình là biết pha này lại bấm nhầm nút nữa rồi.'\n"
                 "TUYỆT ĐỐI CẤM lặp câu 'Đoạn cuối mới là đỉnh của chóp, đừng tua' nếu không đúng ngữ cảnh thật."
             ),
+            "hook_list": [
+                "Cà khịa ngay pha tự hủy/fail ở 3 giây đầu đúng bối cảnh đang chiếu trên màn hình.",
+                "Tung câu gáy sớm hoặc đặt kỳ vọng đối lập để dọn đường cho cú bóp team sắp tới.",
+                "Tự vấn / hỏi xoáy tác giả làm game khi gặp màn chơi hoặc luật chơi quá vô tri.",
+                "Bám sát lời thoại mở game thật của nhân vật/streamer gốc và chuyển sang khẩu ngữ game thủ Việt.",
+                "Bắt thẳng nhịp thao tác QTE/chọn đáp án/đụng boss ngay giây đầu tiên, không vòng vo."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Câu siêu gọn 4–11 từ, dứt khoát theo nhịp meme: setup 1 nhịp -> tung punchline ngay ('Mượt ghê... mượt xuống thẳng hố!', 'Thôi xong, còn đúng cái nịt!').\n"
                 "- Dịch thoát ý theo ĐÚNG BỐI CẢNH thật của màn chơi (thi cử, giải đố, nhập vai, né quái, QTE...): biến lời gốc thành câu cảm thán/cà khịa đời thường, giữ đúng mảng miếng chơi chữ/thơ chế/đáp án.\n"
@@ -458,6 +552,13 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
             "hook_templates": (
                 "- Mở bằng tình huống nghẹt thở hoặc câu hỏi về bí mật của nhân vật chính ngay 3s đầu."
             ),
+            "hook_list": [
+                "Vào thẳng khoảnh khắc cao trào/bước ngoặt đầu cảnh phim rồi kéo ngược mạch kể.",
+                "Đặt câu hỏi về động cơ thật hoặc bí mật đang bị nhân vật chính che giấu.",
+                "Nêu nhanh hoàn cảnh éo le/nguy hiểm nhất mà nhân vật vừa rơi vào.",
+                "Bám lời thoại mở đầu sắc nét nhất trong cảnh gốc, chuyển sang giọng kể điện ảnh mạch lạc."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Dùng các từ nối cảnh tự nhiên ('Không ngờ rằng...', 'Ngay khoảnh khắc đó...', 'Hóa ra phía sau lại là...').\n"
                 "- KHÔNG chèn teencode hay từ lóng mạng lạc quẻ; giữ văn phong tóm tắt phim sắc nét, rõ ràng."
@@ -498,6 +599,13 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "dồn dập, giữ chân người xem ngay từ 3 giây đầu."
             ),
             "hook_templates": "- Mở ngay bằng tình huống đảo ngược, con số hoặc câu hỏi gắt không quá 10 từ.",
+            "hook_list": [
+                "Mở bằng kết quả đảo ngược/bất ngờ ngay 3 giây đầu (dưới 10 từ).",
+                "Mở bằng con số hoặc mốc thời gian đắt giá có thật trong video gốc.",
+                "Đặt câu hỏi gắt kích thích tò mò về lý do hoặc diễn biến tiếp theo.",
+                "Bám câu mở mạnh nhất của video gốc, rút gọn tối đa không chữ thừa."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Câu mở đầu (0–3s) phải tạo câu hỏi hoặc tình huống bất ngờ ngay lập tức.\n"
                 "- Câu ngắn gọn 6–15 từ, nhấn mạnh điểm quay xe (plot twist), bỏ hoàn toàn chữ thừa."
@@ -533,6 +641,13 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "tung hứng đúng nhịp gây cười."
             ),
             "hook_templates": "- Mở bằng nhận xét châm biếm/bất lực hài hước ngay giây đầu tiên.",
+            "hook_list": [
+                "Nhận xét châm biếm duyên dáng ngay khi nhìn thấy cảnh mở đầu.",
+                "Biểu cảm bất lực/cười trừ trước hành động khó đỡ của nhân vật trong video.",
+                "Bắt đúng màn tự tin thái quá của nhân vật ngay trước pha quay xe.",
+                "Việt hóa tự nhiên câu đùa mở màn của bản gốc theo nhịp punchline gọn."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Giữ nhịp punchline gọn lỏn ở cuối câu.\n"
                 "- Tự nhiên, dí dỏm, đọc qua TTS nghe giống người kể chuyện vui."
@@ -566,6 +681,13 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "Bạn là người thuyết minh phim tài liệu, khám phá thế giới động vật hoặc sự kiện sinh tồn đầy kịch tính."
             ),
             "hook_templates": "- Đặt bối cảnh sinh tồn/hiểm họa hoặc khoảnh khắc quyết định trong 1 câu ngắn giàu hình ảnh.",
+            "hook_list": [
+                "Đặt bối cảnh không gian/sinh tồn hoặc hiểm họa rình rập ngay trong 1 câu ngắn giàu hình ảnh.",
+                "Nhấn vào khoảnh khắc sinh tử / giây quyết định mở màn trên khung hình.",
+                "Giới thiệu ngắn đặc tính tự nhiên đáng gờm nhất của loài vật/hiện tượng trong video.",
+                "Bám sát lời dẫn tư liệu gốc, giữ nhịp chậm chắc và trang trọng."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Nhấn nhá hồi hộp, câu văn trang trọng và giàu hình ảnh, bám sát hoàn toàn diễn biến thật trên khung hình.\n"
                 "- TUYỆT ĐỐI không dùng teencode hay từ đùa cợt."
@@ -600,6 +722,12 @@ def _build_seed_profiles() -> Dict[str, Dict[str, Any]]:
                 "Bạn là dịch giả bản ngữ tiếng Việt. Dịch sát ý nhất với lời gốc nhưng câu chữ mềm mại, dễ nghe như người Việt nói chuyện hằng ngày."
             ),
             "hook_templates": "- Bám sát câu mở tự nhiên của bản gốc, gọt cho gọn và thuận tai.",
+            "hook_list": [
+                "Dịch sát và gọt tự nhiên đúng câu mở của người nói trong bản gốc.",
+                "Nếu bản gốc vào thẳng hành động chưa lời dẫn, mở bằng mô tả nhẹ nhàng bối cảnh đang làm.",
+                "Mở bằng câu chia sẻ đời thường gần gũi khớp đúng nội dung video."
+            ],
+            "hook_rotation": True,
             "rhythm_rules": (
                 "- Bảo toàn 100% thông tin gốc, không bịa thêm chi tiết.\n"
                 "- Câu nói gọn tự nhiên, phát âm TTS rõ ràng từng chữ."
@@ -686,6 +814,64 @@ def slugify_tone_id(name: str, fallback: str = "custom_tone") -> str:
     return slug or fallback
 
 
+def extract_hooks_from_templates(raw_templates: str) -> List[str]:
+    """Extract 2+ hook angles/templates from numbered or bulleted `hook_templates` text."""
+    txt = str(raw_templates or "").replace("\r\n", "\n").strip()
+    if not txt:
+        return []
+
+    items: List[str] = []
+    # Match numbered lines: `1. ...` or `1) ...`
+    for line in txt.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m_num = re.match(r"^\d{1,2}\s*[)\.]\s*(.+)$", s)
+        if m_num:
+            val = m_num.group(1).strip().strip('"“”\'').strip()
+            if val:
+                items.append(val)
+            continue
+        m_bul = re.match(r"^[-*•]\s*(.+)$", s)
+        if m_bul:
+            val = m_bul.group(1).strip().strip('"“”\'').strip()
+            if val and not re.match(r"^(?:TUYỆT ĐỐI|KHÔNG|CẤM|CHỌN)\b", val, flags=re.IGNORECASE):
+                items.append(val)
+    if len(items) >= 2:
+        return items
+
+    # Inline numbered items fallback (e.g. `1) "..." 2) "..."`)
+    inline_num = _extract_numbered_quoted_items(txt)
+    if len(inline_num) >= 2:
+        return inline_num
+    return []
+
+
+def _rotate_sample_dialogues(sample_text: str, shift: int) -> str:
+    """Rotate `[Mẫu N ...]` blocks so Gemini does not anchor on sample #1 across consecutive videos."""
+    txt = str(sample_text or "").replace("\r\n", "\n").strip()
+    if not txt:
+        return ""
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return txt
+
+    header_lines: List[str] = []
+    sample_lines: List[str] = []
+    for ln in lines:
+        if not sample_lines and not re.match(r"^\[(?:Mẫu|Hook mẫu)\b", ln, flags=re.IGNORECASE):
+            header_lines.append(ln)
+        else:
+            sample_lines.append(ln)
+
+    if len(sample_lines) <= 1:
+        return txt
+
+    s_idx = int(shift or 0) % len(sample_lines)
+    rotated = sample_lines[s_idx:] + sample_lines[:s_idx]
+    return "\n".join(header_lines + rotated)
+
+
 def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Dict[str, Any]]:
     """Load editable translation profiles from JSON, seeding default file on first use."""
     target = _resolve_profiles_path(path)
@@ -721,11 +907,25 @@ def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Di
             for field in OPTIONAL_STR_FIELDS:
                 if isinstance(user_prof.get(field), str) and user_prof[field].strip():
                     prof[field] = user_prof[field].strip()
-            for field in OPTIONAL_BOOL_FIELDS:
-                if field in user_prof:
-                    prof[field] = bool(user_prof[field])
-            if isinstance(user_prof.get("hook_list"), list):
-                prof["hook_list"] = [str(h).strip() for h in user_prof["hook_list"] if str(h).strip()]
+            raw_user_hooks = (
+                [str(h).strip() for h in user_prof["hook_list"] if str(h).strip()]
+                if isinstance(user_prof.get("hook_list"), list)
+                else []
+            )
+            if raw_user_hooks:
+                prof["hook_list"] = raw_user_hooks
+                if "hook_rotation" in user_prof:
+                    prof["hook_rotation"] = bool(user_prof["hook_rotation"])
+            else:
+                extracted = extract_hooks_from_templates(prof.get("hook_templates", ""))
+                seed_hooks = [str(h).strip() for h in (seed_prof.get("hook_list") or []) if str(h).strip()]
+                prof["hook_list"] = seed_hooks or extracted
+                if len(prof["hook_list"]) >= 2:
+                    prof["hook_rotation"] = True
+                elif "hook_rotation" in user_prof:
+                    prof["hook_rotation"] = bool(user_prof["hook_rotation"])
+            if "sparse_visual_mode" in user_prof:
+                prof["sparse_visual_mode"] = bool(user_prof["sparse_visual_mode"])
             if "enable_safety_fallback" in user_prof:
                 prof["enable_safety_fallback"] = bool(user_prof["enable_safety_fallback"])
             if isinstance(user_prof.get("safety_replacements"), list):
@@ -747,6 +947,12 @@ def load_translation_profiles(path: Optional[str | Path] = None) -> Dict[str, Di
         if key not in merged and isinstance(user_prof, dict):
             prof_c = copy.deepcopy(user_prof)
             _normalize_profile_optional_fields(prof_c)
+            if not prof_c.get("hook_list"):
+                extracted_c = extract_hooks_from_templates(prof_c.get("hook_templates", ""))
+                if extracted_c:
+                    prof_c["hook_list"] = extracted_c
+                    if "hook_rotation" not in user_prof or not user_prof.get("hook_list"):
+                        prof_c["hook_rotation"] = len(extracted_c) >= 2
             merged[key] = prof_c
     return merged
 
@@ -767,6 +973,12 @@ def save_translation_profiles(
                 continue
             base = copy.deepcopy(current.get(k) or {"id": k, "label": k, "enable_safety_fallback": True, "safety_replacements": []})
             _normalize_profile_optional_fields(base, val)
+            if "hook_templates" in val and "hook_list" not in val:
+                extracted = extract_hooks_from_templates(base.get("hook_templates", ""))
+                if len(extracted) >= 2:
+                    base["hook_list"] = extracted
+                    if "hook_rotation" not in val:
+                        base["hook_rotation"] = True
             if "enable_safety_fallback" in val:
                 base["enable_safety_fallback"] = bool(val["enable_safety_fallback"])
             if isinstance(val.get("safety_replacements"), list):
@@ -1221,6 +1433,7 @@ def build_prompt_block(
     *,
     chunk_position: str = "full",
     rotate_hook: bool = False,
+    recent_history_block: str = "",
 ) -> str:
     """Build detailed per-tone / per-niche LLM Transcreation guidelines + chunk-aware anti-hallucination rules."""
     raw_mode = (translation_mode or "genz_viet").strip().lower()
@@ -1244,18 +1457,35 @@ def build_prompt_block(
         f"- VAI TRÒ & GIỌNG TỔNG THỂ: {prof.get('persona', '')}",
     ]
     hook_list = [str(h).strip() for h in (prof.get("hook_list") or []) if str(h).strip()]
+    sample_shift = 0
     if pos in ("full", "opening"):
         if len(hook_list) >= 2 and bool(prof.get("hook_rotation", True)):
             rot = next_rotated_hooks(str(prof.get("id") or raw_mode), hook_list, advance=rotate_hook)
             primary_h = rot[0]
             alt_hooks = " | ".join(f'"{h}"' for h in rot[1:3])
-            parts.append(
-                "- MẪU HOOK 3 GIÂY ĐẦU (XOAY VÒNG — CHỐNG LẶP VIDEO TRƯỚC):\n"
-                f'  * 🎯 ƯU TIÊN DÙNG HOOK NÀY CHO VIDEO HIỆN TẠI (biến tấu nhẹ nếu cần khớp cảnh): "{primary_h}"\n'
-                f"  * Hook dự phòng (chỉ dùng nếu hook trên lệch hẳn cảnh mở đầu): {alt_hooks}"
-            )
+            try:
+                sample_shift = hook_list.index(primary_h)
+            except ValueError:
+                sample_shift = 0
+            if bool(prof.get("sparse_visual_mode")):
+                parts.append(
+                    "- MẪU HOOK 3 GIÂY ĐẦU (XOAY VÒNG — CHỐNG LẶP VIDEO TRƯỚC):\n"
+                    f'  * 🎯 ƯU TIÊN DÙNG HOOK NÀY CHO VIDEO HIỆN TẠI (biến tấu nhẹ nếu cần khớp cảnh): "{primary_h}"\n'
+                    f"  * Hook dự phòng (chỉ dùng nếu hook trên lệch hẳn cảnh mở đầu): {alt_hooks}"
+                )
+            else:
+                parts.append(
+                    "- MẪU HOOK 3 GIÂY ĐẦU (XOAY VÒNG GÓC MỞ BÀI — CHỐNG LẶP VIDEO TRƯỚC):\n"
+                    f'  * 🎯 GÓC MỞ BÀI ƯU TIÊN LƯỢT NÀY: "{primary_h}"\n'
+                    f"  * Góc dự phòng (chuyển sang nếu góc trên không khớp món ăn/tình huống thật của video này): {alt_hooks}\n"
+                    "  * Nguyên tắc mở bài tự nhiên: Nghe kỹ 0–3 giây đầu của bản gốc để lấy ĐÚNG điểm hấp dẫn thật của món ăn/tình huống trong video này "
+                    "rồi viết câu mở theo Góc mở bài ở trên bằng câu chữ mới mẻ, tự nhiên. "
+                    "TUYỆT ĐỐI KHÔNG bê nguyên xi một câu mẫu đóng khung sang mọi video và CẤM dùng cụm sáo rỗng 'Sống nửa đời (người) mới biết...'."
+                )
         elif str(prof.get("hook_templates") or "").strip():
             parts.append(f"- MẪU HOOK 3 GIÂY ĐẦU:\n{prof['hook_templates']}")
+        if recent_history_block and str(recent_history_block).strip():
+            parts.append(str(recent_history_block).strip())
     elif pos == "middle":
         parts.append(
             "- VỊ TRÍ ĐOẠN (GIỮA VIDEO — BẮT BUỘC):\n"
@@ -1282,9 +1512,10 @@ def build_prompt_block(
     if str(prof.get("render_notes") or "").strip():
         parts.append(f"- LƯU Ý DỰNG & NGUỒN: {prof['render_notes']}")
     if str(prof.get("sample_dialogues") or "").strip():
+        rotated_samples = _rotate_sample_dialogues(prof["sample_dialogues"], sample_shift)
         parts.append(
-            "- BỘ VĂN MẪU THAM KHẢO (CHỈ học nhịp và sắc thái; TUYỆT ĐỐI KHÔNG copy câu hay cốt truyện mẫu sang ngữ cảnh khác):\n"
-            f"{prof['sample_dialogues']}"
+            "- BỘ VĂN MẪU THAM KHẢO (CHỈ học nhịp câu, xưng hô và sắc thái; TUYỆT ĐỐI KHÔNG copy cụm mở đầu hay cốt truyện mẫu sang video khác):\n"
+            f"{rotated_samples}"
         )
     parts.append(
         "- QUY TẮC DỊCH THEO NGỮ CẢNH & CHỐNG BỊA (BẮT BUỘC):\n"

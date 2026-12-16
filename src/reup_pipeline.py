@@ -1754,6 +1754,449 @@ def _strip_mid_video_hallucinations(
     return cleaned_out
 
 
+_CLICHE_OPENING_PATTERNS: List[Tuple[re.Pattern, Tuple[str, ...], str]] = [
+    (
+        re.compile(r"^\s*sống\s+(?:gần\s+)?nửa\s+đời(?:\s+người)?\s+mới\s+biết\b[,:\s-]*", re.IGNORECASE),
+        ("半辈子",),
+        "Sống nửa đời (người) mới biết...",
+    ),
+    (
+        re.compile(r"^\s*sống\s+\d+\s+năm\s+mới\s+biết\b[,:\s-]*", re.IGNORECASE),
+        ("年才知道", "岁才知道"),
+        "Sống [X] năm mới biết...",
+    ),
+    (
+        re.compile(r"^\s*(?:99%|chín\s+mươi\s+chín\s+phần\s+trăm)\s+người(?:\s+việt)?\s+(?:chưa|không)\s+biết\b[,:\s-]*", re.IGNORECASE),
+        ("99%", "百分之九十九"),
+        "99% người chưa biết...",
+    ),
+]
+
+
+def _normalize_vi_tokens(text: str) -> List[str]:
+    """Normalize Vietnamese phrase into lowercase word tokens without punctuation for prefix matching."""
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return []
+    cleaned = re.sub(r"[^\w\sÀ-ỹà-ỹđĐ]", " ", raw, flags=re.UNICODE)
+    return [tok for tok in cleaned.split() if tok]
+
+
+def collect_recent_channel_openings(
+    profile_slug: str = "",
+    translation_mode: str = "",
+    *,
+    limit: int = 8,
+    exclude_job_id: str = "",
+    work_root: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Collect recent opening lines and titles for a Page/profile to prevent repetitive hooks across videos."""
+    empty_res: Dict[str, Any] = {
+        "openings": [],
+        "titles": [],
+        "repeated_opening_prefixes": [],
+        "repeated_title_prefixes": [],
+    }
+    if os.environ.get("PYTEST_CURRENT_TEST") and work_root is None:
+        return empty_res
+
+    slug_low = str(profile_slug or "").strip().lower()
+    mode_low = str(translation_mode or "").strip().lower()
+    if not slug_low and not mode_low:
+        return empty_res
+
+    max_items = max(1, min(int(limit or 8), 20))
+    raw_openings: List[str] = []
+    raw_titles: List[str] = []
+
+    try:
+        from reup_studio import job_store
+
+        jobs = job_store.list_jobs(limit=180, work_root=work_root)
+    except Exception:
+        jobs = []
+
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        jid = str(job.get("job_id") or "").strip()
+        if exclude_job_id and jid == exclude_job_id:
+            continue
+        j_slug = str(job.get("profile_slug") or "").strip().lower()
+        snap = job.get("settings_snapshot") if isinstance(job.get("settings_snapshot"), dict) else {}
+        j_mode = str(job.get("translation_mode") or snap.get("translation_mode") or "").strip().lower()
+
+        if slug_low:
+            if j_slug and j_slug != slug_low:
+                continue
+            if not j_slug and mode_low and j_mode != mode_low:
+                continue
+            if not j_slug and not j_mode:
+                continue
+        elif mode_low and j_mode != mode_low:
+            continue
+
+        segs = job.get("segments") or (job.get("result") or {}).get("segments") or []
+        if isinstance(segs, list) and segs and isinstance(segs[0], dict):
+            first_vi = str(segs[0].get("vi_text") or "").strip()
+            if first_vi:
+                raw_openings.append(first_vi)
+        title_val = str(job.get("title") or (job.get("result") or {}).get("title") or "").strip()
+        if title_val and re.search(r"[À-ỹà-ỹa-zA-Z]", title_val):
+            raw_titles.append(title_val)
+        if len(raw_openings) >= max_items * 2 and len(raw_titles) >= max_items * 2:
+            break
+
+    # Supplement recent titles from finalized output folders if needed
+    if slug_low and len(raw_titles) < max_items:
+        base_root = Path(work_root) if work_root is not None else Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        reup_dir = base_root / "output" / "final" / "reup" / slug_low
+        if reup_dir.is_dir():
+            try:
+                meta_files = sorted(reup_dir.glob("*/meta.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            except Exception:
+                meta_files = []
+            for mp in meta_files[: max_items * 2]:
+                try:
+                    mdata = json.loads(mp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(mdata, dict):
+                    mt = str(mdata.get("title") or "").strip()
+                    if mt and re.search(r"[À-ỹà-ỹa-zA-Z]", mt):
+                        raw_titles.append(mt)
+
+    opening_prefix_counts: Dict[str, int] = {}
+    for op in raw_openings[: max_items * 2]:
+        toks = _normalize_vi_tokens(op)
+        if len(toks) >= 4:
+            p4 = " ".join(toks[:4])
+            opening_prefix_counts[p4] = opening_prefix_counts.get(p4, 0) + 1
+        elif len(toks) >= 3:
+            p3 = " ".join(toks[:3])
+            opening_prefix_counts[p3] = opening_prefix_counts.get(p3, 0) + 1
+
+    title_prefix_counts: Dict[str, int] = {}
+    chuan_vi_count = 0
+    for tt in raw_titles[: max_items * 2]:
+        tt_toks = _normalize_vi_tokens(tt)
+        if len(tt_toks) >= 2:
+            t2 = " ".join(tt_toks[:2])
+            title_prefix_counts[t2] = title_prefix_counts.get(t2, 0) + 1
+        if "chuẩn vị" in tt.lower() or "tại nhà" in tt.lower():
+            chuan_vi_count += 1
+
+    repeated_openings = [
+        pref for pref, cnt in sorted(opening_prefix_counts.items(), key=lambda kv: -kv[1]) if cnt >= 2
+    ][:6]
+    repeated_titles = [
+        pref for pref, cnt in sorted(title_prefix_counts.items(), key=lambda kv: -kv[1]) if cnt >= 2
+    ][:6]
+    if chuan_vi_count >= 2 and "ngon chuẩn vị" not in repeated_titles:
+        repeated_titles.append("ngon chuẩn vị")
+
+    dedup_openings: List[str] = []
+    seen_op = set()
+    for op in raw_openings:
+        k = " ".join(_normalize_vi_tokens(op))
+        if k and k not in seen_op:
+            seen_op.add(k)
+            dedup_openings.append(op)
+        if len(dedup_openings) >= max_items:
+            break
+
+    dedup_titles: List[str] = []
+    seen_tt = set()
+    for tt in raw_titles:
+        k = " ".join(_normalize_vi_tokens(tt))
+        if k and k not in seen_tt:
+            seen_tt.add(k)
+            dedup_titles.append(tt)
+        if len(dedup_titles) >= max_items:
+            break
+
+    return {
+        "openings": dedup_openings,
+        "titles": dedup_titles,
+        "repeated_opening_prefixes": repeated_openings,
+        "repeated_title_prefixes": repeated_titles,
+    }
+
+
+def format_recent_channel_anti_repeat_block(
+    history: Optional[Dict[str, Any]],
+    *,
+    sparse_visual_mode: bool = False,
+) -> str:
+    """Format a compact prompt section telling Gemini which recent openings and title patterns to avoid."""
+    if not isinstance(history, dict):
+        return ""
+    openings = [str(x).strip() for x in (history.get("openings") or []) if str(x).strip()]
+    titles = [str(x).strip() for x in (history.get("titles") or []) if str(x).strip()]
+    rep_op = [str(x).strip() for x in (history.get("repeated_opening_prefixes") or []) if str(x).strip()]
+    rep_tt = [str(x).strip() for x in (history.get("repeated_title_prefixes") or []) if str(x).strip()]
+    if not openings and not titles and not rep_op and not rep_tt:
+        return ""
+
+    lines = [
+        "- 🚫 CHỐNG LẶP MỞ BÀI & TIÊU ĐỀ VỚI CÁC VIDEO GẦN ĐÂY TRÊN KÊNH NÀY (BẮT BUỘC):"
+    ]
+    if openings:
+        max_show = 3 if sparse_visual_mode else 6
+        lines.append("  * Các câu mở đầu đã dùng gần đây (KHÔNG lặp lại câu hoặc 3–4 từ mở đầu giống các câu này):")
+        for op in openings[:max_show]:
+            lines.append(f'    + "{op[:110]}"')
+    if titles:
+        lines.append("  * Các tiêu đề đã dùng gần đây (đổi góc đặt tiêu đề mới, KHÔNG lặp cùng một khuôn chữ):")
+        for tt in titles[:5]:
+            lines.append(f'    + "{tt[:90]}"')
+    if rep_op:
+        lines.append(
+            "  * Cụm mở đầu ĐANG BỊ LẶP NHIỀU LẦN — CẤM DÙNG LẠI Ở VIDEO NÀY: "
+            + ", ".join(f'"{p}..."' for p in rep_op[:4])
+        )
+    if rep_tt:
+        lines.append(
+            "  * Khuôn tiêu đề ĐANG BỊ LẶP — CẤM DÙNG LẠI: "
+            + ", ".join(f'"{p}"' for p in rep_tt[:4])
+        )
+    lines.append(
+        "  -> Hãy viết câu mở đầu (segment 1) và video_title bằng cấu trúc câu & từ mở đầu MỚI HOÀN TOÀN, "
+        "bám sát món/tình huống riêng của video này nhưng vẫn giữ chuẩn xưng hô và văn phong của Page."
+    )
+    return "\n".join(lines)
+
+
+def _detect_repetitive_opening_or_title(
+    first_vi: str,
+    first_orig: str,
+    video_title: str,
+    history: Optional[Dict[str, Any]],
+    *,
+    sparse_visual_mode: bool = False,
+) -> Dict[str, Any]:
+    """Detect whether segment #1 or `video_title` fell back to a banned cliche or repeated a recent channel prefix."""
+    vi_txt = str(first_vi or "").strip()
+    orig_low = str(first_orig or "").lower()
+    title_txt = str(video_title or "").strip()
+    hist = history if isinstance(history, dict) else {}
+    recent_openings = [str(x).strip() for x in (hist.get("openings") or []) if str(x).strip()]
+    recent_titles = [str(x).strip() for x in (hist.get("titles") or []) if str(x).strip()]
+    rep_op = [str(x).strip().lower() for x in (hist.get("repeated_opening_prefixes") or []) if str(x).strip()]
+    rep_tt = [str(x).strip().lower() for x in (hist.get("repeated_title_prefixes") or []) if str(x).strip()]
+
+    reasons: List[str] = []
+    need_opening = False
+    need_title = False
+
+    if vi_txt:
+        vi_toks = _normalize_vi_tokens(vi_txt)
+        for pat, orig_guards, label in _CLICHE_OPENING_PATTERNS:
+            if pat.search(vi_txt):
+                has_orig_support = any(g in orig_low for g in orig_guards)
+                already_overused = any(p in " ".join(vi_toks[:5]) for p in rep_op) or len(recent_openings) >= 1
+                if (not has_orig_support) or already_overused:
+                    need_opening = True
+                    reasons.append(f"Mở đầu dính cụm sáo rỗng ({label})")
+                    break
+
+        if not need_opening and len(vi_toks) >= 3:
+            check_pool = recent_openings[:2] if sparse_visual_mode else recent_openings[:6]
+            p4 = " ".join(vi_toks[:4]) if len(vi_toks) >= 4 else " ".join(vi_toks)
+            p3 = " ".join(vi_toks[:3])
+            for prev_op in check_pool:
+                prev_toks = _normalize_vi_tokens(prev_op)
+                if not prev_toks:
+                    continue
+                if sparse_visual_mode:
+                    if vi_toks == prev_toks or (len(vi_toks) >= 4 and len(prev_toks) >= 4 and vi_toks[:4] == prev_toks[:4]):
+                        need_opening = True
+                        reasons.append("Trùng mở đầu với video ngay trước đó")
+                        break
+                else:
+                    if len(vi_toks) >= 4 and len(prev_toks) >= 4 and p4 == " ".join(prev_toks[:4]):
+                        need_opening = True
+                        reasons.append(f"Trùng 4 từ mở đầu với video gần đây ('{p4}...')")
+                        break
+            if not need_opening and not sparse_visual_mode and p3 in rep_op:
+                need_opening = True
+                reasons.append(f"Lặp cụm mở đầu nhiều video ('{p3}...')")
+
+    if title_txt and recent_titles:
+        tt_toks = _normalize_vi_tokens(title_txt)
+        tt_low = title_txt.lower()
+        t2 = " ".join(tt_toks[:2]) if len(tt_toks) >= 2 else ""
+        if t2 and t2 in rep_tt:
+            need_title = True
+            reasons.append(f"Lặp khuôn tiêu đề '{t2}'")
+        elif ("chuẩn vị" in tt_low or "tại nhà" in tt_low) and "ngon chuẩn vị" in rep_tt and "bí quyết" in tt_low:
+            need_title = True
+            reasons.append("Lặp khuôn tiêu đề 'BÍ QUYẾT ... NGON CHUẨN VỊ'")
+
+    return {
+        "needs_repair": bool(need_opening or need_title),
+        "need_opening": need_opening,
+        "need_title": need_title,
+        "reasons": reasons,
+    }
+
+
+def _strip_cliche_prefix_deterministically(text: str) -> str:
+    """Fallback deterministic cleanup when LLM opening rewrite fails: strip cliché lead-in and keep dish focus."""
+    out = str(text or "").strip()
+    for pat, _guards, _label in _CLICHE_OPENING_PATTERNS:
+        out = pat.sub("", out).strip(" ,;:-")
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    if out:
+        out = out[0].upper() + out[1:]
+        # Soften bare template ending if it came directly from stripped `'... nấu kiểu này mới ngon'`
+        out = re.sub(
+            r"\b(?:nấu|làm)\s+kiểu\s+này\s+mới\s+ngon(?=[.!?,]|$)",
+            "làm theo cách này vừa thơm vừa đậm đà lắm nha",
+            out,
+            flags=re.IGNORECASE,
+        )
+    return out or str(text or "").strip()
+
+
+def _repair_repetitive_opening_if_needed(
+    *,
+    segments: List[Dict],
+    video_title: str,
+    video_caption: str,
+    history: Optional[Dict[str, Any]],
+    translation_mode: str,
+    prof_obj: Dict[str, Any],
+    call_json_fn: Optional[Callable[[List[Any], str, bool], Dict]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[List[Dict], str, str, bool]:
+    """Post-generation guard: micro-rewrite opening/title in 1 light text call if Gemini still repeated cliché."""
+    if not segments or not isinstance(segments[0], dict):
+        return segments, video_title, video_caption, False
+
+    is_sparse = bool(prof_obj.get("sparse_visual_mode"))
+    first_vi = str(segments[0].get("vi_text") or "").strip()
+    first_orig = str(segments[0].get("original_text") or "").strip()
+    diag = _detect_repetitive_opening_or_title(
+        first_vi,
+        first_orig,
+        video_title,
+        history,
+        sparse_visual_mode=is_sparse,
+    )
+    if not diag.get("needs_repair"):
+        return segments, video_title, video_caption, False
+
+    import reup_translation_profiles
+    import reup_tts_localizer
+
+    need_opening = bool(diag.get("need_opening"))
+    need_title = bool(diag.get("need_title"))
+    hook_list = [str(h).strip() for h in (prof_obj.get("hook_list") or []) if str(h).strip()]
+    rotated = reup_translation_profiles.next_rotated_hooks(
+        str(prof_obj.get("id") or translation_mode),
+        hook_list,
+        advance=bool(hook_list),
+    )
+    chosen_angle = rotated[0] if rotated else "Đi thẳng vào điểm hấp dẫn thật của món ăn/tình huống."
+    backup_angle = rotated[1] if len(rotated) > 1 else ""
+
+    seg0 = segments[0]
+    dur_s = max(1.0, (int(seg0.get("end_ms") or 3000) - int(seg0.get("start_ms") or 0)) / 1000.0)
+    target_words = max(5, min(22, int(round(dur_s * 2.7))))
+    next_ctx = "\n".join(
+        f"- {str(s.get('vi_text') or '').strip()}"
+        for s in segments[1:4]
+        if isinstance(s, dict) and str(s.get("vi_text") or "").strip()
+    )
+    hist_block = format_recent_channel_anti_repeat_block(history, sparse_visual_mode=is_sparse)
+
+    new_vi = first_vi
+    new_title = video_title
+    new_caption = video_caption
+    repaired_via_llm = False
+
+    if call_json_fn is not None:
+        polish_prompt = (
+            f"Bạn đang hiệu đính nhanh câu mở đầu & tiêu đề cho đúng văn phong Page '{prof_obj.get('label', translation_mode)}'.\n"
+            f"- Vai trò & giọng văn: {prof_obj.get('persona', '')}\n"
+            f"- Xưng hô cố định (giữ khớp 100% với các câu sau): {prof_obj.get('pronoun_policy', '')}\n"
+            f"- Góc mở bài mới BẮT BUỘC dùng lần này: {chosen_angle}\n"
+            + (f"- Góc dự phòng nếu góc trên lệch nội dung: {backup_angle}\n" if backup_angle else "")
+            + (f"{hist_block}\n" if hist_block else "")
+            + f"\nThông tin video hiện tại:\n"
+            + f"- Lời gốc đoạn 1: {first_orig or '(không có)'}\n"
+            + f"- Câu mở hiện tại (bị lỗi: {'; '.join(diag.get('reasons') or [])}): \"{first_vi}\"\n"
+            + f"- 3 câu nối tiếp ngay sau đó (để giữ liền mạch & đúng món/nhân vật):\n{next_ctx or '(không có)'}\n"
+            + f"- Tiêu đề hiện tại: \"{video_title}\"\n\n"
+            + "YÊU CẦU:\n"
+            + (
+                f"1. Viết lại 'vi_text' cho câu mở đầu dài khoảng {target_words} từ (±3 từ) khớp đúng thời lượng {dur_s:.1f}s, "
+                "bám sát đúng món ăn/tình huống thật của video, giọng tự nhiên ấm áp/đúng chất Page, TUYỆT ĐỐI KHÔNG dùng 'Sống nửa đời (người) mới biết...'.\n"
+                if need_opening
+                else "1. Giữ nguyên 'vi_text' hiện tại.\n"
+            )
+            + (
+                "2. Viết lại 'video_title' (IN HOA 5–10 từ tiếng Việt mới mẻ, tránh lặp 'BÍ QUYẾT ... NGON CHUẨN VỊ') và 'video_caption' 1 câu tự nhiên.\n"
+                if need_title
+                else "2. Đặt 'video_title' và 'video_caption' giữ nguyên như cũ hoặc rỗng.\n"
+            )
+            + 'Trả về JSON chuẩn: {"vi_text": "...", "video_title": "...", "video_caption": "..."}'
+        )
+        try:
+            res = call_json_fn([polish_prompt], "Hook Polish", False)
+            if isinstance(res, dict):
+                cand_vi = reup_tts_localizer.localize_text_for_reup_tts(
+                    str(res.get("vi_text") or "").strip(),
+                    translation_mode=translation_mode,
+                )
+                cand_title = str(res.get("video_title") or "").strip()
+                cand_cap = str(res.get("video_caption") or "").strip()
+                if need_opening and cand_vi:
+                    recheck = _detect_repetitive_opening_or_title(
+                        cand_vi,
+                        first_orig,
+                        cand_title or video_title,
+                        history,
+                        sparse_visual_mode=is_sparse,
+                    )
+                    if not recheck.get("need_opening"):
+                        new_vi = cand_vi
+                        repaired_via_llm = True
+                if need_title and cand_title:
+                    new_title = cand_title
+                    repaired_via_llm = True
+                if cand_cap and (need_title or need_opening):
+                    new_caption = cand_cap
+        except Exception:
+            pass
+
+    if need_opening and (not repaired_via_llm or _detect_repetitive_opening_or_title(
+        new_vi, first_orig, new_title, history, sparse_visual_mode=is_sparse
+    ).get("need_opening")):
+        stripped = _strip_cliche_prefix_deterministically(first_vi)
+        if stripped and stripped != first_vi:
+            new_vi = stripped
+
+    if need_title and new_title == video_title:
+        tt_clean = re.sub(r"^\s*BÍ\s+QUYẾT\s+(?:LÀM\s+)?", "CÁCH LÀM ", new_title, flags=re.IGNORECASE).strip()
+        if tt_clean != new_title:
+            new_title = tt_clean
+
+    changed = (new_vi != first_vi) or (new_title != video_title)
+    if changed:
+        out_segs = [dict(s) for s in segments]
+        out_segs[0]["vi_text"] = new_vi
+        if log_cb:
+            try:
+                log_cb(f"✨ [AI Hook Polish] Đã làm mới câu mở bài / tiêu đề tránh lặp khuôn ({'; '.join(diag.get('reasons') or [])}).")
+            except Exception:
+                pass
+        return out_segs, new_title, new_caption, True
+
+    return segments, video_title, video_caption, False
+
+
 def extract_and_translate_segments(
     video_path: str,
     work_dir: str,
@@ -1764,6 +2207,9 @@ def extract_and_translate_segments(
     log_cb: Optional[Callable[[str], None]] = None,
     multi_voice_enabled: bool = False,
     align_to_audio_onsets: bool = True,
+    profile_slug: str = "",
+    exclude_job_id: str = "",
+    recent_history: Optional[Dict[str, Any]] = None,
 ) -> Dict:
     """
     Trích audio (hoặc frame nếu không có audio) để Gemini Multimodal AI:
@@ -1807,6 +2253,17 @@ def extract_and_translate_segments(
     except Exception:
         mode_desc = "Bản địa hóa tự nhiên tiếng Việt, ngắn gọn, cuốn hút."
     is_sparse_visual = bool(prof_obj.get("sparse_visual_mode"))
+    if recent_history is None:
+        recent_history = collect_recent_channel_openings(
+            profile_slug=profile_slug,
+            translation_mode=translation_mode,
+            limit=8,
+            exclude_job_id=exclude_job_id,
+        )
+    anti_repeat_block = format_recent_channel_anti_repeat_block(
+        recent_history,
+        sparse_visual_mode=is_sparse_visual,
+    )
 
     extra_note = f"\nYêu cầu thêm từ người dùng: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
     # Audio multimodal: prioritize gemini-3-flash-preview (~3s with MINIMAL thinking) ahead of slower 3.5/3.8 fallbacks (~47-69s)
@@ -1981,6 +2438,8 @@ def extract_and_translate_segments(
             chunk_guide = reup_tts_localizer.build_genz_reup_prompt_guidelines(
                 translation_mode,
                 chunk_position=chunk_position,
+                rotate_hook=(chunk_position in ("full", "opening")),
+                recent_history_block=anti_repeat_block if chunk_position in ("full", "opening") else "",
             )
             meta_line = (
                 f"4. {meta_rules} Kèm 'story_context' (1-2 câu tóm tắt bối cảnh/nhân vật/xưng hô).\n"
@@ -2135,6 +2594,7 @@ def extract_and_translate_segments(
                 translation_mode,
                 chunk_position=chunk_pos,
                 rotate_hook=(c_idx == 0),
+                recent_history_block=anti_repeat_block if c_idx == 0 else "",
             )
 
             ctx_hint = ""
@@ -2261,6 +2721,18 @@ def extract_and_translate_segments(
             for i_s, seg in enumerate(merged_segments, 1):
                 seg["id"] = i_s
                 seg["end_ms"] = min(total_dur_ms, max(seg["start_ms"] + 250, seg["end_ms"]))
+            merged_segments, meta_title, meta_caption, _ = _repair_repetitive_opening_if_needed(
+                segments=merged_segments,
+                video_title=meta_title,
+                video_caption=meta_caption,
+                history=recent_history,
+                translation_mode=translation_mode,
+                prof_obj=prof_obj,
+                call_json_fn=lambda r_parts, r_ctx, r_audio: _call_gemini_json(
+                    r_parts, context_label=r_ctx, has_audio_part=r_audio
+                ),
+                log_cb=log_cb,
+            )
             return {
                 "video_title": meta_title,
                 "video_caption": meta_caption,
@@ -2279,6 +2751,7 @@ def extract_and_translate_segments(
         translation_mode,
         chunk_position="full",
         rotate_hook=True,
+        recent_history_block=anti_repeat_block,
     )
     meta_step_full = "5." if multi_voice_enabled else "4."
     full_sheet_bytes = (
@@ -2373,7 +2846,23 @@ def extract_and_translate_segments(
                 })
         for i_s, seg in enumerate(sanitized, 1):
             seg["id"] = i_s
+        sanitized, repaired_title, repaired_cap, _ = _repair_repetitive_opening_if_needed(
+            segments=sanitized,
+            video_title=str(parsed.get("video_title") or "").strip(),
+            video_caption=str(parsed.get("video_caption") or "").strip(),
+            history=recent_history,
+            translation_mode=translation_mode,
+            prof_obj=prof_obj,
+            call_json_fn=lambda r_parts, r_ctx, r_audio: _call_gemini_json(
+                r_parts, context_label=r_ctx, has_audio_part=r_audio
+            ),
+            log_cb=log_cb,
+        )
         parsed["segments"] = sanitized
+        if repaired_title:
+            parsed["video_title"] = repaired_title
+        if repaired_cap:
+            parsed["video_caption"] = repaired_cap
         parsed["original_audio_wav"] = audio_wav if has_audio and os.path.exists(audio_wav) else ""
         return parsed
     raise RuntimeError("Gemini trả về danh sách phân đoạn thoại trống.")
@@ -2384,6 +2873,9 @@ def regenerate_reup_metadata(
     translation_mode: str = "genz_viet",
     original_title: str = "",
     custom_prompt: str = "",
+    profile_slug: str = "",
+    exclude_job_id: str = "",
+    recent_history: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Generate tone-matched SEO Title, Caption & Hashtags from dialogue segments (Gemini + local fallback)."""
     import reup_tts_localizer
@@ -2391,16 +2883,28 @@ def regenerate_reup_metadata(
 
     prof = reup_translation_profiles.get_profile(translation_mode)
     meta_rules = reup_tts_localizer.build_reup_metadata_prompt_guidelines(translation_mode)
+    if recent_history is None and (profile_slug or translation_mode):
+        recent_history = collect_recent_channel_openings(
+            profile_slug=profile_slug,
+            translation_mode=translation_mode,
+            limit=8,
+            exclude_job_id=exclude_job_id,
+        )
+    anti_repeat_meta = format_recent_channel_anti_repeat_block(
+        recent_history,
+        sparse_visual_mode=bool(prof.get("sparse_visual_mode")),
+    )
     lines = [str(s.get("vi_text") or "").strip() for s in (segments or []) if str(s.get("vi_text") or "").strip()]
     snippet = "\n".join(f"- {l}" for l in lines[:18])
     extra = f"\nYêu cầu thêm: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
+    extra_hist = f"\n{anti_repeat_meta}" if anti_repeat_meta else ""
 
     keys = _get_gemini_keys()
     if keys and (snippet or original_title):
         from google import genai
         prompt = (
             f"Bạn là chuyên gia sáng tạo tiêu đề & SEO TikTok/Reels/Shorts theo phong cách {prof.get('label', translation_mode)}.\n"
-            f"{meta_rules}{extra}\n\n"
+            f"{meta_rules}{extra}{extra_hist}\n\n"
             f"Tiêu đề nguồn tham khảo: {original_title or '(không có)'}\n"
             f"Lời thoại video:\n{snippet or '(video không lời)'}\n\n"
             'Trả về JSON chuẩn: {"video_title": "...", "video_caption": "...", "hashtags": "..."}'
@@ -4735,6 +5239,7 @@ def run_reup_pipeline(
         log_cb=lambda m: _emit_log(m),
         multi_voice_enabled=multi_voice_enabled,
         align_to_audio_onsets=align_to_audio_onsets,
+        profile_slug=str(profile_slug or ""),
     )
     default_tracker.finish_step("script")
     default_tracker.finish_step("cards")
