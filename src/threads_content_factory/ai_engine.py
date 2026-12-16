@@ -229,14 +229,20 @@ def _format_market_item_for_factory(item: Dict[str, Any]) -> Dict[str, Any]:
     media_info = extra.get("media") if isinstance(extra.get("media"), dict) else {}
     raw_text = str(item.get("text_content") or item.get("title") or "").strip()
     comments_top = extra.get("comments_top") if isinstance(extra.get("comments_top"), list) else []
+    try:
+        from market_intelligence.normalizer import is_promotional_comment as _is_promo_cmt
+    except Exception:
+        _is_promo_cmt = lambda _t: False
     compact_comments: List[str] = []
-    for c in comments_top[:4]:
+    for c in comments_top:
         if isinstance(c, dict):
             ctext = str(c.get("text") or c.get("content") or "").strip()
         else:
             ctext = str(c or "").strip()
-        if ctext:
+        if ctext and not _is_promo_cmt(ctext):
             compact_comments.append(ctext[:160])
+            if len(compact_comments) >= 4:
+                break
 
     return {
         "id": str(item.get("id") or ""),

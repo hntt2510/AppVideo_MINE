@@ -359,6 +359,84 @@ def normalize_threads_media(item: Dict[str, Any]) -> List[Dict[str, Any]]:
     return photos
 
 
+_PROMO_DOMAIN_RE = re.compile(
+    r"(?:https?://)?(?:[a-z0-9-]+\.)?(?:"
+    r"s\.shopee\.vn|shope\.ee|shp\.ee|shopee\.vn|lazada\.vn|s\.lazada\.vn|tiki\.vn|"
+    r"vt\.tiktok\.com|tiktok\.com/t/|rgl\.ink|kol\.eco|beacons\.ai|bio\.link|linktr\.ee|bit\.ly|tinyurl\.com"
+    r")\b",
+    re.IGNORECASE,
+)
+_PROMO_PHRASE_RE = re.compile(
+    r"(?:xin phép chủ\s*(?:tus|bài|thớt)|(?:em|mình|t)\s*gắn link|"
+    r"nguyện seeding|seeding cả đời|link mua\s*(?:hàng|ở)|link sản phẩm|link ở bio|"
+    r"chốt đơn(?:\s*ngay)?|lên đơn|inbox\s*(?:tư vấn|đặt hàng|e|em)|ib\s*(?:tư vấn|đặt|giá|e|em)|"
+    r"ghé\s*(?:e|em|shop|sốp|tiệm)\s*(?:lựa|xem|mua|ủng hộ)?|"
+    r"khách biết tới|ủn mông cho\s*(?:sốp|shop)|ship toàn quốc|tuyển sỉ|sỉ\s*lẻ)",
+    re.IGNORECASE,
+)
+_GENERIC_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_COMMERCIAL_CONTEXT_RE = re.compile(
+    r"(?:\b(?:link|shop|sốp|brand|seeding|voucher|sale|giá|mua|váy|áo|giày|túi|son|kem|mỹ phẩm)\b|tiền trăm|tiền chục|giỏ hàng)",
+    re.IGNORECASE,
+)
+_PRICE_SLANG_RE = re.compile(r"\b\d{2,4}\s*(?:k|ka|cành)\b", re.IGNORECASE)
+_SELLER_REF_RE = re.compile(
+    r"(?:\bsốp\b|\b(?:shop|tiệm|bên|nhà)\s*(?:e|em|mình|tui)\b)",
+    re.IGNORECASE,
+)
+_INVENTORY_RE = re.compile(
+    r"(?:\b\d+\s*mẫu\b|\bmẫu\s*(?:xinh|mới|đẹp)\b|\bđủ\s*(?:size|màu)\b|\bhàng có sẵn\b|\bkhách\b)",
+    re.IGNORECASE,
+)
+_SELLER_CTA_RE = re.compile(
+    r"(?:\b(?:ghé|lựa|freeship|ship|voucher|sale)\b|\binbox\b|\bib\b|\bzalo\b)",
+    re.IGNORECASE,
+)
+
+
+_SHOP_USERNAME_RE = re.compile(
+    r"(?:^|[._-])(?:shop|store|official|matcha|coffee|tea|baby|beauty|boutique|"
+    r"cosmetic|bakery|mart|clothes|fashion|decor|jewelry|skincare|perfume|order|auth|"
+    r"authentic|clothing|skincare|nail|spa|clinic|studio)(?:$|[-._\d])",
+    re.IGNORECASE,
+)
+
+
+def is_promotional_comment(
+    text: Optional[str],
+    username: Optional[str] = None,
+    has_media: bool = False,
+) -> bool:
+    """Return True if a comment is affiliate/seeding/product-promo spam."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if _PROMO_DOMAIN_RE.search(s):
+        return True
+    if _PROMO_PHRASE_RE.search(s):
+        return True
+    if _GENERIC_URL_RE.search(s) and _COMMERCIAL_CONTEXT_RE.search(s):
+        return True
+    uname = (username or "").strip().lstrip("@")
+    words = [w for w in re.split(r"\s+", s) if w]
+    if uname and _SHOP_USERNAME_RE.search(uname) and (has_media or len(words) <= 8):
+        return True
+    if has_media and len(words) <= 5:
+        return True
+    signals = 0
+    if _PRICE_SLANG_RE.search(s):
+        signals += 1
+    if _SELLER_REF_RE.search(s):
+        signals += 1
+    if _INVENTORY_RE.search(s):
+        signals += 1
+    if _SELLER_CTA_RE.search(s):
+        signals += 1
+    if signals >= 2:
+        return True
+    return False
+
+
 def normalize_threads_comments(item: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """Keep usable ranked comments separate from the unchanged source post."""
     crawl = item.get("comments_crawl") if isinstance(item.get("comments_crawl"), dict) else None
@@ -370,7 +448,15 @@ def normalize_threads_comments(item: Dict[str, Any]) -> Tuple[Optional[Dict[str,
         return crawl, []
     comments = []
     for raw in raw_comments:
-        if not isinstance(raw, dict) or not _clean_str(raw.get("text")):
+        if not isinstance(raw, dict):
+            continue
+        cmt_text = _clean_str(raw.get("text"))
+        cmt_media = normalize_threads_media(raw)
+        if not cmt_text or is_promotional_comment(
+            cmt_text,
+            username=_clean_str(raw.get("username")),
+            has_media=bool(cmt_media),
+        ):
             continue
         if str(raw.get("media_type") or raw.get("type") or "").strip().lower() == "video":
             continue
@@ -386,7 +472,6 @@ def normalize_threads_comments(item: Dict[str, Any]) -> Tuple[Optional[Dict[str,
             if av_str and av_str.startswith(("https://", "http://")):
                 av_url = av_str
                 break
-        cmt_media = normalize_threads_media(raw)
         comments.append({
             "comment_id": _clean_str(raw.get("comment_id")),
             "username": _clean_str(raw.get("username")),

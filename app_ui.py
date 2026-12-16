@@ -13555,6 +13555,41 @@ HTML_TEMPLATE = """
           };
           return { isUnverified, text };
         },
+        isPromotionalComment(text, username = '', hasMedia = false) {
+          const s = String(text || '').trim().toLowerCase();
+          if (!s) return false;
+          const promoDomains = [
+            's.shopee.vn', 'shope.ee', 'shp.ee', 'shopee.vn', 'lazada.vn', 's.lazada.vn', 'tiki.vn',
+            'vt.tiktok.com', 'tiktok.com/t/', 'rgl.ink', 'kol.eco', 'beacons.ai', 'bio.link', 'linktr.ee', 'bit.ly', 'tinyurl.com'
+          ];
+          if (promoDomains.some(d => s.includes(d))) return true;
+          const promoPhrases = [
+            'xin phép chủ tus', 'xin phép chủ bài', 'xin phép thớt',
+            'gắn link', 'nguyện seeding', 'seeding cả đời',
+            'link mua hàng', 'link sản phẩm', 'link ở bio',
+            'chốt đơn', 'lên đơn', 'inbox tư vấn', 'ib tư vấn', 'ib đặt',
+            'ghé e lựa', 'ghé em lựa', 'ghé shop', 'ghé sốp', 'ghé tiệm',
+            'khách biết tới', 'ủn mông cho sốp', 'ủn mông cho shop',
+            'ship toàn quốc', 'tuyển sỉ', 'sỉ lẻ'
+          ];
+          if (promoPhrases.some(p => s.includes(p))) return true;
+          const hasUrl = /https?:[/][/]/.test(s);
+          if (hasUrl && ['link', 'shop', 'sốp', 'brand', 'seeding', 'voucher', 'sale', 'giá', 'mua', 'váy', 'áo', 'giày', 'túi', 'giỏ hàng', 'tiền trăm'].some(k => s.includes(k))) {
+            return true;
+          }
+          const uname = String(username || '').trim().toLowerCase().replace(/^@/, '');
+          const words = s.split(/[ ]+/).filter(Boolean);
+          const shopNameRe = /(^|[._-])(shop|store|official|matcha|coffee|tea|baby|beauty|boutique|cosmetic|bakery|mart|clothes|fashion|decor|jewelry|skincare|perfume|order|auth|authentic|clothing|nail|spa|clinic|studio)($|[._-]|[0-9])/;
+          if (uname && shopNameRe.test(uname) && (hasMedia || words.length <= 8)) return true;
+          if (hasMedia && words.length <= 5) return true;
+          let signals = 0;
+          if (/[0-9]{2,4}[ ]*(k|ka|cành)([^a-z]|$)/.test(s)) signals += 1;
+          if (/(^|[^a-z])(sốp|shop e|shop em|shop mình|tiệm e|tiệm em|bên e |bên em |nhà e |nhà em )/.test(s)) signals += 1;
+          if (/([0-9]+[ ]*mẫu|mẫu xinh|mẫu mới|đủ size|đủ màu|hàng có sẵn|khách)/.test(s)) signals += 1;
+          if (/(ghé|lựa|freeship|inbox|zalo|voucher|sale)/.test(s)) signals += 1;
+          if (signals >= 2) return true;
+          return false;
+        },
         useMarketItemInStudio(item) {
           if (item && item.is_duplicate) {
             const label = item.lifecycle_label || item.lifecycle_status || 'Đã xử lý';
@@ -13567,7 +13602,7 @@ HTML_TEMPLATE = """
           const meta = item.extra_meta || {};
           const rawAuthor = String(item.author_handle || meta.author_handle || 'threads_user').replace(/^@/, '');
           const rawComments = (item.platform === 'threads' && meta.comments_crawl?.status !== 'failed')
-            ? (meta.comments_top || [])
+            ? (meta.comments_top || []).filter(c => c && !this.isPromotionalComment(c.text, c.username, (c.media || []).some(m => m && m.type !== 'video')))
             : [];
           const voicePost = this.resolveCastingVoice('author', this.authorVoiceInput || 'capcut:BV075_streaming');
           const postUrl = String(item.url || meta.post_url || '');
@@ -13607,7 +13642,7 @@ HTML_TEMPLATE = """
               sfx: this._detectCommentEmotionAndMeme(c.text).sfx,
               voice_id: this.resolveCastingVoice(`commenter_${(idx % 8) + 1}`, 'capcut:BV074_streaming'),
               meme_file: this._detectCommentEmotionAndMeme(c.text).meme_file,
-              media: (c.media || []).filter(m => m && m.type !== 'video').map(m => ({ ...m, selected: true })),
+              media: (c.media || []).filter(m => m && m.type !== 'video').map(m => ({ ...m, selected: false })),
               selected: idx < 6
             })).filter(c => c.content)
           };
