@@ -13644,7 +13644,12 @@ HTML_TEMPLATE = """
               meme_file: this._detectCommentEmotionAndMeme(c.text).meme_file,
               media: (c.media || []).filter(m => m && m.type !== 'video').map(m => ({ ...m, selected: false })),
               selected: idx < 6
-            })).filter(c => c.content)
+            })).filter(c => {
+              if (!c.content) return false;
+              const wordCount = c.content.split(/[ ]+/).filter(Boolean).length;
+              const hasSelectedMedia = (c.media || []).some(m => m && m.selected !== false);
+              return wordCount > 3 || hasSelectedMedia;
+            }).map((c, i) => ({ ...c, selected: i < 6 }))
           };
           this.settings.platform = 'threads';
           this.settings.layout_preset = 'threads_split_meme';
