@@ -1334,6 +1334,29 @@ def compose_video(bg_video: str, audio_path: str, timeline: list[dict],
     except Exception:
         best_enc = "libx264"
 
+    def _filter_script_flag(ffmpeg_exe: str) -> str:
+        try:
+            import re as _re
+            ver = subprocess.run([ffmpeg_exe, "-version"], capture_output=True, text=True, timeout=5)
+            m = _re.search(r"ffmpeg version\s+(\d+)\.", ver.stdout or "")
+            if m and int(m.group(1)) < 7:
+                return "-filter_complex_script"
+        except Exception:
+            pass
+        return "-/filter_complex"
+
+    filter_script_path = None
+    if len(filter_complex) > 1500:
+        import tempfile
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".txt", prefix="ffmpeg_filter_studio_", encoding="utf-8", delete=False
+        ) as ff_f:
+            ff_f.write(filter_complex)
+            filter_script_path = ff_f.name
+        fc_args = [_filter_script_flag(exe), filter_script_path]
+    else:
+        fc_args = ["-filter_complex", filter_complex]
+
     def _build_studio_cmd(use_enc: str):
         if use_enc == "h264_nvenc":
             v_enc_args = ["-c:v", "h264_nvenc", "-preset", "fast", "-cq", str(video_crf)]
@@ -1346,7 +1369,7 @@ def compose_video(bg_video: str, audio_path: str, timeline: list[dict],
         return [
             exe, "-y",
             *inputs,
-            "-filter_complex", filter_complex,
+            *fc_args,
             "-map", prev_stream,
             "-map", "1:a",
             "-r", str(fps),
@@ -1362,14 +1385,21 @@ def compose_video(bg_video: str, audio_path: str, timeline: list[dict],
             output_path
         ]
 
-    tracker.log(f"⏳ FFmpeg đang render video Studio ({best_enc}, {fps} FPS, CRF {video_crf}, BT.709, Slide-Up Animation)...")
-    res = tracker.run_cancellable_subprocess(_build_studio_cmd(best_enc), text=True)
-    if res.returncode != 0 and best_enc != "libx264":
-        tracker.log(f"⚠️ Encoder {best_enc} lỗi ({res.stderr[-200:]}), chuyển fallback sang libx264 (CPU)...")
-        res = tracker.run_cancellable_subprocess(_build_studio_cmd("libx264"), text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg composite lỗi:\n{res.stderr[-1000:]}")
-    tracker.log(f"✅ FFmpeg xuất video chất lượng cao thành công: {output_path}")
+    try:
+        tracker.log(f"⏳ FFmpeg đang render video Studio ({best_enc}, {fps} FPS, CRF {video_crf}, BT.709, Slide-Up Animation)...")
+        res = tracker.run_cancellable_subprocess(_build_studio_cmd(best_enc), text=True)
+        if res.returncode != 0 and best_enc != "libx264":
+            tracker.log(f"⚠️ Encoder {best_enc} lỗi ({res.stderr[-200:]}), chuyển fallback sang libx264 (CPU)...")
+            res = tracker.run_cancellable_subprocess(_build_studio_cmd("libx264"), text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"FFmpeg composite lỗi:\n{res.stderr[-1000:]}")
+        tracker.log(f"✅ FFmpeg xuất video chất lượng cao thành công: {output_path}")
+    finally:
+        if filter_script_path and os.path.exists(filter_script_path):
+            try:
+                os.unlink(filter_script_path)
+            except OSError:
+                pass
 
 
 def run_pipeline(post=None, bg_mode: str = None, card_theme: str = None,
