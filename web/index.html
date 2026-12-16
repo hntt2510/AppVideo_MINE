@@ -10893,6 +10893,29 @@
           }
           return '/api/avatar_file/female_office_1.jpg';
         },
+        getMarketMediaThumbUrl(media) {
+          if (!media) return '';
+          if (typeof media === 'string') {
+            const raw = media.trim();
+            if (!raw) return '';
+            if (raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('/') || raw.startsWith('data:')) {
+              return raw;
+            }
+            return '/api/market/media/' + encodeURIComponent(raw);
+          }
+          const fid = String(media.drive_file_id || '').trim();
+          if (fid) return '/api/market/media/' + encodeURIComponent(fid);
+          const driveLink = String(media.drive_link || '').trim();
+          if (driveLink) {
+            const m = driveLink.match(/[/]d[/]([A-Za-z0-9_-]{15,})/) || driveLink.match(/[?&]id=([A-Za-z0-9_-]{15,})/);
+            if (m && m[1]) return '/api/market/media/' + encodeURIComponent(m[1]);
+          }
+          const url = String(media.thumb_url || media.thumbnail_url || media.url || media.src || '').trim();
+          if (url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/') || url.startsWith('data:'))) {
+            return url;
+          }
+          return '';
+        },
         async loadAvatarGallery() {
           try {
             const res = await fetch('/api/avatar_gallery');
