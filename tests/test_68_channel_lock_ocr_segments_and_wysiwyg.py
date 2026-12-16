@@ -62,7 +62,11 @@ def test_channel_lock_dispatch_and_job_profile_switch(tmp_path, monkeypatch):
     monkeypatch.setattr(reup_studio.service, "start_job_async", lambda *a, **kw: None)
     monkeypatch.setattr(reup_studio, "start_render_async", lambda *a, **kw: None)
     monkeypatch.setattr(reup_studio, "run_prepare_stage", lambda jid, **kw: reup_studio.get_job(jid, work_root=work_root))
-    monkeypatch.setattr(reup_studio, "run_render_stage", lambda jid, **kw: reup_studio.get_job(jid, work_root=work_root))
+    monkeypatch.setattr(
+        reup_studio,
+        "run_render_stage",
+        lambda jid, **kw: reup_studio.job_store.update_job(jid, {"status": "done"}, work_root=work_root),
+    )
 
     store = CreatorReupStore(data_dir=str(tmp_path / "cr_lock"))
     vk = "douyin:7645198168321248562"

@@ -806,6 +806,8 @@ def run_prepare_stage(
                         tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                         ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
                         max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                        src_w=int(cur_job.get("source_width") or 0),
+                        src_h=int(cur_job.get("source_height") or 0),
                     )
                 except Exception as det_exc:
                     job_store.append_log(job_id, f"⚠️ AI OCR lỗi nhẹ ({det_exc})", work_root=work_root)
@@ -973,6 +975,8 @@ def run_prepare_stage(
                     tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                     ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
                     max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                    src_w=int(cur_job.get("source_width") or 0),
+                    src_h=int(cur_job.get("source_height") or 0),
                 )
                 ocr_samples_existing = list(detected_band_out.get("ocr_sample_frames") or ocr_samples_existing)
                 mask_boxes_out = list(detected_band_out.get("mask_boxes") or [])
@@ -1009,6 +1013,8 @@ def run_prepare_stage(
                     segments=segs,
                     ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
                     max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                    src_w=int(cur_job.get("source_width") or 0),
+                    src_h=int(cur_job.get("source_height") or 0),
                 )
                 if refined_band and refined_band.get("dynamic_mask_tracks"):
                     detected_band_out = refined_band
@@ -1384,6 +1390,8 @@ def run_render_stage(
                         tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                         ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
                         max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                        src_w=int(job.get("source_width") or 0),
+                        src_h=int(job.get("source_height") or 0),
                     )
                     if det_r.get("detected"):
                         dyn_tracks = list(det_r.get("dynamic_mask_tracks") or [])

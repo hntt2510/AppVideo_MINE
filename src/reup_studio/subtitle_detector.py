@@ -47,6 +47,64 @@ def _box_y_center(box: Dict[str, Any]) -> float:
         return 0.0
 
 
+def _effective_single_line_max_height(
+    max_sub_height: float,
+    *,
+    src_w: int = 0,
+    src_h: int = 0,
+) -> float:
+    """Scale 1-line vertical height cap fairly for landscape sources inside a 9:16 canvas."""
+    base = max(0.055, min(0.22, float(max_sub_height or 0.09)))
+    if int(src_w or 0) > int(src_h or 0) > 0:
+        aspect = float(src_w) / float(src_h)
+        return round(min(0.145, max(base, base * (aspect ** 0.75))), 4)
+    return round(base, 4)
+
+
+def _probe_video_dimensions(video_path: str, frames: Optional[List[Path]] = None) -> Tuple[int, int]:
+    """Read `(width, height)` cheaply from already extracted frames or OpenCV header."""
+    for fp in (frames or []):
+        try:
+            from PIL import Image
+            with Image.open(fp) as im:
+                w, h = im.size
+                if w > 0 and h > 0:
+                    return int(w), int(h)
+        except Exception:
+            continue
+    try:
+        import cv2
+        cap = cv2.VideoCapture(str(video_path))
+        if cap.isOpened():
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            cap.release()
+            if w > 0 and h > 0:
+                return w, h
+        cap.release()
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _is_corner_disclaimer_box(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    text: str,
+) -> bool:
+    """Detect tiny edge copyright/source disclaimers (e.g. `*部分素材来源于网络` at extreme bottom corner)."""
+    bw = max(0.0, float(x2) - float(x1))
+    bh = max(0.0, float(y2) - float(y1))
+    t = str(text or "").strip()
+    if any(tok in t for tok in ("素材来源", "部分素材", "来源于网络", "仅供娱乐", "纯属虚构")):
+        return y1 >= 0.88 and bh <= 0.065
+    if y1 >= 0.92 and y2 >= 0.935 and bh <= 0.055 and bw <= 0.36 and (x1 >= 0.62 or x2 <= 0.38):
+        return True
+    return False
+
+
 def _is_sparse_or_note_only_detections(
     dynamic_tracks: List[Dict[str, Any]],
     summary_boxes: List[Dict[str, Any]],
@@ -888,8 +946,13 @@ def _detect_sub_in_strip_numpy(
                 results = reader.readtext(strip_rgb, detail=1, paragraph=False)
             if anchor_box:
                 anchor_yc = float(anchor_box.get("y_percent") or 0.72) + float(anchor_box.get("height_percent") or 0.08) * 0.5
+                anchor_h = max(0.04, float(anchor_box.get("height_percent") or 0.08))
+                anchor_sample = str(anchor_box.get("sample_text") or "")
+                require_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in anchor_sample) or not anchor_sample
             else:
                 anchor_yc = 0.76
+                anchor_h = 0.08
+                require_cjk = True
             valid_hits: List[Tuple[float, float, float, float, str, float]] = []
             for box, txt, conf in (results or []):
                 c_val = float(conf or 0.0)
@@ -910,16 +973,30 @@ def _detect_sub_in_strip_numpy(
                 # Reject tall vertical edge noise (e.g. scissors, rulers, bottle seams)
                 if bh > 0.14 and bw < bh * 1.15:
                     continue
+                if _is_corner_disclaimer_box(x1, y1_full, x2, y2_full, t_clean):
+                    continue
+                # Reject tiny/narrow phone & app UI button labels sitting well outside active subtitle baseline
+                if anchor_box and (
+                    (bh < max(0.025, anchor_h * 0.45) and abs(yc - anchor_yc) > max(0.05, anchor_h * 0.65))
+                    or (bw < 0.11 and abs(yc - anchor_yc) > max(0.075, anchor_h * 0.85))
+                ):
+                    continue
                 cjk_count = sum(1 for ch in t_clean if "\u4e00" <= ch <= "\u9fff")
                 has_cjk = cjk_count > 0
                 non_ws = [ch for ch in t_clean if not ch.isspace()]
                 cjk_ratio = cjk_count / float(max(1, len(non_ws)))
-                # Reject short non-CJK product-label artifacts ('C', '1', '|') and noisy low-conf mixed-ASCII tokens (e.g. T-shirt brand prints like 'BALENCIAGA' -> '醮o ?蕙W7[园', '0A13I3赝任吧')
+                # Reject short non-CJK product-label artifacts ('C', '1', '|') and brand prints ('OPPO', 'HONOR', 'BALENCIAGA')
                 if not has_cjk and len(t_clean) <= 2:
                     continue
+                if not has_cjk and require_cjk:
+                    # Allow pure English/digit line ONLY if wide and directly on subtitle row (e.g. "T OSMO POCKET3")
+                    if not (c_val >= 0.45 and bw >= 0.24 and abs(yc - anchor_yc) <= 0.045):
+                        continue
+                on_anchor_row = bool(anchor_box) and abs(yc - anchor_yc) <= max(0.048, anchor_h * 0.70)
                 if has_cjk and c_val < 0.15 and cjk_count < 2:
                     continue
-                if has_cjk and c_val < 0.22 and cjk_ratio < 0.5:
+                # Mixed model/brand + Chinese subtitle on active anchor row (e.g. "Vivo Y500的简易模式") has low CJK ratio
+                if has_cjk and c_val < 0.22 and cjk_ratio < 0.5 and not (on_anchor_row and bw >= 0.18 and cjk_count >= 2):
                     continue
                 band_tol = 0.042 if c_val < 0.25 else 0.14
                 if has_cjk and bw >= 0.08 and bw >= bh * 1.10 and abs(yc - anchor_yc) <= band_tol:
@@ -1064,8 +1141,10 @@ def _stabilize_hybrid_anchor_tracks(
     anchor_box: Optional[Dict[str, Any]] = None,
     segments: Optional[List[Dict[str, Any]]] = None,
     char_width_pct: Optional[float] = None,
+    src_w: int = 0,
+    src_h: int = 0,
 ) -> List[Dict[str, Any]]:
-    """Hybrid Anchor-Lock stabilizer: hug per-line CJK boxes, pad edge characters from transcript length, insure continuous speech lines, and suppress silent gaps."""
+    """Hybrid Anchor-Lock stabilizer: lock top & bottom CJK bounds, adapt height cap to source aspect ratio, insure continuous lines."""
     if not tracks:
         return []
     ordered = _merge_adjacent_dynamic_tracks(tracks)
@@ -1110,21 +1189,47 @@ def _stabilize_hybrid_anchor_tracks(
         return best_len, best_cjk
 
     eff_char_w = float(char_width_pct or _estimate_char_width_pct(tracks))
+    eff_cap_h = _effective_single_line_max_height(max_sub_height, src_w=src_w, src_h=src_h)
 
-    # 1. Compute slim 1-line anchor stats across reliable single-line hits (excluding conf < 0.25 noise outliers)
+    # 1. Compute 1-line anchor top AND bottom bounds across reliable CJK single-line hits
     raw_single = [t for t in tracks if int(t.get("line_count") or 1) <= 1] or tracks
-    reliable_single = [t for t in raw_single if float(t.get("confidence") or 0.0) >= 0.25]
+    reliable_cjk_single = [
+        t for t in raw_single
+        if float(t.get("confidence") or 0.0) >= 0.25
+        and _box_y_center(t) >= MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT
+        and (any("\u4e00" <= ch <= "\u9fff" for ch in str(t.get("sample_text") or "")) or not str(t.get("sample_text") or "").strip())
+    ]
+    reliable_single = reliable_cjk_single or [
+        t for t in raw_single if float(t.get("confidence") or 0.0) >= 0.25 and _box_y_center(t) >= MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT
+    ] or [t for t in raw_single if float(t.get("confidence") or 0.0) >= 0.25]
     single_hits = reliable_single or ([t for t in ordered if int(t.get("line_count") or 1) <= 1] or ordered)
     y1s = [float(t["y_percent"]) for t in single_hits]
+    y2s = [float(t["y_percent"]) + float(t["height_percent"]) for t in single_hits]
     hs = [float(t["height_percent"]) for t in single_hits]
     x1s = [float(t["x_percent"]) for t in single_hits]
     x2s = [float(t["x_percent"]) + float(t["width_percent"]) for t in single_hits]
     cxs = [(float(t["x_percent"]) + float(t["width_percent"]) * 0.5) for t in single_hits]
 
-    anc_y = max(0.45, _percentile_sorted(y1s, 0.40))
-    anc_h = max(0.056, min(float(max_sub_height or 0.09), 0.072, _percentile_sorted(hs, 0.55) + 0.004))
-    if anc_y + anc_h > 0.96:
-        anc_y = max(0.45, 0.96 - anc_h)
+    measured_p80_h = _percentile_sorted(hs, 0.80)
+    # Allow verified taller CJK single-line glyphs (common on 16:9 videos) without bloating slim portrait boxes
+    if int(src_w or 0) > int(src_h or 0) > 0:
+        smart_cap_h = max(eff_cap_h, min(0.145, measured_p80_h + 0.008))
+    elif len(reliable_cjk_single) >= 2 and measured_p80_h > 0.078:
+        smart_cap_h = min(0.125, measured_p80_h + 0.006)
+    else:
+        smart_cap_h = min(eff_cap_h, max(0.072, measured_p80_h + 0.004))
+
+    anc_y1 = max(0.45, _percentile_sorted(y1s, 0.25))
+    anc_y2 = min(0.97, _percentile_sorted(y2s, 0.85))
+    anc_span = max(0.056, anc_y2 - anc_y1)
+    anc_h = max(0.056, min(smart_cap_h, anc_span + 0.002))
+    # Preserve bottom descender coverage if anc_h is clamped smaller than anc_span
+    if anc_h < anc_span:
+        anc_y = max(0.45, anc_y2 - anc_h)
+    else:
+        anc_y = anc_y1
+    if anc_y + anc_h > 0.97:
+        anc_y = max(0.45, 0.97 - anc_h)
 
     anc_cx = _percentile_sorted(cxs, 0.50) if cxs else 0.50
     if abs(anc_cx - 0.50) <= 0.06:
@@ -1136,7 +1241,7 @@ def _stabilize_hybrid_anchor_tracks(
         anc_x2 = max(anc_x2, 0.72)
     anc_w = max(0.32, min(0.78, anc_x2 - anc_x1))
 
-    # 2. Hug each 1-line hit cleanly (+2.4% safety horizontal margin & protect edge characters using original_text length)
+    # 2. Hug each 1-line hit cleanly, locking BOTH top & bottom bounds instead of shifting up & chopping bottoms
     padded: List[Dict[str, Any]] = []
     for t in ordered:
         nt = dict(t)
@@ -1146,13 +1251,20 @@ def _stabilize_hybrid_anchor_tracks(
         w = float(nt["width_percent"])
         h = float(nt["height_percent"])
         conf_v = float(nt.get("confidence") or 0.0)
+        samp_txt = str(nt.get("sample_text") or "")
+        has_cjk_samp = any("\u4e00" <= ch <= "\u9fff" for ch in samp_txt)
         ws_t = float(nt.get("start_sec") or 0.0)
         we_t = float(nt.get("end_sec") or (ws_t + 0.5))
         if lc <= 1:
             seg_chars, seg_cjk = _max_chars_in(ws_t, we_t) if valid_segs else (0, 0)
-            samp_non_ws = len("".join(str(nt.get("sample_text") or "").split()))
-            eff_chars = max(seg_chars, samp_non_ws) if seg_cjk > 0 or "\u4e00" <= str(nt.get("sample_text") or "")[:1] <= "\u9fff" else seg_chars
-            if abs(y - anc_y) > 0.030 and conf_v < 0.28:
+            samp_non_ws = len("".join(samp_txt.split()))
+            eff_chars = max(seg_chars, samp_non_ws) if seg_cjk > 0 or has_cjk_samp else seg_chars
+            # Snap non-CJK/low-conf or narrow off-row UI chips (e.g. phone logos, '切换中' at y=0.68) back onto true CJK subtitle baseline
+            off_row_outlier = (
+                (abs(y - anc_y) > 0.030 and conf_v < 0.28)
+                or (abs((y + h * 0.5) - (anc_y + anc_h * 0.5)) > 0.085 and (not has_cjk_samp or w < 0.18))
+            )
+            if off_row_outlier:
                 nx, ny, nw, nh = anc_x1, anc_y, anc_w, anc_h
             else:
                 nx = max(0.03, x - 0.024)
@@ -1161,8 +1273,16 @@ def _stabilize_hybrid_anchor_tracks(
                     nx = min(nx, 0.28)
                     nx2 = max(nx2, 0.72)
                 nw = min(1.0 - nx, nx2 - nx)
-                nh = max(0.056, min(float(max_sub_height or 0.09), 0.072, h + 0.004))
-                ny = anc_y if abs(y - anc_y) <= 0.035 else y
+                t_y1 = y
+                t_y2 = y + h
+                if abs(y - anc_y) <= 0.040 or abs(t_y2 - (anc_y + anc_h)) <= 0.040:
+                    u_y1 = min(t_y1, anc_y)
+                    u_y2 = max(t_y2, anc_y + anc_h)
+                else:
+                    u_y1 = t_y1
+                    u_y2 = t_y2 + 0.004
+                nh = max(0.056, min(smart_cap_h, u_y2 - u_y1))
+                ny = max(0.45, u_y2 - nh) if (u_y2 - u_y1) > nh else u_y1
             if eff_chars >= 4 and (seg_cjk >= 2 or valid_segs):
                 min_phys_w = min(0.90, max(0.18, eff_chars * eff_char_w + 0.058))
                 if nw < min_phys_w:
@@ -1282,12 +1402,13 @@ def _stabilize_hybrid_anchor_tracks(
         if same_lines and int(cur.get("line_count") or 1) <= 1 and gap <= 0.10 and dy <= 0.015 and dw <= 0.06:
             x1 = min(float(prev["x_percent"]), float(cur["x_percent"]))
             y1 = min(float(prev["y_percent"]), float(cur["y_percent"]))
+            y2 = max(float(prev["y_percent"]) + float(prev["height_percent"]), float(cur["y_percent"]) + float(cur["height_percent"]))
             x2 = max(float(prev["x_percent"]) + float(prev["width_percent"]), float(cur["x_percent"]) + float(cur["width_percent"]))
             prev["end_sec"] = round(max(float(prev["end_sec"]), float(cur["end_sec"])), 2)
             prev["x_percent"] = round(x1, 3)
             prev["y_percent"] = round(y1, 3)
             prev["width_percent"] = round(min(1.0 - x1, x2 - x1), 3)
-            prev["height_percent"] = round(min(0.074, max(float(prev["height_percent"]), float(cur["height_percent"]))), 3)
+            prev["height_percent"] = round(min(smart_cap_h, max(float(prev["height_percent"]), float(cur["height_percent"]), y2 - y1)), 3)
         else:
             smoothed.append(dict(cur))
     return smoothed
@@ -1301,14 +1422,21 @@ def _track_dynamic_subtitles(
     segments: Optional[List[Dict[str, Any]]] = None,
     use_easyocr: bool = True,
     max_sub_height_percent: float = 0.09,
+    src_w: int = 0,
+    src_h: int = 0,
 ) -> List[Dict[str, Any]]:
     """Track subtitle appearance & tight 1..3-line geometry over time ('cắt theo khung chữ, hết câu dài về 1 dòng')."""
     probes = _build_temporal_probes(duration_sec, segments=segments)
     if not probes:
         return []
-    frames_map = _read_frames_at_timestamps(video_path, [p[0] for p in probes])
+    probe_max_w = 960 if (int(src_w or 0) > int(src_h or 0) > 0) else 640
+    frames_map = _read_frames_at_timestamps(video_path, [p[0] for p in probes], max_width=probe_max_w)
     if not frames_map:
         return []
+    if (not src_w or not src_h) and frames_map:
+        sample_arr = next(iter(frames_map.values()))
+        if hasattr(sample_arr, "shape") and len(sample_arr.shape) >= 2:
+            src_h, src_w = int(sample_arr.shape[0]), int(sample_arr.shape[1])
 
     ay = float(anchor_box.get("y_percent") or 0.72)
     ah = float(anchor_box.get("height_percent") or 0.08)
@@ -1334,14 +1462,14 @@ def _track_dynamic_subtitles(
             continue
         strip_rgb = rgb[py0:py1, :]
 
-        # Fast pixel-diff skip ONLY within consecutive windows < 1.8s (avoid reusing stale short boxes across long segments)
+        # Fast pixel-diff skip ONLY within short static windows (<= 1.2s) so changing subtitle lines always re-detect
         det: Optional[Dict[str, Any]] = None
         cur_sig = None
         try:
             import cv2
             import numpy as np
             cur_sig = cv2.resize(cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2GRAY), (96, 40), interpolation=cv2.INTER_AREA)
-            if prev_sig is not None and (we - ws) <= 3.0 and float(np.mean(cv2.absdiff(prev_sig, cur_sig))) < 2.2:
+            if prev_sig is not None and (we - ws) <= 1.2 and float(np.mean(cv2.absdiff(prev_sig, cur_sig))) < 1.3:
                 det = dict(prev_det) if prev_det is not None else None
             else:
                 det = _detect_sub_in_strip_numpy(
@@ -1372,7 +1500,7 @@ def _track_dynamic_subtitles(
     # Rescue missed fade/transition windows using batched 30% & 72% probe points
     if missed_windows:
         all_alt_ts = [t for alt_ts, _, _ in missed_windows for t in alt_ts]
-        alt_frames = _read_frames_at_timestamps(video_path, all_alt_ts)
+        alt_frames = _read_frames_at_timestamps(video_path, all_alt_ts, max_width=probe_max_w)
         for alt_ts, ws, we in missed_windows:
             det_alt: Optional[Dict[str, Any]] = None
             for alt_t in alt_ts:
@@ -1404,6 +1532,8 @@ def _track_dynamic_subtitles(
         anchor_box=anchor_box,
         segments=segments,
         char_width_pct=char_w,
+        src_w=src_w,
+        src_h=src_h,
     )
 
 
@@ -1420,6 +1550,8 @@ def detect_subtitle_band(
     tracking_mode: str = "auto",
     ignore_watermarks: bool = True,
     max_sub_height_percent: float = 0.09,
+    src_w: int = 0,
+    src_h: int = 0,
 ) -> Dict[str, Any]:
     """Detect text/subtitle regions and optionally track dynamic subtitles over time."""
     if not video_path or not os.path.exists(video_path):
@@ -1437,6 +1569,8 @@ def detect_subtitle_band(
     frames = _extract_sample_frames(video_path, detect_dir, duration_sec=duration_sec, ffmpeg_exe=ffmpeg_exe)
     if not frames:
         return {"detected": False, "source": "no_frames", "mask_boxes": [], "dynamic_mask_tracks": []}
+    if not src_w or not src_h:
+        src_w, src_h = _probe_video_dimensions(video_path, frames)
 
     eng = (ocr_engine or "auto").strip().lower()
     tmode = (tracking_mode or "static_sub_only").strip().lower()
@@ -1567,10 +1701,12 @@ def detect_subtitle_band(
             segments=segments,
             use_easyocr=use_easyocr,
             max_sub_height_percent=max_sub_height_percent,
+            src_w=src_w,
+            src_h=src_h,
         )
 
-    # Summary boxes: in static mode clamp slim height; in dynamic mode allow 2-3 line tracks to keep full height
-    max_h = max(0.055, min(0.22, float(max_sub_height_percent or 0.09)))
+    # Summary boxes: adapt 1-line ceiling fairly for landscape sources; preserve 2-3 line tracks full height
+    max_h = _effective_single_line_max_height(max_sub_height_percent, src_w=src_w, src_h=src_h)
     min_h = 0.032 if tmode == "dynamic_sub_only" else 0.055
 
     def _clamp_sub_box_height(box_in: Dict[str, Any]) -> Dict[str, Any]:
@@ -1580,7 +1716,13 @@ def detect_subtitle_band(
         by = float(nb.get("y_percent") or 0.0)
         bh = float(nb.get("height_percent") or min_h)
         line_cnt = int(nb.get("line_count") or 1)
+        samp = str(nb.get("sample_text") or "")
+        conf_b = float(nb.get("confidence") or 0.0)
+        has_cjk_b = any("\u4e00" <= ch <= "\u9fff" for ch in samp)
         eff_cap = max_h if (tmode == "static_sub_only" or line_cnt <= 1) else 0.28
+        # Never slice off real localized CJK 1-line glyphs on landscape/tall-font clips
+        if tmode == "dynamic_sub_only" and line_cnt <= 1 and has_cjk_b and (conf_b >= 0.25 or int(src_w or 0) > int(src_h or 0)):
+            eff_cap = max(eff_cap, min(0.145, bh))
         y_bot = min(0.99, by + bh)
         if bh > eff_cap:
             trim_bot = max(by + eff_cap, y_bot - 0.012) if y_bot > 0.91 else y_bot
@@ -1628,10 +1770,11 @@ def detect_subtitle_band(
         rep_tracks = [t for t in dynamic_tracks if int(t.get("line_count") or 1) <= 1] or dynamic_tracks
         rep_x1 = _percentile_sorted([float(t["x_percent"]) for t in rep_tracks], 0.20)
         rep_x2 = _percentile_sorted([float(t["x_percent"]) + float(t["width_percent"]) for t in rep_tracks], 0.80)
-        rep_y1 = _percentile_sorted([float(t["y_percent"]) for t in rep_tracks], 0.50)
-        rep_h_raw = _percentile_sorted([float(t["height_percent"]) for t in rep_tracks], 0.55)
+        rep_y1 = _percentile_sorted([float(t["y_percent"]) for t in rep_tracks], 0.25)
+        rep_y2 = _percentile_sorted([float(t["y_percent"]) + float(t["height_percent"]) for t in rep_tracks], 0.80)
+        rep_h_raw = max(_percentile_sorted([float(t["height_percent"]) for t in rep_tracks], 0.70), rep_y2 - rep_y1)
         rep_lc = 1 if any(int(t.get("line_count") or 1) <= 1 for t in dynamic_tracks) else max(int(t.get("line_count") or 1) for t in dynamic_tracks)
-        eh = min(max_h if rep_lc <= 1 else 0.16, max(min_h, rep_h_raw))
+        eh = min(max(max_h, 0.135 if int(src_w or 0) > int(src_h or 0) else max_h) if rep_lc <= 1 else 0.16, max(min_h, rep_h_raw))
         summary_boxes = [{
             "x_percent": round(max(0.02, rep_x1), 3),
             "y_percent": round(max(0.0, min(1.0 - eh, rep_y1)), 3),
@@ -1695,6 +1838,8 @@ def retrack_dynamic_subtitles_with_segments(
     use_easyocr: bool = True,
     ffmpeg_exe: str = "",
     max_sub_height_percent: float = 0.09,
+    src_w: int = 0,
+    src_h: int = 0,
 ) -> Optional[Dict[str, Any]]:
     """Refine dynamic subtitle tracks 1:1 against transcribed speech segments using prior Phase-1 anchor (no extra Gemini OCR)."""
     if not video_path or not os.path.exists(video_path) or not isinstance(prior_band, dict):
@@ -1706,6 +1851,9 @@ def retrack_dynamic_subtitles_with_segments(
     if not isinstance(anchor_box, dict):
         return None
 
+    if not src_w or not src_h:
+        src_w, src_h = _probe_video_dimensions(video_path)
+
     dur_val = float(duration_sec or 0.0) or 4.0
     tracks = _track_dynamic_subtitles(
         video_path,
@@ -1714,11 +1862,13 @@ def retrack_dynamic_subtitles_with_segments(
         segments=segments,
         use_easyocr=use_easyocr,
         max_sub_height_percent=max_sub_height_percent,
+        src_w=src_w,
+        src_h=src_h,
     )
     if not tracks:
         return None
 
-    max_h = max(0.055, min(0.22, float(max_sub_height_percent or 0.09)))
+    max_h = _effective_single_line_max_height(max_sub_height_percent, src_w=src_w, src_h=src_h)
     min_h = 0.032
     clean_tracks: List[Dict[str, Any]] = []
     for box_in in tracks:
@@ -1726,7 +1876,12 @@ def retrack_dynamic_subtitles_with_segments(
         by = float(nb.get("y_percent") or 0.0)
         bh = float(nb.get("height_percent") or min_h)
         line_cnt = int(nb.get("line_count") or 1)
+        samp = str(nb.get("sample_text") or "")
+        conf_b = float(nb.get("confidence") or 0.0)
+        has_cjk_b = any("\u4e00" <= ch <= "\u9fff" for ch in samp)
         eff_cap = max_h if line_cnt <= 1 else 0.28
+        if line_cnt <= 1 and has_cjk_b and (conf_b >= 0.25 or int(src_w or 0) > int(src_h or 0)):
+            eff_cap = max(eff_cap, min(0.145, bh))
         y_bot = min(0.99, by + bh)
         if bh > eff_cap:
             trim_bot = max(by + eff_cap, y_bot - 0.012) if y_bot > 0.91 else y_bot
@@ -1741,10 +1896,11 @@ def retrack_dynamic_subtitles_with_segments(
     rep_tracks = [t for t in clean_tracks if int(t.get("line_count") or 1) <= 1] or clean_tracks
     rep_x1 = _percentile_sorted([float(t["x_percent"]) for t in rep_tracks], 0.20)
     rep_x2 = _percentile_sorted([float(t["x_percent"]) + float(t["width_percent"]) for t in rep_tracks], 0.80)
-    rep_y1 = _percentile_sorted([float(t["y_percent"]) for t in rep_tracks], 0.50)
-    rep_h_raw = _percentile_sorted([float(t["height_percent"]) for t in rep_tracks], 0.55)
+    rep_y1 = _percentile_sorted([float(t["y_percent"]) for t in rep_tracks], 0.25)
+    rep_y2 = _percentile_sorted([float(t["y_percent"]) + float(t["height_percent"]) for t in rep_tracks], 0.80)
+    rep_h_raw = max(_percentile_sorted([float(t["height_percent"]) for t in rep_tracks], 0.70), rep_y2 - rep_y1)
     rep_lc = 1 if any(int(t.get("line_count") or 1) <= 1 for t in clean_tracks) else max(int(t.get("line_count") or 1) for t in clean_tracks)
-    eh = min(max_h if rep_lc <= 1 else 0.16, max(min_h, rep_h_raw))
+    eh = min(max(max_h, 0.135 if int(src_w or 0) > int(src_h or 0) else max_h) if rep_lc <= 1 else 0.16, max(min_h, rep_h_raw))
     summary_boxes = [{
         "x_percent": round(max(0.02, rep_x1), 3),
         "y_percent": round(max(0.0, min(1.0 - eh, rep_y1)), 3),
@@ -1951,14 +2107,35 @@ def _read_qa_sample_frames(
     duration_sec: float,
     segments: Optional[List[Dict[str, Any]]] = None,
     max_samples: int = 4,
+    *,
+    dynamic_tracks: Optional[List[Dict[str, Any]]] = None,
+    src_w: int = 0,
+    src_h: int = 0,
 ) -> List[Tuple[float, Any]]:
-    """Sample representative RGB frames (preferring dialogue midpoints, avoiding dark frames)."""
+    """Sample representative RGB frames (preferring dialogue midpoints, bridged/insured tracks, avoiding dark frames)."""
     dur = max(0.0, float(duration_sec or 0.0))
     ts_list: List[float] = []
     valid_segs = [
         s for s in (segments or [])
         if isinstance(s, dict) and int(s.get("end_ms") or 0) > int(s.get("start_ms") or 0)
     ]
+    priority_ts: List[float] = []
+    # Prioritize bridged, insured, or low-conf dynamic tracks where leaks happen most often
+    for tr in (dynamic_tracks or []):
+        if not isinstance(tr, dict):
+            continue
+        if tr.get("anchor_bridged") or tr.get("segment_insured") or float(tr.get("confidence") or 1.0) < 0.25:
+            s_t = float(tr.get("start_sec") or 0.0)
+            e_t = float(tr.get("end_sec") or (s_t + 0.5))
+            mt = (s_t + e_t) * 0.5
+            if dur > 0.5:
+                mt = max(0.15, min(dur - 0.15, mt))
+            rt = round(mt, 2)
+            if not any(abs(rt - pt) < 2.0 for pt in priority_ts):
+                priority_ts.append(rt)
+            if len(priority_ts) >= 2:
+                break
+
     if valid_segs:
         # Prioritize up to 2 longest original_text lines (to catch horizontal side leaks) + even temporal coverage
         by_len = sorted(
@@ -1966,7 +2143,6 @@ def _read_qa_sample_frames(
             key=lambda sg: len("".join(str(sg.get("original_text") or sg.get("zh_text") or "").split())),
             reverse=True,
         )
-        priority_ts: List[float] = []
         for sg in by_len[:2]:
             orig = "".join(str(sg.get("original_text") or sg.get("zh_text") or "").split())
             if len(orig) >= 8:
@@ -1981,7 +2157,7 @@ def _read_qa_sample_frames(
         step = max(1, math.ceil(len(valid_segs) / float(grid_budget)))
         for idx in range(0, len(valid_segs), step):
             seg = valid_segs[idx]
-            mid_t = (int(seg["start_ms"]) + int(seg["end_ms"])) / 2000.0
+            mid_t = (int(sg["start_ms"]) + int(sg["end_ms"])) / 2000.0 if False else (int(seg["start_ms"]) + int(seg["end_ms"])) / 2000.0
             if dur > 0.5:
                 mid_t = max(0.15, min(dur - 0.15, mid_t))
             rt = round(mid_t, 2)
@@ -1996,7 +2172,8 @@ def _read_qa_sample_frames(
             ts_list.append(round(max(0.15, min(dur - 0.15, dur * frac)), 2))
 
     if ts_list:
-        fmap = _read_frames_at_timestamps(video_path, ts_list[:max_samples], max_width=720)
+        read_w = 960 if int(src_w or 0) > int(src_h or 0) > 0 else 720
+        fmap = _read_frames_at_timestamps(video_path, ts_list[:max_samples], max_width=read_w)
         if fmap:
             return [(ts, fmap[ts]) for ts in sorted(fmap)]
 
@@ -2080,7 +2257,7 @@ def _render_qa_preview_canvases(
     from PIL import Image, ImageDraw, ImageFilter
     import reup_pipeline
 
-    scale_p = 0.5
+    scale_p = 0.75 if int(src_w or 0) > int(src_h or 0) > 0 else 0.5
     pw = max(270, int(round(out_w * scale_p)))
     ph = max(480, int(round(out_h * scale_p)))
     fg_x0, fg_y0, fg_w, fg_h = reup_pipeline.compute_canvas_layout(src_w, src_h, pw, ph, frame_mode)
@@ -2454,6 +2631,131 @@ def _raw_samples_have_bottom_cjk(
     return False
 
 
+def _audit_unmasked_cjk_against_masks(
+    samples: List[Tuple[float, Any]],
+    *,
+    cur_boxes: List[Dict[str, Any]],
+    cur_tracks: List[Dict[str, Any]],
+    ignore_watermarks: bool = True,
+    use_easyocr: bool = True,
+) -> List[Dict[str, Any]]:
+    """Ground-truth geometric QA: OCR unmasked lower bands and flag any real CJK glyph edge sticking outside active masks."""
+    if not use_easyocr or not samples:
+        return []
+    try:
+        reader = _get_easyocr_reader()
+    except Exception:
+        return []
+
+    ref_pool = cur_tracks or cur_boxes
+    ref_single = [b for b in ref_pool if int(b.get("line_count") or 1) <= 1] or ref_pool
+    ref_yc = (
+        _percentile_sorted([_box_y_center(b) for b in ref_single], 0.50)
+        if ref_single
+        else 0.82
+    )
+    ref_h = (
+        _percentile_sorted([float(b.get("height_percent") or 0.08) for b in ref_single], 0.50)
+        if ref_single
+        else 0.08
+    )
+
+    leaks: List[Dict[str, Any]] = []
+    for ts, rgb_src in samples:
+        if rgb_src is None:
+            continue
+        fh, fw = rgb_src.shape[:2]
+        if fh < 64 or fw < 64:
+            continue
+        sy0 = int(round(fh * 0.55))
+        sy1 = int(round(fh * 0.96))
+        if sy1 <= sy0 + 20:
+            continue
+        strip = rgb_src[sy0:sy1, :, :]
+        try:
+            res = reader.readtext(strip, detail=1, paragraph=False, text_threshold=0.55, low_text=0.30)
+        except TypeError:
+            res = reader.readtext(strip, detail=1, paragraph=False)
+        except Exception:
+            continue
+
+        sh = max(1, sy1 - sy0)
+        cjk_hits: List[Tuple[float, float, float, float, str, float]] = []
+        for box, txt, conf in (res or []):
+            t_clean = str(txt or "").strip()
+            c_val = float(conf or 0.0)
+            cjk_n = sum(1 for ch in t_clean if "\u4e00" <= ch <= "\u9fff")
+            if cjk_n < 1 or is_editor_note_text(t_clean):
+                continue
+            xs = [pt[0] for pt in box]
+            ys = [pt[1] for pt in box]
+            gx1 = max(0.0, min(xs) / float(fw))
+            gx2 = min(1.0, max(xs) / float(fw))
+            gy1 = (sy0 + max(0.0, min(ys))) / float(fh)
+            gy2 = (sy0 + min(float(sh), max(ys))) / float(fh)
+            bw, bh = max(0.01, gx2 - gx1), max(0.01, gy2 - gy1)
+            gyc = (gy1 + gy2) * 0.5
+            if gyc < MIN_DIALOGUE_SUB_Y_CENTER_PORTRAIT:
+                continue
+            if bh > 0.16 and bw < bh * 1.1:
+                continue
+            if _is_corner_disclaimer_box(gx1, gy1, gx2, gy2, t_clean):
+                continue
+            if ignore_watermarks and _is_corner_watermark({"x_percent": gx1, "y_percent": gy1, "width_percent": bw, "height_percent": bh, "region": "bottom_sub"}):
+                continue
+            if bh < max(0.025, ref_h * 0.45) and abs(gyc - ref_yc) > max(0.055, ref_h * 0.70):
+                continue
+            # Reject single low-conf noisy ASCII/CJK artifact far from the subtitle band
+            non_ws = [ch for ch in t_clean if not ch.isspace()]
+            cjk_ratio = cjk_n / float(max(1, len(non_ws)))
+            if c_val < 0.15 and cjk_n < 2:
+                continue
+            if c_val < 0.22 and cjk_ratio < 0.5 and abs(gyc - ref_yc) > 0.045:
+                continue
+            if bw < 0.05 and c_val < 0.30:
+                continue
+            cjk_hits.append((gx1, gy1, gx2, gy2, t_clean, c_val))
+
+        if not cjk_hits:
+            continue
+
+        # Active mask(s) at timestamp ts
+        if cur_tracks:
+            active_masks = [
+                t for t in cur_tracks
+                if float(t.get("start_sec") or 0.0) - 0.05 <= float(ts) <= float(t.get("end_sec") or 0.0) + 0.05
+            ]
+        else:
+            active_masks = [
+                b for b in cur_boxes
+                if str(b.get("region") or "bottom_sub") != "split_outro"
+            ]
+
+        for gx1, gy1, gx2, gy2, t_clean, c_val in cjk_hits:
+            is_covered = False
+            for m in active_masks:
+                mx1 = float(m.get("x_percent") or 0.0)
+                my1 = float(m.get("y_percent") or 0.0)
+                mx2 = mx1 + float(m.get("width_percent") or 0.0)
+                my2 = my1 + float(m.get("height_percent") or 0.0)
+                if (mx1 <= gx1 + 0.004) and (mx2 >= gx2 - 0.004) and (my1 <= gy1 + 0.003) and (my2 >= gy2 - 0.003):
+                    is_covered = True
+                    break
+            if not is_covered:
+                leaks.append({
+                    "x_percent": round(gx1, 3),
+                    "y_percent": round(gy1, 3),
+                    "width_percent": round(max(0.04, gx2 - gx1), 3),
+                    "height_percent": round(max(0.03, gy2 - gy1), 3),
+                    "region": "bottom_sub",
+                    "sample_text": t_clean[:40],
+                    "confidence": round(max(0.55, c_val), 2),
+                    "has_cjk": True,
+                    "ts": float(ts),
+                })
+    return leaks
+
+
 def qa_verify_and_refine_subtitle_mask(
     source_video: str,
     work_dir: str,
@@ -2479,7 +2781,7 @@ def qa_verify_and_refine_subtitle_mask(
     use_easyocr: bool = True,
     log_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Pre-render Visual QA gate: preview frosted cover + VI sub band on sampled frames & self-heal leaks."""
+    """Pre-render Visual QA gate: preview frosted cover + audit ground-truth CJK glyphs & self-heal leaks."""
     import reup_pipeline
 
     cand_boxes = [dict(b) for b in (mask_boxes or []) if isinstance(b, dict)]
@@ -2492,7 +2794,18 @@ def qa_verify_and_refine_subtitle_mask(
         or len(cand_tracks) >= 2
     )
     qa_max_samples = 8 if (float(duration_sec or 0.0) >= 120.0 or len(segments or []) >= 40) else 4
-    samples = _read_qa_sample_frames(source_video, duration_sec, segments=segments, max_samples=qa_max_samples)
+    try:
+        samples = _read_qa_sample_frames(
+            source_video,
+            duration_sec,
+            segments=segments,
+            max_samples=qa_max_samples,
+            dynamic_tracks=cand_tracks,
+            src_w=src_w,
+            src_h=src_h,
+        )
+    except TypeError:
+        samples = _read_qa_sample_frames(source_video, duration_sec, segments=segments, max_samples=qa_max_samples)
     if not samples:
         return {
             "passed": True,
@@ -2503,7 +2816,7 @@ def qa_verify_and_refine_subtitle_mask(
         }
 
     qa_dir = Path(work_dir) / "sub_detect" / "qa_preview"
-    eff_max_h = max(0.06, min(float(max_sub_height_percent or 0.09), 0.18))
+    eff_max_h = _effective_single_line_max_height(max_sub_height_percent, src_w=src_w, src_h=src_h)
     cur_boxes = list(cand_boxes)
     cur_tracks = list(cand_tracks)
     healed = False
@@ -2540,6 +2853,13 @@ def qa_verify_and_refine_subtitle_mask(
             out_dir=qa_dir,
         )
 
+        unmasked_leaks = _audit_unmasked_cjk_against_masks(
+            samples,
+            cur_boxes=cur_boxes,
+            cur_tracks=cur_tracks,
+            ignore_watermarks=ignore_watermarks,
+            use_easyocr=use_easyocr,
+        )
         ocr_leaks = _scan_masked_preview_for_leaked_subtitles(
             previews,
             crop_ratio=crop_ratio,
@@ -2565,12 +2885,20 @@ def qa_verify_and_refine_subtitle_mask(
             )
 
         gemini_exposed = [dict(b) for b in (gemini_res.get("exposed_src_boxes") or [])] if gemini_res else []
-        if gemini_exposed and ocr_leaks:
+        det_leaks = list(unmasked_leaks) + [
+            ol for ol in ocr_leaks
+            if not any(
+                ul.get("ts") == ol.get("ts")
+                and abs(float(ul["y_percent"]) - float(ol["y_percent"])) <= 0.04
+                for ul in unmasked_leaks
+            )
+        ]
+        if gemini_exposed and det_leaks:
             for gb in gemini_exposed:
                 if gb.get("ts") is None:
                     gyc = float(gb.get("y_percent") or 0.0) + float(gb.get("height_percent") or 0.0) * 0.5
                     near_ocr = [
-                        ob for ob in ocr_leaks
+                        ob for ob in det_leaks
                         if ob.get("ts") is not None
                         and abs((float(ob["y_percent"]) + float(ob["height_percent"]) * 0.5) - gyc) <= 0.14
                     ]
@@ -2581,7 +2909,7 @@ def qa_verify_and_refine_subtitle_mask(
                         )
                         gb["ts"] = float(best_ob["ts"])
                         # Prefer deterministic EasyOCR vertical bounds if Gemini boxed T-shirt + mask loosely together
-                        if float(gb.get("height_percent") or 0.0) > eff_max_h * 1.20 and float(best_ob.get("height_percent") or 0.0) <= eff_max_h:
+                        if float(gb.get("height_percent") or 0.0) > eff_max_h * 1.25 and float(best_ob.get("height_percent") or 0.0) <= max(eff_max_h, 0.135):
                             gb["y_percent"] = float(best_ob["y_percent"])
                             gb["height_percent"] = float(best_ob["height_percent"])
         if gemini_res and gemini_res.get("reason"):
@@ -2592,7 +2920,7 @@ def qa_verify_and_refine_subtitle_mask(
             gemini_res
             and gemini_res.get("chinese_sub_visible") is False
             and gemini_res.get("mask_wrong_position") is True
-            and not ocr_leaks
+            and not det_leaks
             and (cur_boxes or cur_tracks)
         ):
             raw_has_cjk = has_cjk_evidence or _raw_samples_have_bottom_cjk(
@@ -2610,7 +2938,16 @@ def qa_verify_and_refine_subtitle_mask(
                 log_cb("🧹 [AI QA] Video không có sub Trung gốc -> tự gỡ khung che thừa để giữ khung hình sạch.")
             break
 
-        if gemini_exposed:
+        if unmasked_leaks:
+            all_leaks = list(det_leaks)
+            for gb in gemini_exposed:
+                if not any(
+                    gb.get("ts") == dl.get("ts")
+                    and abs(float(gb["y_percent"]) - float(dl["y_percent"])) <= 0.05
+                    for dl in all_leaks
+                ):
+                    all_leaks.append(gb)
+        elif gemini_exposed:
             all_leaks = gemini_exposed
         elif gemini_res and gemini_res.get("passed") is True and not gemini_res.get("chinese_sub_visible") and not gemini_res.get("mask_wrong_position"):
             # Gemini Visual QA confirmed clean; only keep tight offline CJK leaks if localized
@@ -2705,15 +3042,16 @@ def qa_verify_and_refine_subtitle_mask(
                         or (abs(ty1 - anc_y_med) > 0.045 and abs(ly1 - anc_y_med) <= 0.045)
                     )
                     if relocate_misaligned:
-                        is_multi = (ly2 - ly1) >= 0.095
-                        cap_tr_h = 0.15 if is_multi else max(eff_max_h, 0.078)
+                        is_multi = (ly2 - ly1) >= 0.115 or (int(src_w or 0) <= int(src_h or 0) and (ly2 - ly1) >= 0.095)
+                        has_leak_cjk = bool(leak.get("has_cjk"))
+                        cap_tr_h = 0.22 if is_multi else max(eff_max_h, 0.13 if has_leak_cjk else 0.078)
                         nh = min(cap_tr_h, max(0.056, ly2 - ly1))
                         ny1 = max(0.45, min(ly1, ly2 - nh)) if (ly2 - ly1) > nh else ly1
                         tr["x_percent"] = round(max(0.02, lx1), 3)
                         tr["y_percent"] = round(ny1, 3)
                         tr["width_percent"] = round(min(0.96, max(0.16, lx2 - lx1)), 3)
                         tr["height_percent"] = round(nh, 3)
-                        tr["line_count"] = 2 if nh >= 0.092 else 1
+                        tr["line_count"] = 2 if (is_multi or nh >= 0.12) else 1
                         tr["confidence"] = max(tr_conf, 0.75)
                         matched = True
                         tracks_updated = True
@@ -2722,8 +3060,9 @@ def qa_verify_and_refine_subtitle_mask(
                         tx2 = max(float(tr.get("x_percent") or lx1) + float(tr.get("width_percent") or 0.2), lx2)
                         ny1 = min(ty1, ly1)
                         ny2 = max(ty1 + th, ly2)
-                        is_multi = int(tr.get("line_count") or 1) >= 2 or (ly2 - ly1) >= 0.095
-                        cap_tr_h = 0.15 if is_multi else max(eff_max_h, 0.082)
+                        is_multi = int(tr.get("line_count") or 1) >= 2 or (ly2 - ly1) >= 0.115 or (int(src_w or 0) <= int(src_h or 0) and (ly2 - ly1) >= 0.095)
+                        has_leak_cjk = bool(leak.get("has_cjk"))
+                        cap_tr_h = 0.22 if is_multi else max(eff_max_h, 0.13 if has_leak_cjk else 0.082)
                         nh = min(cap_tr_h, max(0.032, ny2 - ny1))
                         if ny2 - ny1 > nh:
                             ny1 = max(0.45, ny2 - nh)
@@ -2731,12 +3070,13 @@ def qa_verify_and_refine_subtitle_mask(
                         tr["y_percent"] = round(ny1, 3)
                         tr["width_percent"] = round(min(0.96, max(0.10, tx2 - tx1)), 3)
                         tr["height_percent"] = round(nh, 3)
-                        tr["line_count"] = max(int(tr.get("line_count") or 1), 2 if nh >= 0.092 else 1)
+                        tr["line_count"] = max(int(tr.get("line_count") or 1), 2 if (is_multi or nh >= 0.12) else 1)
                         matched = True
                         tracks_updated = True
                 if not matched and leak_ts is not None and any(abs((float(tr.get("y_percent") or 0.76)) - ly1) <= 0.18 for tr in valid_dyn_tracks):
-                    is_multi = (ly2 - ly1) >= 0.095
-                    cap_tr_h = 0.15 if is_multi else max(eff_max_h, 0.078)
+                    is_multi = (ly2 - ly1) >= 0.115 or (int(src_w or 0) <= int(src_h or 0) and (ly2 - ly1) >= 0.095)
+                    has_leak_cjk = bool(leak.get("has_cjk"))
+                    cap_tr_h = 0.22 if is_multi else max(eff_max_h, 0.13 if has_leak_cjk else 0.078)
                     cur_tracks.append({
                         "start_sec": round(max(0.0, float(leak_ts) - 0.5), 3),
                         "end_sec": round(float(leak_ts) + 0.5, 3),
@@ -2745,7 +3085,7 @@ def qa_verify_and_refine_subtitle_mask(
                         "width_percent": round(min(0.96, max(0.10, lx2 - lx1)), 3),
                         "height_percent": round(min(cap_tr_h, max(0.056, ly2 - ly1)), 3),
                         "region": "bottom_sub",
-                        "line_count": 2 if is_multi else 1,
+                        "line_count": 2 if (is_multi or (ly2 - ly1) >= 0.12) else 1,
                         "sample_text": str(leak.get("sample_text") or "")[:40],
                     })
                     tracks_updated = True
@@ -2753,9 +3093,9 @@ def qa_verify_and_refine_subtitle_mask(
             if tracks_updated:
                 rep_tr = [t for t in cur_tracks if int(t.get("line_count") or 1) <= 1] or cur_tracks
                 if cur_boxes:
-                    cur_boxes[0]["y_percent"] = round(_percentile_sorted([float(t["y_percent"]) for t in rep_tr], 0.50), 3)
+                    cur_boxes[0]["y_percent"] = round(_percentile_sorted([float(t["y_percent"]) for t in rep_tr], 0.25), 3)
                     cur_boxes[0]["height_percent"] = round(
-                        min(eff_max_h, max(0.056, _percentile_sorted([float(t["height_percent"]) for t in rep_tr], 0.55))),
+                        min(max(eff_max_h, 0.135 if int(src_w or 0) > int(src_h or 0) else eff_max_h), max(0.056, _percentile_sorted([float(t["height_percent"]) for t in rep_tr], 0.70))),
                         3,
                     )
                 healed = True

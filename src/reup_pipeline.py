@@ -4696,8 +4696,9 @@ def render_reup_video(
 
             mask_dir = os.path.dirname(ass_path) if ass_path else os.path.dirname(output_mp4)
             os.makedirs(mask_dir, exist_ok=True)
-            exp_x_pad = 0 if cover_mode == "blur_band" else max(4, min(int(round(feather_px * 0.40)), 8))
-            exp_y_pad = 0 if cover_mode == "blur_band" else max(3, min(int(round(feather_px * 0.30)), 6))
+            # Push feather border OUTWARD around the detected box so 100%-opaque center fully hugs glyph top/bottom/sides
+            exp_x_pad = 0 if cover_mode == "blur_band" else max(8, min(int(round(feather_px * 0.65)), 14))
+            exp_y_pad = 0 if cover_mode == "blur_band" else max(7, min(int(round(feather_px * 0.50)), 12))
 
             resolved_rects: List[Tuple[int, int, int, int, Optional[float], Optional[float], str]] = []
             for box in raw_boxes:
@@ -5362,6 +5363,8 @@ def run_reup_pipeline(
                 tracking_mode=str(cfg.get("ocr_tracking_mode") or "static_sub_only"),
                 ignore_watermarks=bool(cfg.get("mask_ignore_watermarks", True)),
                 max_sub_height_percent=float(cfg.get("mask_max_height_percent", 0.09)),
+                src_w=int(vinfo.get("width") or 0),
+                src_h=int(vinfo.get("height") or 0),
             )
             detected_band = det
             if det.get("detected"):
