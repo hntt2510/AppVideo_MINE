@@ -348,8 +348,14 @@ def _generate_pollinations_base_image(variables: Dict[str, str]) -> Optional[byt
         import urllib.parse
         import requests
 
-        scene_prompt = build_thumbnail_prompt(variables)
-        encoded = urllib.parse.quote(scene_prompt[:850])
+        concise_prompt = (
+            f"{variables.get('main_character', '')}, "
+            f"{variables.get('emotion_pose', '')}, "
+            f"{variables.get('key_prop', '')}, "
+            f"setting: {variables.get('scene', '')}. "
+            "Sharp focus, candid portrait photography, expressive face, clear foreground subject, cinematic lighting, no text, no watermark."
+        )
+        encoded = urllib.parse.quote(concise_prompt[:650])
         for attempt in range(2):
             seed = 101 + attempt * 37
             url = f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=true&model=flux&seed={seed}"
@@ -392,25 +398,25 @@ def render_styled_fallback_thumbnail(
         if base_img is None:
             base_img = Image.new("RGB", (w, h), (22, 27, 42))
 
-        # Top & Bottom gradient scrim so yellow/white headlines pop cleanly
+        # Subtle center band scrim so centered yellow/white hook pops cleanly
         base_rgba = base_img.convert("RGBA")
         scrim = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         sdraw = ImageDraw.Draw(scrim)
-        top_h = int(h * 0.22)
-        for yy in range(top_h):
-            alpha = int(150 * (1.0 - yy / max(1, top_h)))
-            sdraw.line([(0, yy), (w, yy)], fill=(0, 0, 0, alpha))
-        bot_h = int(h * 0.24)
-        for yy in range(bot_h):
-            alpha = int(175 * (yy / max(1, bot_h)))
-            sdraw.line([(0, h - bot_h + yy), (w, h - bot_h + yy)], fill=(0, 0, 0, alpha))
+        mid_y = int(h * 0.50)
+        band_half = int(h * 0.18)
+        for dy in range(-band_half, band_half + 1):
+            yy = mid_y + dy
+            if 0 <= yy < h:
+                norm = abs(dy) / max(1, band_half)
+                alpha = int(145 * (1.0 - norm * norm))
+                sdraw.line([(0, yy), (w, yy)], fill=(0, 0, 0, alpha))
         base_rgba = Image.alpha_composite(base_rgba, scrim)
 
-        # Paste ONE die-cut meme sticker on the right side at shoulder height
-        sticker = _pick_meme_sticker_image(variables.get("meme_choice", ""), target_w=390)
+        # Paste ONE die-cut meme sticker on the lower-right below the centered hook
+        sticker = _pick_meme_sticker_image(variables.get("meme_choice", ""), target_w=360)
         if sticker is not None:
-            sx = w - sticker.width - 24
-            sy = int(h * 0.27)
+            sx = w - sticker.width - 28
+            sy = int(h * 0.65)
             base_rgba.paste(sticker, (sx, sy), sticker)
 
         base_img = base_rgba.convert("RGB")
@@ -418,11 +424,11 @@ def render_styled_fallback_thumbnail(
 
         def _load_font(size: int):
             for fp in (
-                "C:/Windows/Fonts/impact.ttf",
-                "C:/Windows/Fonts/ariblk.ttf",
-                "C:/Windows/Fonts/arialbd.ttf",
-                "C:/Windows/Fonts/segoeui.ttf",
+                "C:/Windows/Fonts/segoeuib.ttf",
                 "C:/Windows/Fonts/tahomabd.ttf",
+                "C:/Windows/Fonts/arialbd.ttf",
+                "C:/Windows/Fonts/verdanab.ttf",
+                "C:/Windows/Fonts/segoeui.ttf",
             ):
                 if os.path.exists(fp):
                     try:
@@ -431,38 +437,47 @@ def render_styled_fallback_thumbnail(
                         continue
             return ImageFont.load_default()
 
-        def _draw_outlined_text(text: str, y_center: int, fill_color, stroke_color, base_size: int = 104, stroke_w: int = 11):
-            txt = (text or "").strip().upper()
-            if not txt:
-                return
-            font = _load_font(base_size)
+        def _wrap_lines(txt: str, font, stroke_w: int) -> list[str]:
             words = txt.split()
             lines = []
             cur = ""
             for wd in words:
                 cand = f"{cur} {wd}".strip()
                 bbox = draw.textbbox((0, 0), cand, font=font, stroke_width=stroke_w)
-                if bbox[2] - bbox[0] <= w - 80 or not cur:
+                if bbox[2] - bbox[0] <= w - 90 or not cur:
                     cur = cand
                 else:
                     lines.append(cur)
                     cur = wd
             if cur:
                 lines.append(cur)
-            line_h = int(base_size * 1.12)
-            y0 = y_center - (len(lines) * line_h) // 2
-            for idx, ln in enumerate(lines[:2]):
+            return lines[:2]
+
+        def _draw_lines(lines: list[str], y_start: int, font, line_h: int, fill_color, stroke_color, stroke_w: int):
+            for idx, ln in enumerate(lines):
                 bbox = draw.textbbox((0, 0), ln, font=font, stroke_width=stroke_w)
                 tw = bbox[2] - bbox[0]
                 x = (w - tw) // 2
-                y_line = y0 + idx * line_h
-                # Drop shadow
+                y_line = y_start + idx * line_h
                 draw.text((x + 5, y_line + 7), ln, font=font, fill=(0, 0, 0), stroke_width=stroke_w, stroke_fill=(0, 0, 0))
-                # Main outlined text
                 draw.text((x, y_line), ln, font=font, fill=fill_color, stroke_width=stroke_w, stroke_fill=stroke_color)
 
-        _draw_outlined_text(variables.get("headline_top", ""), 165, (255, 225, 0), (0, 0, 0), base_size=102, stroke_w=10)
-        _draw_outlined_text(variables.get("headline_bottom", ""), h - 220, (255, 255, 255), (200, 16, 46), base_size=110, stroke_w=13)
+        top_txt = (variables.get("headline_top", "") or "").strip().upper()
+        bot_txt = (variables.get("headline_bottom", "") or "").strip().upper()
+        top_font = _load_font(96)
+        bot_font = _load_font(104)
+        top_lines = _wrap_lines(top_txt, top_font, 10) if top_txt else []
+        bot_lines = _wrap_lines(bot_txt, bot_font, 13) if bot_txt else []
+        top_lh = int(96 * 1.15)
+        bot_lh = int(104 * 1.15)
+        gap = 18 if (top_lines and bot_lines) else 0
+        total_h = len(top_lines) * top_lh + gap + len(bot_lines) * bot_lh
+        y_cursor = int(h * 0.49) - total_h // 2
+        if top_lines:
+            _draw_lines(top_lines, y_cursor, top_font, top_lh, (255, 225, 0), (0, 0, 0), 10)
+            y_cursor += len(top_lines) * top_lh + gap
+        if bot_lines:
+            _draw_lines(bot_lines, y_cursor, bot_font, bot_lh, (255, 255, 255), (200, 16, 46), 13)
 
         os.makedirs(os.path.dirname(os.path.abspath(out_jpg)), exist_ok=True)
         base_img.save(out_jpg, format="JPEG", quality=93)
