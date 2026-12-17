@@ -1790,7 +1790,14 @@ def run_render_stage(
                         label_bg_color=str(cfg.get("cover_label_bg_color") or "#FFE135"),
                         ffmpeg_exe=reup_pipeline.get_ffmpeg_exe(),
                         duration_sec=float(dur_sec or 0.0),
+                        sanitize_cjk=bool(cfg.get("thumbnail_sanitize_cjk", True)),
+                        fallback_to_gemini_on_cjk=bool(cfg.get("thumbnail_fallback_gemini_on_cjk", True)),
                     )
+                    if thumb_meta.get("ok"):
+                        if thumb_meta.get("thumbnail_cjk_clean") is False:
+                            job_store.append_log(job_id, f"⚠️ [Ảnh bìa] Còn sót chữ Trung sau 2 lượt dọn ({thumb_meta.get('thumbnail_qa_reason')}).", work_root=work_root)
+                        elif int(thumb_meta.get("thumbnail_cjk_healed_count") or 0) > 0:
+                            job_store.append_log(job_id, f"🧹 [Ảnh bìa] Đã xóa sạch {thumb_meta['thumbnail_cjk_healed_count']} vùng chữ Trung trên thumbnail ({thumb_meta.get('thumbnail_qa_reason')}).", work_root=work_root)
             except Exception:
                 subprocess.run([
                     reup_pipeline.get_ffmpeg_exe(), "-y", "-ss", "1.0", "-i", out_mp4,
@@ -1812,6 +1819,11 @@ def run_render_stage(
                     "video_file": mp4_filename,
                     "thumbnail_file": "thumbnail.jpg" if os.path.exists(thumb_jpg) else "",
                     "thumbnail_source": thumb_meta.get("source", ""),
+                    "cover_style": thumb_meta.get("cover_style", cover_style),
+                    "thumbnail_cjk_clean": thumb_meta.get("thumbnail_cjk_clean", True),
+                    "thumbnail_cjk_healed_count": int(thumb_meta.get("thumbnail_cjk_healed_count") or 0),
+                    "thumbnail_qa_reason": str(thumb_meta.get("thumbnail_qa_reason") or ""),
+                    "subtitle_color": str(cfg.get("subtitle_color") or "#FFE135"),
                     "thumbnail_variables": thumb_meta.get("variables", {}),
                     "thumbnail_prompt": thumb_meta.get("prompt", ""),
                     "caption_file": "caption.txt",

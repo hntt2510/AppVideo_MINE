@@ -1638,12 +1638,12 @@ HTML_TEMPLATE = """
                         </template>
                       </div>
 
-                      <!-- Khung xem trước Sub mới (ASS: Arial Bold trắng viền đen không khung hộp) -->
+                      <!-- Khung xem trước Sub mới (ASS: Arial Bold vàng/trắng viền đen không khung hộp) -->
                       <div v-if="reupSettings.subtitles_enabled !== false"
                         @pointerdown="startSubBarDrag($event)"
                         :style="reupPreviewSubStyle"
                         :title="(selectedReupJob.subtitle_position_mode || reupSettings.subtitle_position_mode || 'at_old_sub') === 'below_video' ? 'Kéo lên/xuống để chỉnh vị trí Sub Việt mới' : 'Sub Việt mới khớp chuẩn ASS'"
-                        :class="['reup-sub-preview-bar absolute -translate-y-1/2 px-2 py-0.5 text-center font-bold text-white leading-tight',
+                        :class="['reup-sub-preview-bar absolute -translate-y-1/2 px-2 py-0.5 text-center font-bold leading-tight',
                           (selectedReupJob.subtitle_position_mode || reupSettings.subtitle_position_mode || 'at_old_sub') === 'below_video' ? 'cursor-ns-resize' : 'pointer-events-none']">
                         {{ (selectedReupJob.segments && selectedReupJob.segments[0]?.vi_text) ? selectedReupJob.segments[0].vi_text : 'Phụ đề Việt hóa sắc nét đúng chuẩn render' }}
                       </div>
@@ -2004,6 +2004,7 @@ HTML_TEMPLATE = """
                   <span v-if="item.drive_url && item.local_deleted" class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 font-semibold">☁️ Drive · Nhẹ PC</span>
                   <span v-else-if="item.drive_url" class="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold">☁️ {{ (item.drive_stage === 'published' || item.lifecycle_status === 'published') ? '07_Published' : '06_Approved' }}</span>
                   <span v-else class="px-1.5 py-0.5 rounded bg-slate-500/15 text-slate-300 border border-slate-500/30 font-semibold">💾 Chỉ trên PC</span>
+                  <span v-if="item.thumbnail_cjk_clean === false" class="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold" :title="item.thumbnail_qa_reason || 'Thumbnail còn chữ Trung, hãy bấm Tạo bìa lại'">⚠️ Bìa sót chữ Trung</span>
                   <span v-if="item.duration_sec">{{ item.duration_sec }}s</span>
                 </div>
                 <div v-if="(apFindVaultProfile('reup', item.profile_slug || 'default')?.account_ids || []).length" class="flex flex-wrap gap-1 pt-0.5 text-[10px]">
@@ -2429,6 +2430,14 @@ HTML_TEMPLATE = """
                 <input v-model.number="reupSettings.subtitle_font_size" type="number" step="2" min="28" max="96" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
               <div>
+                <label class="block opacity-70 mb-1">Màu chữ Sub mới (Mặc định Vàng #FFE135 viền đen)</label>
+                <div class="flex items-center gap-1.5">
+                  <input v-model="reupSettings.subtitle_color" type="color" class="h-8 w-10 rounded border border-slate-500/30 bg-transparent cursor-pointer">
+                  <input v-model="reupSettings.subtitle_color" type="text" class="w-full glass-input rounded-lg px-2 py-1 text-xs font-mono">
+                  <button type="button" @click="reupSettings.subtitle_color = '#FFE135'" class="px-2 py-1 rounded border border-amber-400/50 bg-amber-400/15 text-amber-300 text-[10px] font-bold cursor-pointer">Vàng</button>
+                </div>
+              </div>
+              <div>
                 <label class="block opacity-70 mb-1">Vị trí Sub mới Y (0-0.95)</label>
                 <input v-model.number="reupSettings.subtitle_y_percent" type="number" step="0.02" min="0.1" max="0.95" class="w-full glass-input rounded-lg px-2.5 py-1.5">
               </div>
@@ -2475,6 +2484,7 @@ HTML_TEMPLATE = """
                   <label class="block opacity-70 mb-1">Kiểu ảnh bìa (Cover)</label>
                   <select v-model="reupSettings.cover_style" class="w-full glass-input rounded-lg px-2 py-1.5">
                     <option value="yellow_pill">🏷️ Cắt Frame + Nhãn Vàng</option>
+                    <option value="yellow_outline">💛 Cắt Frame + Chữ Vàng viền đen</option>
                     <option value="raw_frame">🎞️ Cắt Frame gốc</option>
                     <option value="gemini_ai">🎨 Vẽ AI Gemini</option>
                   </select>
@@ -2495,6 +2505,10 @@ HTML_TEMPLATE = """
                   </div>
                 </div>
               </div>
+              <label class="col-span-2 flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" v-model="reupSettings.thumbnail_sanitize_cjk" class="accent-amber-500">
+                <span>🧹 Bảo vệ 3 lớp sạch 100% chữ Trung trên Thumbnail (Săn frame sạch + Vá/Inpaint + Hậu kiểm OCR)</span>
+              </label>
               <label class="col-span-2 flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" v-model="reupSettings.mask_ignore_watermarks" class="accent-emerald-600">
                 <span>🚫 Tự động bỏ qua logo / watermark tĩnh nhỏ ở góc video</span>
@@ -9983,10 +9997,14 @@ HTML_TEMPLATE = """
             subtitle_position_mode: 'auto_by_aspect',
             subtitle_y_percent: 0.76,
             subtitle_font_size: 44,
+            subtitle_color: '#FFE135',
+            subtitle_outline_color: '#000000',
             video_title_mode: 'off',
             cover_style: 'yellow_pill',
             cover_label_position: 'upper',
             cover_label_bg_color: '#FFE135',
+            thumbnail_sanitize_cjk: true,
+            thumbnail_fallback_gemini_on_cjk: true,
             enable_meme_inserts: false,
             meme_mode: 'auto',
             meme_volume: 0.85,
@@ -10948,12 +10966,13 @@ HTML_TEMPLATE = """
             mode = isBoxed ? 'below_video' : 'at_old_sub';
           }
           const fsPx = Math.max(10, Math.round(Number(job.subtitle_font_size || this.reupSettings?.subtitle_font_size || 44) * (340 / 1080)));
+          const subColor = String(job.settings_snapshot?.subtitle_color || this.reupSettings?.subtitle_color || '#FFE135');
           const baseShadow = '0 0 3px #000, 0 0 3px #000, 2px 2px 3px rgba(0,0,0,0.9), -1px -1px 2px #000, 1px -1px 2px #000, -1px 1px 2px #000';
           if (mode === 'below_video') {
             const fgBottom = fg.y + fg.h;
             const reqPct = Number(job.subtitle_y_percent ?? this.reupSettings?.subtitle_y_percent ?? 0.76) * 100;
             const effPct = (fgBottom < 86) ? Math.max(fgBottom + 4, Math.min(93, reqPct)) : Math.max(10, Math.min(94, reqPct));
-            return { left: '6%', width: '88%', top: effPct.toFixed(2) + '%', fontSize: fsPx + 'px', fontFamily: 'Arial, sans-serif', textShadow: baseShadow };
+            return { left: '6%', width: '88%', top: effPct.toFixed(2) + '%', fontSize: fsPx + 'px', color: subColor, fontFamily: 'Arial, sans-serif', textShadow: baseShadow };
           }
           const boxes = (job.mask_mode === 'manual')
             ? this.activeManualMaskBoxes
@@ -10966,7 +10985,7 @@ HTML_TEMPLATE = """
           const leftPct = Math.max(2, fg.x + fg.w * bx);
           const widthPct = Math.max(20, Math.min(96, fg.w * bw));
           const topPct = Math.max(5, Math.min(94, fg.y + fg.h * (by + bh * 0.5)));
-          return { left: leftPct.toFixed(2) + '%', width: widthPct.toFixed(2) + '%', top: topPct.toFixed(2) + '%', fontSize: fsPx + 'px', fontFamily: 'Arial, sans-serif', textShadow: baseShadow };
+          return { left: leftPct.toFixed(2) + '%', width: widthPct.toFixed(2) + '%', top: topPct.toFixed(2) + '%', fontSize: fsPx + 'px', color: subColor, fontFamily: 'Arial, sans-serif', textShadow: baseShadow };
         },
         hasLegacyReupFiles() {
           return (this.vaultVideos || []).some(v => v.vault === 'reup' && !v.local_deleted && String(v.rel_video || '').indexOf('/') === -1);
@@ -15843,7 +15862,12 @@ HTML_TEMPLATE = """
             });
             const data = await res.json();
             if (data.success) {
-              this.notify(`🎨 Đã tạo lại ảnh bìa (${data.source}) cho ${folder}!`, 'success');
+              if (data.thumbnail_cjk_clean === false) {
+                this.notify(`⚠️ Đã tạo bìa (${data.source}) nhưng vẫn có khả năng sót chữ Trung (${data.thumbnail_qa_reason || 'warning'}).`, 'error');
+              } else {
+                const healedMsg = (data.thumbnail_cjk_healed_count > 0) ? ` • đã dọn ${data.thumbnail_cjk_healed_count} vùng chữ Trung` : ' • sạch 100% chữ Trung';
+                this.notify(`🎨 Đã tạo lại ảnh bìa (${data.source}${healedMsg}) cho ${folder}!`, 'success');
+              }
               await Promise.all([this.loadDashboardOverview(), this.loadVaultVideos()]);
             } else {
               this.notify(data.error || 'Không tạo được ảnh bìa.', 'error');
@@ -19338,14 +19362,26 @@ def api_regenerate_thumbnail():
                 label_position=str(body.get("label_position") or rcfg.get("cover_label_position") or "upper"),
                 label_bg_color=str(body.get("label_bg_color") or rcfg.get("cover_label_bg_color") or "#FFE135"),
                 duration_sec=float(meta.get("duration_sec") or 0.0),
+                sanitize_cjk=bool(rcfg.get("thumbnail_sanitize_cjk", True)),
+                fallback_to_gemini_on_cjk=bool(rcfg.get("thumbnail_fallback_gemini_on_cjk", True)),
             )
             if cov_res.get("ok"):
                 meta["thumbnail_file"] = "thumbnail.jpg"
                 meta["thumbnail_source"] = cov_res.get("source", "reup_yellow_pill")
                 meta["cover_style"] = cov_res.get("cover_style", eff_style)
+                meta["thumbnail_cjk_clean"] = cov_res.get("thumbnail_cjk_clean", True)
+                meta["thumbnail_cjk_healed_count"] = int(cov_res.get("thumbnail_cjk_healed_count") or 0)
+                meta["thumbnail_qa_reason"] = str(cov_res.get("thumbnail_qa_reason") or "")
                 with open(meta_p, "w", encoding="utf-8") as mf:
                     json.dump(meta, mf, ensure_ascii=False, indent=2)
-                return jsonify({"success": True, "source": meta["thumbnail_source"], "rel_thumbnail": f"{folder}/thumbnail.jpg"})
+                return jsonify({
+                    "success": True,
+                    "source": meta["thumbnail_source"],
+                    "rel_thumbnail": f"{folder}/thumbnail.jpg",
+                    "thumbnail_cjk_clean": meta["thumbnail_cjk_clean"],
+                    "thumbnail_cjk_healed_count": meta["thumbnail_cjk_healed_count"],
+                    "thumbnail_qa_reason": meta["thumbnail_qa_reason"],
+                })
             return jsonify({"success": False, "error": cov_res.get("error") or "Không cắt được frame bìa."}), 500
 
     import thumbnail_ai

@@ -387,6 +387,11 @@ def render_styled_fallback_thumbnail(
         if base_img is None and video_path and os.path.exists(video_path):
             vid_frame = _extract_video_frame_image(video_path, seek_sec=1.5)
             if vid_frame is not None:
+                try:
+                    import reup_cover as _rc
+                    vid_frame, _, _ = _rc.sanitize_thumbnail_image(vid_frame)
+                except Exception:
+                    pass
                 base_img = ImageOps.fit(vid_frame, (w, h), method=Image.Resampling.LANCZOS)
 
         if base_img is None:
@@ -479,6 +484,7 @@ def generate_gemini_thumbnail(
     comments: Optional[List[str]] = None,
     video_path: Optional[str] = None,
     fallback_card_fn: Optional[Callable[[str], Any]] = None,
+    require_ai_image: bool = False,
 ) -> Dict[str, Any]:
     """Generate a 9:16 photorealistic + meme sticker thumbnail with Gemini AI (with styled fallback)."""
     variables = extract_thumbnail_variables(post_text, author_handle=author_handle, comments=comments)
@@ -596,15 +602,16 @@ def generate_gemini_thumbnail(
         except Exception:
             pass
 
-    if render_styled_fallback_thumbnail(out_jpg, variables, video_path=None):
-        return {
-            "ok": True,
-            "source": "styled_frame_fallback",
-            "thumbnail_path": out_jpg,
-            "variables": variables,
-            "prompt": prompt,
-            "error": last_error,
-        }
+    if not require_ai_image:
+        if render_styled_fallback_thumbnail(out_jpg, variables, video_path=None):
+            return {
+                "ok": True,
+                "source": "styled_frame_fallback",
+                "thumbnail_path": out_jpg,
+                "variables": variables,
+                "prompt": prompt,
+                "error": last_error,
+            }
 
     return {
         "ok": False,

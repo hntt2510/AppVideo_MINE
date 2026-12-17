@@ -5789,6 +5789,8 @@ def run_reup_pipeline(
                 label_bg_color=str(cfg.get("cover_label_bg_color") or "#FFE135"),
                 ffmpeg_exe=get_ffmpeg_exe(),
                 duration_sec=float(dur_sec or 0.0),
+                sanitize_cjk=bool(cfg.get("thumbnail_sanitize_cjk", True)),
+                fallback_to_gemini_on_cjk=bool(cfg.get("thumbnail_fallback_gemini_on_cjk", True)),
             )
     except Exception:
         try:
@@ -5813,6 +5815,12 @@ def run_reup_pipeline(
                     "duration_sec": round(float(dur_sec or 0.0), 2),
                     "video_file": os.path.basename(out_mp4),
                     "thumbnail_file": "thumbnail.jpg" if (thumb_path and os.path.exists(thumb_path)) else "",
+                    "thumbnail_source": thumb_meta.get("source", ""),
+                    "cover_style": thumb_meta.get("cover_style", cover_style),
+                    "thumbnail_cjk_clean": thumb_meta.get("thumbnail_cjk_clean", True),
+                    "thumbnail_cjk_healed_count": int(thumb_meta.get("thumbnail_cjk_healed_count") or 0),
+                    "thumbnail_qa_reason": str(thumb_meta.get("thumbnail_qa_reason") or ""),
+                    "subtitle_color": str(cfg.get("subtitle_color") or "#FFE135"),
                     "caption_file": "caption.txt",
                     "bgm_mood": script_data.get("bgm_mood") or [],
                     "bgm_reason": str(script_data.get("bgm_reason") or ""),

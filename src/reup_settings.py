@@ -70,13 +70,15 @@ DEFAULT_REUP_SETTINGS: Dict[str, Any] = {
     "subtitle_position_mode": "auto_by_aspect",  # auto_by_aspect | at_old_sub | below_video
     "subtitle_y_percent": 0.76,
     "subtitle_font_size": 44,
-    "subtitle_color": "#FFFFFF",
+    "subtitle_color": "#FFE135",
     "subtitle_outline_color": "#000000",
     "video_title_mode": "off",  # off | first_3s | always
     # 3b. Ảnh bìa (Cover Thumbnail)
-    "cover_style": "yellow_pill",  # yellow_pill | raw_frame | gemini_ai
+    "cover_style": "yellow_pill",  # yellow_pill | yellow_outline | raw_frame | gemini_ai
     "cover_label_position": "upper",  # upper | center | lower_mid
     "cover_label_bg_color": "#FFE135",
+    "thumbnail_sanitize_cjk": True,  # 3-layer CJK clean scan + patch/inpaint + post-audit
+    "thumbnail_fallback_gemini_on_cjk": True,
     # 4. Chèn Meme tùy ý (kèm âm thanh)
     "enable_meme_inserts": False,
     "meme_mode": "auto",  # auto | manual
@@ -225,8 +227,18 @@ def merge_with_defaults(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         except (TypeError, ValueError):
             continue
     merged["manual_mask_boxes"] = clean_boxes
-    if merged.get("cover_style") not in ("yellow_pill", "raw_frame", "gemini_ai"):
+    sc_hex = str(merged.get("subtitle_color") or "#FFE135").strip()
+    if not (sc_hex.startswith("#") and len(sc_hex) == 7):
+        sc_hex = "#FFE135"
+    merged["subtitle_color"] = sc_hex.upper()
+    so_hex = str(merged.get("subtitle_outline_color") or "#000000").strip()
+    if not (so_hex.startswith("#") and len(so_hex) == 7):
+        so_hex = "#000000"
+    merged["subtitle_outline_color"] = so_hex.upper()
+    if merged.get("cover_style") not in ("yellow_pill", "yellow_outline", "raw_frame", "gemini_ai"):
         merged["cover_style"] = "yellow_pill"
+    merged["thumbnail_sanitize_cjk"] = bool(merged.get("thumbnail_sanitize_cjk", True))
+    merged["thumbnail_fallback_gemini_on_cjk"] = bool(merged.get("thumbnail_fallback_gemini_on_cjk", True))
     if merged.get("cover_label_position") not in ("upper", "center", "lower_mid"):
         merged["cover_label_position"] = "upper"
     bg_hex = str(merged.get("cover_label_bg_color") or "#FFE135").strip()

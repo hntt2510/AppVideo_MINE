@@ -586,6 +586,8 @@ def _read_video_dir_record(
         "creator_name": str(meta.get("creator_name") or ""),
         "duration_sec": meta.get("duration_sec") or 0,
         "thumbnail_source": meta.get("thumbnail_source") or "",
+        "thumbnail_cjk_clean": meta.get("thumbnail_cjk_clean", True),
+        "thumbnail_qa_reason": str(meta.get("thumbnail_qa_reason") or ""),
         "caption": cap_txt,
         "local_deleted": local_deleted,
         "drive_url": drive_meta.get("driveUrl") or "",
