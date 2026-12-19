@@ -168,12 +168,14 @@ def test_drive_15d_pending_only_policy_and_tombstone_first(tmp_path):
     nokey_local.mkdir(parents=True)
     (nokey_local / "vid_nokey.mp4").write_bytes(b"nokey")
 
-    # Local reup_work dirs
-    for name, st in (("j_done", "done"), ("j_cancel", "cancelled"), ("j_fail", "failed"), ("j_active", "rendering")):
+    # Local reup_work dirs (incl. one expired >7d done job)
+    for name, st in (("j_done", "done"), ("j_done_old", "done"), ("j_cancel", "cancelled"), ("j_fail", "failed"), ("j_active", "rendering")):
         d = reup_work / name
         d.mkdir(parents=True)
         (d / "job.json").write_text(json.dumps({"status": st}), encoding="utf-8")
         (d / "temp.bin").write_bytes(b"x" * 1024)
+    old_done_ts = time.time() - 10 * 86400
+    os.utime(reup_work / "j_done_old" / "job.json", (old_done_ts, old_done_ts))
     orphan = reup_work / "j_orphan"
     orphan.mkdir(parents=True)
     old_ts = time.time() - 3600
@@ -239,7 +241,9 @@ def test_drive_15d_pending_only_policy_and_tombstone_first(tmp_path):
     assert set(events) == {"FOLDER_PUB_00000001", "FOLDER_DEL_00000003", "FOLDER_EXP_00000004", "FOLDER_NOKEY_000005"}
     assert not pub_local.exists()
     assert not nokey_local.exists()
-    assert not (reup_work / "j_done").exists()
+    assert (reup_work / "j_done" / "job.json").is_file()
+    assert not (reup_work / "j_done" / "temp.bin").exists()
+    assert not (reup_work / "j_done_old").exists()
     assert not (reup_work / "j_cancel").exists()
     assert not (reup_work / "j_orphan").exists()
     assert (reup_work / "j_fail").is_dir()

@@ -209,46 +209,95 @@ def cleanup_reup_work_dirs(
     reup_work_dir: Path,
     *,
     orphan_grace_sec: float = 60.0,
+    done_meta_max_age_hours: float = 168.0,
 ) -> Dict[str, Any]:
-    """Delete `done`, `completed`, `cancelled`, and orphan dirs from `output/reup_work/`, keeping `failed` and active jobs."""
+    """Prune `output/reup_work/`:
+    - `cancelled` & orphan dirs (`> orphan_grace_sec` without `job.json`): delete entire folder.
+    - `done` / `completed`: immediately delete all heavy temp files & subdirs, keeping only `job.json`
+      for `done_meta_max_age_hours` (default 7 days) so the UI `Hoàn thành` tab stays populated.
+    - `failed` & active jobs: keep untouched.
+    """
     if not reup_work_dir.is_dir():
-        return {"deleted_count": 0, "kept_count": 0, "freed_mb": 0.0, "kept_failed": 0, "kept_active": 0}
+        return {
+            "deleted_count": 0,
+            "trimmed_done_count": 0,
+            "kept_count": 0,
+            "kept_done_meta": 0,
+            "freed_mb": 0.0,
+            "kept_failed": 0,
+            "kept_active": 0,
+        }
 
     now_ts = time.time()
+    meta_cutoff = now_ts - max(0.0, float(done_meta_max_age_hours)) * 3600.0
     deleted_count = 0
+    trimmed_done_count = 0
+    kept_done_meta = 0
     kept_failed = 0
     kept_active = 0
     freed_bytes = 0
-    purge_statuses = {"done", "completed", "cancelled"}
+    done_statuses = {"done", "completed"}
 
     for child in list(reup_work_dir.iterdir()):
         if not child.is_dir():
             continue
         jp = child / "job.json"
-        should_delete = False
         if not jp.is_file():
             try:
                 age = now_ts - child.stat().st_mtime
             except OSError:
                 age = 0.0
             if age >= orphan_grace_sec:
-                should_delete = True
+                sz = _dir_size_bytes(child)
+                try:
+                    shutil.rmtree(child)
+                    deleted_count += 1
+                    freed_bytes += sz
+                except OSError:
+                    pass
             else:
                 kept_active += 1
-        else:
-            try:
-                jd = json.loads(jp.read_text(encoding="utf-8"))
-                st = str((jd or {}).get("status") or "").strip().lower()
-            except Exception:
-                st = "orphan"
-            if st in purge_statuses or st == "orphan":
-                should_delete = True
-            elif st == "failed":
-                kept_failed += 1
-            else:
-                kept_active += 1
+            continue
 
-        if should_delete:
+        try:
+            jd = json.loads(jp.read_text(encoding="utf-8"))
+            st = str((jd or {}).get("status") or "").strip().lower()
+        except Exception:
+            st = "orphan"
+
+        if st in done_statuses:
+            try:
+                jp_mtime = jp.stat().st_mtime
+            except OSError:
+                jp_mtime = now_ts
+            if jp_mtime < meta_cutoff:
+                sz = _dir_size_bytes(child)
+                try:
+                    shutil.rmtree(child)
+                    deleted_count += 1
+                    freed_bytes += sz
+                except OSError:
+                    pass
+            else:
+                trimmed_any = False
+                for entry in list(child.iterdir()):
+                    if entry.name == "job.json":
+                        continue
+                    try:
+                        if entry.is_dir():
+                            sz = _dir_size_bytes(entry)
+                            shutil.rmtree(entry)
+                        else:
+                            sz = entry.stat().st_size
+                            entry.unlink()
+                        freed_bytes += sz
+                        trimmed_any = True
+                    except OSError:
+                        pass
+                if trimmed_any:
+                    trimmed_done_count += 1
+                kept_done_meta += 1
+        elif st in ("cancelled", "orphan"):
             sz = _dir_size_bytes(child)
             try:
                 shutil.rmtree(child)
@@ -256,10 +305,16 @@ def cleanup_reup_work_dirs(
                 freed_bytes += sz
             except OSError:
                 pass
+        elif st == "failed":
+            kept_failed += 1
+        else:
+            kept_active += 1
 
     return {
         "deleted_count": deleted_count,
-        "kept_count": kept_failed + kept_active,
+        "trimmed_done_count": trimmed_done_count,
+        "kept_count": kept_failed + kept_active + kept_done_meta,
+        "kept_done_meta": kept_done_meta,
         "kept_failed": kept_failed,
         "kept_active": kept_active,
         "freed_mb": round(freed_bytes / (1024 * 1024), 2),
