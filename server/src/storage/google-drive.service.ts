@@ -21,6 +21,56 @@ export interface ParsedGdriveKey {
 export class GoogleDriveService {
   private readonly logger = new Logger(GoogleDriveService.name);
   private readonly defaultFolderName = 'App_Video_Rendered';
+  private static readonly DRIVE_WRITE_SCOPES = new Set([
+    'https://www.googleapis.com/auth/drive',
+    'https://www.googleapis.com/auth/drive.file',
+  ]);
+
+  static hasDriveWriteScope(rawScope?: string | null): boolean {
+    if (!rawScope || typeof rawScope !== 'string') {
+      return false;
+    }
+    const scopes = rawScope.trim().split(/\s+/).filter(Boolean);
+    return scopes.some((s) => GoogleDriveService.DRIVE_WRITE_SCOPES.has(s));
+  }
+
+  static isDriveAuthOrScopeError(err: any): boolean {
+    const status = Number(err?.response?.status || err?.status || 0);
+    const bodyText =
+      typeof err?.response?.data === 'string'
+        ? err.response.data
+        : JSON.stringify(err?.response?.data || {});
+    const combined = `${err?.message || ''} ${bodyText}`.toLowerCase();
+    return (
+      status === 401 ||
+      status === 403 ||
+      combined.includes('insufficientpermissions') ||
+      combined.includes('insufficient authentication scopes') ||
+      combined.includes('permission_denied') ||
+      combined.includes('invalid_grant') ||
+      combined.includes('invalid credentials')
+    );
+  }
+
+  private async resolveGrantedScopes(
+    accessToken: string,
+    reportedScope?: string | null,
+  ): Promise<string> {
+    const direct = String(reportedScope || '').trim();
+    if (direct) {
+      return direct;
+    }
+    try {
+      const infoRes = await axios.get('https://oauth2.googleapis.com/tokeninfo', {
+        params: { access_token: accessToken },
+        timeout: 5000,
+      });
+      return String(infoRes.data?.scope || '').trim();
+    } catch (err: any) {
+      this.logger.warn(`Could not inspect Google OAuth tokeninfo scopes: ${err?.message || err}`);
+      return '';
+    }
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -110,10 +160,18 @@ export class GoogleDriveService {
       redirectUri,
     );
 
-    const scope = this.configService.get<string>(
+    const configuredScope = this.configService.get<string>(
       'GOOGLE_DRIVE_SCOPE',
       'https://www.googleapis.com/auth/drive',
-    );
+    ).trim();
+    const scope = GoogleDriveService.DRIVE_WRITE_SCOPES.has(configuredScope)
+      ? configuredScope
+      : 'https://www.googleapis.com/auth/drive';
+    if (configuredScope && scope !== configuredScope) {
+      this.logger.warn(
+        `Configured GOOGLE_DRIVE_SCOPE '${configuredScope}' lacks write permissions; enforcing '${scope}'.`,
+      );
+    }
 
     const url = oauth2Client.generateAuthUrl({
       access_type: 'offline',
@@ -153,6 +211,15 @@ export class GoogleDriveService {
     const { tokens } = await oauth2Client.getToken(code);
     if (!tokens.access_token) {
       throw new BadRequestException('Google did not return an access token for Drive.');
+    }
+    const grantedScope = await this.resolveGrantedScopes(
+      tokens.access_token,
+      (tokens as any)?.scope,
+    );
+    if (!GoogleDriveService.hasDriveWriteScope(grantedScope)) {
+      throw new BadRequestException(
+        'Bạn chưa cấp đủ quyền ghi Google Drive trên màn hình xác nhận Google (thiếu quyền Google Drive). Hãy bấm "Kết nối Drive" lại và nhớ tích chọn đầy đủ ô quyền Google Drive.',
+      );
     }
     oauth2Client.setCredentials(tokens);
 
@@ -196,8 +263,23 @@ export class GoogleDriveService {
       },
     });
 
-    // Ensure target inventory folder exists immediately
-    const folder = await this.ensureTargetFolder(record.userId, tokens.access_token).catch((err) => {
+    // Ensure target inventory folder exists immediately (never mask 401/403 permission failures)
+    const folder = await this.ensureTargetFolder(record.userId, tokens.access_token).catch(async (err) => {
+      if (err instanceof UnauthorizedException || GoogleDriveService.isDriveAuthOrScopeError(err)) {
+        await this.prisma.googleDriveCredential
+          .updateMany({
+            where: { userId: record.userId },
+            data: {
+              accessTokenEncrypted: '',
+              refreshTokenEncrypted: null,
+              tokenExpiresAt: null,
+            },
+          })
+          .catch(() => undefined);
+        throw new BadRequestException(
+          'Token Google Drive không có quyền truy cập/ghi vào thư mục đích (401/403). Hãy kết nối lại Google Drive và tích chọn đầy đủ quyền.',
+        );
+      }
       this.logger.warn(`Could not pre-create Drive folder: ${err.message}`);
       return null;
     });
@@ -345,6 +427,12 @@ export class GoogleDriveService {
     if (!credentials.access_token) {
       throw new UnauthorizedException('Không thể làm mới Google Drive token. Hãy kết nối lại.');
     }
+    const refreshedScope = String((credentials as any)?.scope || '').trim();
+    if (refreshedScope && !GoogleDriveService.hasDriveWriteScope(refreshedScope)) {
+      throw new UnauthorizedException(
+        'Google Drive token hiện tại bị thiếu quyền ghi Drive (insufficientPermissions). Vui lòng Ngắt kết nối rồi Kết nối lại Google Drive và tích chọn đủ quyền.',
+      );
+    }
 
     const newExpires = credentials.expiry_date
       ? new Date(credentials.expiry_date)
@@ -387,16 +475,29 @@ export class GoogleDriveService {
     if (preferredFolderId) {
       try {
         const check = await axios.get(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(preferredFolderId)}?fields=id,name,trashed&supportsAllDrives=true`,
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(preferredFolderId)}?fields=id,name,trashed,capabilities(canAddChildren)&supportsAllDrives=true`,
           { headers: { Authorization: `Bearer ${tokenInfo.accessToken}` }, timeout: 10000 },
         );
+        if (check.data?.capabilities && check.data.capabilities.canAddChildren === false) {
+          throw new BadRequestException(
+            `Tài khoản Google Drive không có quyền tải tệp lên thư mục '${preferredFolderId}'. Hãy cấp quyền Editor hoặc chọn thư mục khác.`,
+          );
+        }
         if (check.data?.id && !check.data?.trashed) {
           return {
             folderId: check.data.id,
             folderName: check.data.name || cred?.folderName || this.defaultFolderName,
           };
         }
-      } catch {
+      } catch (err: any) {
+        if (err instanceof BadRequestException) {
+          throw err;
+        }
+        if (GoogleDriveService.isDriveAuthOrScopeError(err)) {
+          throw new UnauthorizedException(
+            'Google Drive token bị thiếu quyền ghi Drive hoặc đã hết hạn (401/403). Vui lòng Ngắt kết nối rồi Kết nối lại Google Drive và tích chọn đầy đủ quyền.',
+          );
+        }
         // Fall through only if preferredFolderId wasn't explicitly pinned, otherwise surface clearer error
         if (cred?.folderId) {
           throw new BadRequestException(
@@ -411,25 +512,36 @@ export class GoogleDriveService {
 
     // Search existing non-trashed folder by name
     const q = `name = '${this.defaultFolderName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-    const listRes = await axios.get(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`,
-      { headers: { Authorization: `Bearer ${tokenInfo.accessToken}` }, timeout: 10000 },
-    );
-
-    let folderId: string | undefined = listRes.data?.files?.[0]?.id;
-    let folderName: string = listRes.data?.files?.[0]?.name || this.defaultFolderName;
-
-    if (!folderId) {
-      const createRes = await axios.post(
-        'https://www.googleapis.com/drive/v3/files?fields=id,name',
-        {
-          name: this.defaultFolderName,
-          mimeType: 'application/vnd.google-apps.folder',
-        },
+    let folderId: string | undefined;
+    let folderName: string = this.defaultFolderName;
+    try {
+      const listRes = await axios.get(
+        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`,
         { headers: { Authorization: `Bearer ${tokenInfo.accessToken}` }, timeout: 10000 },
       );
-      folderId = createRes.data?.id;
-      folderName = createRes.data?.name || this.defaultFolderName;
+
+      folderId = listRes.data?.files?.[0]?.id;
+      folderName = listRes.data?.files?.[0]?.name || this.defaultFolderName;
+
+      if (!folderId) {
+        const createRes = await axios.post(
+          'https://www.googleapis.com/drive/v3/files?fields=id,name',
+          {
+            name: this.defaultFolderName,
+            mimeType: 'application/vnd.google-apps.folder',
+          },
+          { headers: { Authorization: `Bearer ${tokenInfo.accessToken}` }, timeout: 10000 },
+        );
+        folderId = createRes.data?.id;
+        folderName = createRes.data?.name || this.defaultFolderName;
+      }
+    } catch (err: any) {
+      if (GoogleDriveService.isDriveAuthOrScopeError(err)) {
+        throw new UnauthorizedException(
+          'Google Drive token bị thiếu quyền ghi Drive hoặc đã hết hạn (401/403). Vui lòng Ngắt kết nối rồi Kết nối lại Google Drive và tích chọn đầy đủ quyền.',
+        );
+      }
+      throw err;
     }
 
     if (!folderId) {

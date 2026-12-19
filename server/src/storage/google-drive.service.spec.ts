@@ -1,3 +1,6 @@
+import { BadRequestException, UnauthorizedException } from '@nestjs/common';
+import axios from 'axios';
+import { google } from 'googleapis';
 import { GoogleDriveService } from './google-drive.service';
 import { StorageService } from './storage.service';
 import { ConfigService } from '@nestjs/config';
@@ -62,5 +65,92 @@ describe('GoogleDriveService & StorageService Drive integration', () => {
 
     await storage.deleteFile('gdrive:u1:drv-999');
     expect(mockDrive.deleteFile).toHaveBeenCalledWith('drv-999', 'u1');
+  });
+
+  it('validates Google Drive write scopes accurately', () => {
+    expect(GoogleDriveService.hasDriveWriteScope('https://www.googleapis.com/auth/drive')).toBe(true);
+    expect(GoogleDriveService.hasDriveWriteScope('email https://www.googleapis.com/auth/drive.file openid')).toBe(true);
+    expect(GoogleDriveService.hasDriveWriteScope('https://www.googleapis.com/auth/drive.readonly email')).toBe(false);
+    expect(GoogleDriveService.hasDriveWriteScope('email openid https://www.googleapis.com/auth/userinfo.email')).toBe(false);
+    expect(GoogleDriveService.hasDriveWriteScope('')).toBe(false);
+  });
+
+  it('rejects OAuth callback without Drive write scope before saving credentials', async () => {
+    const mockPrisma: any = {
+      oAuthState: {
+        findUnique: jest.fn().mockResolvedValue({
+          state: 'gdrive_state_1',
+          userId: 'user-1',
+          redirectUri: 'http://localhost:3000/cb',
+          expiresAt: new Date(Date.now() + 60000),
+        }),
+        delete: jest.fn().mockResolvedValue({}),
+      },
+      platformAppConfig: { findFirst: jest.fn().mockResolvedValue(null) },
+      googleDriveCredential: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn(),
+      },
+    };
+    const mockConfig = {
+      get: (key: string, def = '') =>
+        ({
+          GOOGLE_CLIENT_ID: 'cid',
+          GOOGLE_CLIENT_SECRET: 'csec',
+          GOOGLE_OAUTH_REDIRECT_URI: 'http://localhost:3000/cb',
+        }[key] ?? def),
+    } as unknown as ConfigService;
+    const mockEnc: any = {
+      encrypt: jest.fn((v: string) => `enc:${v}`),
+      decrypt: jest.fn((v: string) => v),
+    };
+
+    const getTokenSpy = jest.fn().mockResolvedValue({
+      tokens: {
+        access_token: 'ya29.scopeless',
+        scope: 'openid email https://www.googleapis.com/auth/userinfo.email',
+      },
+    });
+    const oauthSpy = jest.spyOn(google.auth, 'OAuth2').mockImplementation(
+      () =>
+        ({
+          getToken: getTokenSpy,
+          setCredentials: jest.fn(),
+        }) as any,
+    );
+
+    const svc = new GoogleDriveService(mockPrisma, mockConfig, mockEnc);
+    await expect(svc.handleOAuthCallback('code-1', 'gdrive_state_1')).rejects.toThrow(BadRequestException);
+    expect(mockPrisma.googleDriveCredential.upsert).not.toHaveBeenCalled();
+
+    oauthSpy.mockRestore();
+  });
+
+  it('throws UnauthorizedException instead of falling back when ensureTargetFolder hits 403 insufficientPermissions', async () => {
+    const mockPrisma: any = {
+      googleDriveCredential: {
+        findUnique: jest.fn().mockResolvedValue(null),
+      },
+    };
+    const mockConfig = {
+      get: (key: string, def = '') =>
+        ({
+          GOOGLE_DRIVE_FOLDER_ID: 'env-folder-123',
+        }[key] ?? def),
+    } as unknown as ConfigService;
+    const mockEnc: any = { encrypt: jest.fn(), decrypt: jest.fn() };
+
+    const axiosSpy = jest.spyOn(axios, 'get').mockRejectedValue({
+      response: {
+        status: 403,
+        data: { error: { status: 'PERMISSION_DENIED', message: 'Request had insufficient authentication scopes.' } },
+      },
+      message: 'Request failed with status code 403',
+    });
+
+    const svc = new GoogleDriveService(mockPrisma, mockConfig, mockEnc);
+    await expect(svc.ensureTargetFolder('user-1', 'ya29.scopeless')).rejects.toThrow(UnauthorizedException);
+
+    axiosSpy.mockRestore();
   });
 });
