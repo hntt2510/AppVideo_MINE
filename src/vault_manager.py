@@ -1487,9 +1487,7 @@ def delete_vault_video(
         try:
             import gdrive_uploader
 
-            eff_api_base = str(
-                api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
-            ).strip()
+            eff_api_base = gdrive_uploader.resolve_autopub_api_base(api_base or "")
             headers = gdrive_uploader.build_drive_auth_headers(final_resolved, auth_token=auth_token)
             tres = gdrive_uploader.trash_drive_file(
                 file_id=trash_target_id,
@@ -1622,9 +1620,7 @@ def mark_vault_video_published_on_drive(
 
     moved_info: Dict[str, Any] = {"moved": False}
     if drive_video_folder_id:
-        eff_api_base = str(
-            api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api")
-        ).strip()
+        eff_api_base = gdrive_uploader.resolve_autopub_api_base(api_base or "")
         headers = gdrive_uploader.build_drive_auth_headers(final_resolved, auth_token=auth_token)
         moved_info = gdrive_uploader.move_drive_folder_to_stage(
             video_folder_id=drive_video_folder_id,

@@ -155,6 +155,8 @@
           autoUploadDrive: false,
           deleteLocalAfterDrive: false,
           driveRetentionMode: 'keep_all',
+          driveRetentionDays: 15,
+          driveRetentionScope: 'pending_only',
           drivePrefsSaving: false,
           drivePrefsDirty: false,
           drivePrefsSavedAt: '',
@@ -640,6 +642,8 @@
           this.autopub.autoUploadDrive = Boolean(d.auto_upload);
           this.autopub.deleteLocalAfterDrive = Boolean(d.delete_local);
           this.autopub.driveRetentionMode = d.retention_mode || (d.delete_local ? 'immediate' : 'keep_all');
+          this.autopub.driveRetentionDays = Number(d.drive_retention_days || 15);
+          this.autopub.driveRetentionScope = d.drive_retention_scope || 'pending_only';
           this.autopub.drivePrefsDirty = false;
           this.autopub._localPrefsLoaded = true;
           if (this.autopub.token && !d.has_token) {
@@ -662,6 +666,8 @@
               auto_upload: Boolean(this.autopub.autoUploadDrive),
               delete_local: Boolean(this.autopub.deleteLocalAfterDrive || this.autopub.driveRetentionMode === 'immediate'),
               retention_mode: this.autopub.driveRetentionMode || 'keep_all',
+              drive_retention_days: Math.max(1, Math.min(365, Number(this.autopub.driveRetentionDays || 15))),
+              drive_retention_scope: this.autopub.driveRetentionScope || 'pending_only',
               token: this.autopub.token || ''
             })
           });
@@ -672,6 +678,8 @@
           this.autopub.autoUploadDrive = Boolean(data.auto_upload);
           this.autopub.deleteLocalAfterDrive = Boolean(data.delete_local);
           this.autopub.driveRetentionMode = data.retention_mode || this.autopub.driveRetentionMode || 'keep_all';
+          if (data.drive_retention_days) this.autopub.driveRetentionDays = Number(data.drive_retention_days);
+          if (data.drive_retention_scope) this.autopub.driveRetentionScope = data.drive_retention_scope;
           this.autopub.drivePrefsDirty = false;
           this.autopub.drivePrefsSavedAt = new Date().toLocaleTimeString('vi-VN', { hour12: false });
 

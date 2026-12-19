@@ -107,6 +107,12 @@ def _merge_record(existing: Dict[str, Any], incoming: Dict[str, Any], *, force_s
         "file_name",
         "drive_file_id",
         "drive_url",
+        "drive_video_folder_id",
+        "drive_trashed_at",
+        "local_purged_at",
+        "sheet_status",
+        "sheet_row_stt",
+        "reel_url",
         "media_id",
         "content_id",
         "created_at",
@@ -330,6 +336,164 @@ def upsert_lifecycle_record(
             items[rec_id] = updated
         save_lifecycle_registry(reg, registry_path, sync_db=sync_db)
         return updated
+
+
+def upsert_lifecycle_records_batch(
+    records: Iterable[Dict[str, Any]],
+    registry_path: Optional[Path | str] = None,
+    *,
+    force_status: bool = False,
+    sync_db: bool = True,
+) -> Dict[str, Any]:
+    """Batch upsert tombstone/lifecycle records in a single lock & single disk/DB write."""
+    batch = [dict(r) for r in (records or []) if isinstance(r, dict)]
+    if not batch:
+        return {"upserted": 0}
+    with _LOCK:
+        reg = load_lifecycle_registry(registry_path, sync_db=sync_db)
+        items = reg["items"]
+        count = 0
+        for payload in batch:
+            if not payload.get("content_hash") and (payload.get("title") or payload.get("text")):
+                payload["content_hash"] = compute_content_hash(
+                    title=payload.get("title", ""),
+                    text=payload.get("text", ""),
+                    author=payload.get("author", ""),
+                )
+            match_key = _find_matching_key(items, payload)
+            if match_key:
+                items[match_key] = _merge_record(items[match_key], payload, force_status=force_status)
+            else:
+                rec_id = _derive_record_id(payload)
+                payload["id"] = rec_id
+                items[rec_id] = _merge_record({}, payload, force_status=True)
+            count += 1
+        save_lifecycle_registry(reg, registry_path, sync_db=sync_db)
+        return {"upserted": count}
+
+
+def _extract_tombstone_source_ref(raw_val: object, *, platform_hint: str = "") -> tuple[str, str]:
+    text = str(raw_val or "").strip()
+    if not text:
+        return "", ""
+    low = text.lower()
+    if low.startswith(("douyin:", "bilibili:")):
+        plat, _, rest = text.partition(":")
+        return plat.strip().lower(), rest.strip()
+    plat = str(platform_hint or "").strip().lower()
+    if not plat:
+        if "douyin.com" in low or "iesdouyin.com" in low:
+            plat = "douyin"
+        elif "bilibili.com" in low or "b23.tv" in low:
+            plat = "bilibili"
+    if plat == "douyin" or "douyin.com" in low or "iesdouyin.com" in low:
+        m = re.search(r"/(?:video|note)/(\d{8,})", text)
+        if m:
+            return "douyin", m.group(1)
+        m2 = re.search(r"(?:modal_id|aweme_id)=(\d{8,})", text)
+        if m2:
+            return "douyin", m2.group(1)
+    if plat == "bilibili" or "bilibili.com" in low:
+        m = re.search(r"/(?:video)/(BV[0-9A-Za-z]+)", text, re.IGNORECASE)
+        if m:
+            return "bilibili", m.group(1)
+    if plat in ("douyin", "bilibili") and re.fullmatch(r"\d{8,}|BV[0-9A-Za-z]+", text, re.IGNORECASE):
+        return plat, text
+    return "", ""
+
+
+def get_all_dedup_tombstones(
+    registry_path: Optional[Path | str] = None,
+    *,
+    sync_db: bool = False,
+) -> Dict[str, Any]:
+    """Return all durable dedup keys (including items already trashed on Drive or deleted locally)."""
+    reg = load_lifecycle_registry(registry_path, sync_db=sync_db)
+    items = reg.get("items") or {}
+    video_keys = set()
+    canonical_urls = set()
+    source_ids = set()
+    drive_folder_ids = set()
+    records: List[Dict[str, Any]] = []
+
+    tombstone_statuses = {"rendered", "ready_on_drive", "scheduled", "published", "archived", "local_deleted"}
+    for rec in items.values():
+        if not isinstance(rec, dict):
+            continue
+        st = str(rec.get("status") or "").strip().lower()
+        sh_st = str(rec.get("sheet_status") or "").strip()
+        is_tomb = (
+            st in tombstone_statuses
+            or bool(rec.get("drive_deleted"))
+            or bool(rec.get("local_deleted"))
+            or bool(str(rec.get("drive_file_id") or "").strip())
+            or bool(str(rec.get("drive_video_folder_id") or "").strip())
+            or bool(str(rec.get("reel_url") or "").strip())
+            or sh_st in ("Đã đăng", "Đã xóa")
+        )
+        if not is_tomb or st == "deleted":
+            continue
+
+        plat_hint = str(rec.get("platform") or "").strip().lower()
+        if not plat_hint:
+            vt = str(rec.get("video_type") or "").strip().lower()
+            if "douyin" in vt:
+                plat_hint = "douyin"
+            elif "bilibili" in vt:
+                plat_hint = "bilibili"
+
+        vfid = str(rec.get("drive_video_folder_id") or "").strip()
+        if vfid:
+            drive_folder_ids.add(vfid)
+
+        rec_vkey = ""
+        rec_canon = ""
+        rec_sid = ""
+        for raw in (rec.get("source_post_id"), rec.get("post_url")):
+            val = str(raw or "").strip()
+            if not val:
+                continue
+            plat, sid = _extract_tombstone_source_ref(val, platform_hint=plat_hint)
+            if plat and sid:
+                vk = f"{plat}:{sid}"
+                video_keys.add(vk)
+                source_ids.add(sid)
+                if not rec_vkey:
+                    rec_vkey = vk
+                    rec_sid = sid
+                if plat == "douyin":
+                    canon = f"https://www.douyin.com/video/{sid}"
+                    canonical_urls.add(canon)
+                    rec_canon = rec_canon or canon
+                elif plat == "bilibili":
+                    canon = f"https://www.bilibili.com/video/{sid}"
+                    canonical_urls.add(canon)
+                    rec_canon = rec_canon or canon
+            elif "://" in val:
+                norm_u = normalize_post_url(val)
+                if norm_u:
+                    canonical_urls.add(norm_u)
+                    rec_canon = rec_canon or norm_u
+
+        if rec_vkey or rec_canon or vfid:
+            records.append({
+                "video_key": rec_vkey,
+                "canonical_url": rec_canon,
+                "source_video_id": rec_sid,
+                "drive_video_folder_id": vfid,
+                "reel_url": str(rec.get("reel_url") or ""),
+                "sheet_status": sh_st,
+                "status": st,
+                "title": str(rec.get("title") or ""),
+            })
+
+    return {
+        "video_keys": video_keys,
+        "canonical_urls": canonical_urls,
+        "source_ids": source_ids,
+        "drive_folder_ids": drive_folder_ids,
+        "records": records,
+    }
 
 
 def delete_lifecycle_records(

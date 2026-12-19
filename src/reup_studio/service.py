@@ -272,6 +272,15 @@ def _on_reup_render_complete(
         progress_message="Hoàn thành xuất video Reup!",
         creator_store=creator_store,
     )
+    try:
+        store = _resolve_creator_store(creator_store)
+        if store is not None and hasattr(store, "mark_video_processed_by_source"):
+            store.mark_video_processed_by_source(
+                video_key=str(job.get("creator_video_key") or ""),
+                source_url=str(job.get("source_url") or ""),
+            )
+    except Exception:
+        pass
     job_id = str(job.get("job_id") or "")
     plat = str(job.get("platform") or "douyin").lower()
     vtype = f"reup_{plat}" if plat not in ("web", "") else "reup_douyin"
@@ -302,6 +311,7 @@ def _on_reup_render_complete(
     if work_root is None and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
             import reup_pipeline
+            import gdrive_uploader
             from gdrive_uploader import load_drive_prefs, maybe_auto_upload_rendered_video
 
             final_dir = reup_pipeline.Path(reup_pipeline.FINAL_DIR).resolve()
@@ -320,7 +330,7 @@ def _on_reup_render_complete(
                 if str(level).upper() in ("WARN", "WARNING", "ERROR") or "⚠️" in str(msg):
                     drive_warnings.append(str(msg))
 
-            api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideomine-production.up.railway.app/api").strip()
+            api_base = gdrive_uploader.resolve_autopub_api_base()
             res = maybe_auto_upload_rendered_video(
                 final_dir=final_dir,
                 file_name=out_name,
@@ -2479,9 +2489,7 @@ def upload_job_to_drive(
         return {"ok": False, "job_id": job_id, "error": "Job này chưa có file MP4 hoàn chỉnh để đẩy lên Drive.", "status_code": 400}
 
     resolved_final = Path(final_dir or reup_pipeline.FINAL_DIR).resolve()
-    eff_api_base = str(
-        api_base or os.environ.get("AUTOPUB_API_URL", "https://appvideomine-production.up.railway.app/api")
-    ).strip()
+    eff_api_base = gdrive_uploader.resolve_autopub_api_base(api_base or "")
 
     job_store.update_job(job_id, {"drive_status": "uploading", "drive_error": ""}, work_root=work_root)
     job_store.append_log(job_id, f"☁️ Đang đẩy thủ công {out_name} lên Google Drive...", work_root=work_root)

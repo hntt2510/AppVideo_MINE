@@ -83,3 +83,53 @@ def test_storage_api_stats_and_cleanup_endpoints(tmp_path, monkeypatch):
     assert d_clean["success"] is True
     assert d_clean["mp4_cleanup"]["deleted_files"] == ["vid_api.mp4"]
     assert d_clean["stats"]["local_mp4_count"] == 0
+
+
+def test_cleanup_syncs_local_deleted_flags_and_maybe_auto_upload_runs_finally(tmp_path, monkeypatch):
+    import gdrive_uploader
+
+    final_dir = tmp_path / "final"
+    rel = "reup/ngon_nhu_me_nau/2026-12-15_clip/2026-12-15_clip.mp4"
+    old_mp4 = final_dir / rel
+    old_mp4.parent.mkdir(parents=True, exist_ok=True)
+    old_mp4.write_bytes(b"MP4" * 400)
+    old_ts = time.time() - 36 * 3600
+    os.utime(old_mp4, (old_ts, old_ts))
+    (old_mp4.parent / "drive_meta.json").write_text(
+        json.dumps({"driveFileId": "drv_old_1", "fileName": rel}),
+        encoding="utf-8",
+    )
+
+    pub_path = tmp_path / "published_registry.json"
+    pub_path.write_text(json.dumps({rel: {"gdriveFileId": "drv_old_1", "localDeleted": False}}), encoding="utf-8")
+    vlc_path = tmp_path / "video_lifecycle_registry.json"
+    vlc_path.write_text(
+        json.dumps({"items": {"post:douyin:123": {"file_name": rel, "status": "ready_on_drive", "drive_file_id": "drv_old_1", "local_deleted": False}}}),
+        encoding="utf-8",
+    )
+
+    fresh_mp4 = _make_video_folder(final_dir, "fresh_unbacked", uploaded=False)
+    gdrive_uploader.save_drive_prefs(final_dir, {"auto_upload": True, "retention_mode": "keep_24h", "token": "jwt"})
+    monkeypatch.setattr(
+        gdrive_uploader,
+        "upload_studio_video_to_drive",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("Drive error (403)")),
+    )
+    monkeypatch.setattr(
+        gdrive_uploader,
+        "verify_drive_file_alive",
+        lambda fid, **_kw: {"alive": True, "trashed": False, "file_id": fid},
+    )
+
+    logs = []
+    res = gdrive_uploader.maybe_auto_upload_rendered_video(
+        final_dir=final_dir,
+        file_name="fresh_unbacked/fresh_unbacked.mp4",
+        api_base="https://api.example/api",
+        log_fn=lambda msg, level="INFO": logs.append(msg),
+    )
+    assert res is None
+    assert not old_mp4.exists()
+    assert fresh_mp4.is_file()
+    assert json.loads(pub_path.read_text(encoding="utf-8"))[rel]["localDeleted"] is True
+    assert json.loads(vlc_path.read_text(encoding="utf-8"))["items"]["post:douyin:123"]["local_deleted"] is True

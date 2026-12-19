@@ -590,7 +590,8 @@ def test_schema_v11_without_root_ids_and_replace_existing_import(tmp_path):
         json={"json_text": "{not valid json", "replace_existing": True},
     )
     assert r_bad.status_code == 400
-    assert rt["store"].get_summary()["total_videos"] == 2
+    assert rt["store"].get_summary()["total_videos"] == 1
+    assert any(t["video_key"] == "douyin:7700000000000000901" for t in rt["store"].list_tombstones())
 
     # 3. Importing new JSON with nested crawl.crawl_id + replace_existing=True clears old 902 and keeps only new items
     cid_2 = "MS4wLjABAAAA_NEW_CREATOR_002"
@@ -641,13 +642,15 @@ def test_schema_v11_without_root_ids_and_replace_existing_import(tmp_path):
     assert r2.status_code == 200, r2.get_json()
     d2 = r2.get_json()
     assert d2["import_result"]["replaced_existing"] is True
-    assert d2["import_result"]["cleared_previous_videos"] == 2
+    assert d2["import_result"]["cleared_previous_videos"] == 1
+    assert d2["import_result"]["skipped_tombstones"] == 1
     assert d2["import_result"]["crawl_id"] == "ccr_nested_20261214_01"
     all_vids = {v["video_key"]: v for v in rt["store"].query_videos(dedup_status="all")}
-    assert set(all_vids.keys()) == {"douyin:7700000000000000901", "douyin:7700000000000000999"}
+    assert set(all_vids.keys()) == {"douyin:7700000000000000999"}
     assert "douyin:7700000000000000902" not in all_vids
-    assert all_vids["douyin:7700000000000000901"]["dedup_status"] == "duplicate_processed"
+    assert "douyin:7700000000000000901" not in all_vids
     assert all_vids["douyin:7700000000000000999"]["dedup_status"] == "new"
+    assert any(t["video_key"] == "douyin:7700000000000000901" for t in rt["store"].list_tombstones())
     html = client.get("/").get_data(as_text=True)
     assert "replaceOnImport: true" in html
     assert "Thay thế kho video cũ" in html
@@ -895,3 +898,96 @@ def test_muse_v11_null_or_complete_stop_reason_and_browser_grid_filtered_10k_imp
         "crawl": {"method": "browser_grid_filtered_10k", "stop_reason": "custom_muse_reason"},
     })
     assert future_reason["stop_reason"] == "custom_muse_reason"
+
+
+def test_creator_reup_reconciles_durable_rendered_history_and_respects_unlock(tmp_path):
+    output_dir = tmp_path / "output"
+    rel_vid = "reup/ngon_nhu_me_nau/2026-12-15_clip/2026-12-15_clip.mp4"
+    vid_dir = output_dir / "final" / "reup" / "ngon_nhu_me_nau" / "2026-12-15_clip"
+    vid_dir.mkdir(parents=True, exist_ok=True)
+    # Local MP4 already deleted via keep_24h, only drive_meta.json + meta.json remain
+    (vid_dir / "drive_meta.json").write_text(json.dumps({"driveFileId": "drv_999", "fileName": rel_vid}), encoding="utf-8")
+    (vid_dir / "meta.json").write_text(
+        json.dumps({"profile_slug": "ngon_nhu_me_nau", "source_url": "https://www.douyin.com/video/7634467601880715462"}),
+        encoding="utf-8",
+    )
+    job_dir = output_dir / "reup_work" / "reup_1797349105_032ad2"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "job.json").write_text(
+        json.dumps({
+            "job_id": "reup_1797349105_032ad2",
+            "status": "done",
+            "output_filename": rel_vid,
+            "creator_video_key": "douyin:7634467601880715462",
+            "source_url": "https://www.douyin.com/video/7634467601880715462",
+            "drive_status": "uploaded",
+        }),
+        encoding="utf-8",
+    )
+
+    store = CreatorReupStore(data_dir=str(tmp_path / "creator_db"), output_dir=str(output_dir))
+    sync_svc = CreatorDriveSyncService(store, object())
+
+    payload = {
+        "schema_version": "1.1",
+        "platform": "douyin",
+        "request_id": "creq_reconcile_test",
+        "crawl_id": "ccr_reconcile_test",
+        "creator": {"creator_id": "cid_food", "creator_name": "Chef", "profile_url": "https://www.douyin.com/user/cid_food"},
+        "crawl": {"crawled_at": "2026-12-19T05:00:00Z", "stop_reason": "profile_exhausted"},
+        "items": [
+            {
+                "video_id": "7634467601880715462",
+                "video_url": "https://www.douyin.com/video/7634467601880715462",
+                "creator_id": "cid_food",
+                "title": "Cá vược hấp đã render từ 15/12",
+                "likes_approx": 50000,
+                "duration_seconds": 60,
+                "published_at": "2026-12-10T00:00:00Z",
+                "render_order": 1,
+            },
+            {
+                "video_id": "7699999999999999999",
+                "video_url": "https://www.douyin.com/video/7699999999999999999",
+                "creator_id": "cid_food",
+                "title": "Món mới chưa từng render",
+                "likes_approx": 60000,
+                "duration_seconds": 60,
+                "published_at": "2026-12-11T00:00:00Z",
+                "render_order": 2,
+            },
+        ],
+    }
+
+    sync_svc.import_json_text(
+        json.dumps(payload),
+        file_name="food.json",
+        allow_standalone_manual=True,
+        target_profile_slug="ngon_nhu_me_nau",
+        replace_existing=True,
+    )
+
+    new_vids = store.query_videos(profile_slug="ngon_nhu_me_nau", dedup_status="new")
+    assert [v["source_video_id"] for v in new_vids] == ["7699999999999999999"]
+
+    all_vids = store.query_videos(profile_slug="ngon_nhu_me_nau", dedup_status="all")
+    assert [v["source_video_id"] for v in all_vids] == ["7699999999999999999"]
+    assert any(t["video_key"] == "douyin:7634467601880715462" for t in store.list_tombstones())
+
+    # Unlocking dedup after deleting vault folder + job flag removes tombstone so re-import brings it back as `new`
+    import shutil
+    shutil.rmtree(vid_dir)
+    job_data = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    job_data["dedup_unlocked"] = True
+    (job_dir / "job.json").write_text(json.dumps(job_data), encoding="utf-8")
+    store.reset_video_dedup_status(["douyin:7634467601880715462"])
+    store.reconcile_external_rendered_videos(force=True)
+    sync_svc.import_json_text(
+        json.dumps(payload),
+        file_name="food_reimport.json",
+        allow_standalone_manual=True,
+        target_profile_slug="ngon_nhu_me_nau",
+        replace_existing=True,
+    )
+    reopened = store.query_videos(profile_slug="ngon_nhu_me_nau", dedup_status="new")
+    assert {v["source_video_id"] for v in reopened} == {"7634467601880715462", "7699999999999999999"}

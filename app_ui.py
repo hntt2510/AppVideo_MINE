@@ -2703,6 +2703,12 @@ HTML_TEMPLATE = """
                   <option value="keep_all">Giữ toàn bộ ở máy</option>
                 </select>
               </label>
+              <label class="flex items-center gap-1.5" title="Áp dụng cho bài Chờ đăng (06_Approved); bài Đã đăng sẽ tự chuyển vào Trash ngay khi đồng bộ Sheet.">
+                <span class="opacity-75">Lưu Drive (Chờ đăng):</span>
+                <input type="number" min="1" max="365" v-model.number="autopub.driveRetentionDays" @change="apMarkDrivePrefsDirty()"
+                  class="glass-input rounded px-1.5 py-0.5 text-[11px] w-14 text-center">
+                <span class="opacity-75">ngày</span>
+              </label>
               <button type="button" @click="apSaveLocalDrivePrefs({ notifyUser: true, applyCleanup: true })" :disabled="autopub.drivePrefsSaving"
                 :class="autopub.drivePrefsDirty ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/60' : 'border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10'"
                 class="px-2.5 py-0.5 rounded border font-semibold cursor-pointer disabled:opacity-50 transition">
@@ -19766,14 +19772,72 @@ def api_storage_cleanup():
         prefs = load_drive_prefs(final_dir)
         mode = str(body.get("retention_mode") or prefs.get("retention_mode") or "keep_all").strip().lower()
         max_temp_hours = float(body.get("temp_max_age_hours", 24.0))
-        mp4_res = storage_cleaner.cleanup_uploaded_local_mp4s(final_dir, retention_mode=mode)
+        verify_fn = None
+        if mode != "keep_all":
+            from gdrive_uploader import build_drive_auth_headers, resolve_autopub_api_base, verify_drive_file_alive
+            _api = resolve_autopub_api_base()
+            _hdrs = build_drive_auth_headers(final_dir)
+            if _api and _hdrs.get("Authorization"):
+                verify_fn = lambda fid: verify_drive_file_alive(fid, api_base=_api, auth_headers=_hdrs)
+        mp4_res = storage_cleaner.cleanup_uploaded_local_mp4s(final_dir, retention_mode=mode, verify_drive_fn=verify_fn)
+        rw_res = storage_cleaner.cleanup_reup_work_dirs(Path(OUTPUT_DIR) / "reup_work")
         tmp_res = storage_cleaner.cleanup_temp_render_files(Path(OUTPUT_DIR), max_age_hours=max_temp_hours)
         stats = storage_cleaner.get_storage_usage_stats(Path(OUTPUT_DIR))
         return jsonify({
             "success": True,
             "mp4_cleanup": mp4_res,
+            "reup_work_cleanup": rw_res,
             "temp_cleanup": tmp_res,
             "stats": stats,
+        })
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/storage/lifecycle_sync_cleanup", methods=["POST"])
+def api_storage_lifecycle_sync_cleanup():
+    try:
+        from pathlib import Path
+        from gdrive_uploader import (
+            build_drive_auth_headers,
+            cleanup_drive_by_lifecycle_policy,
+            resolve_autopub_api_base,
+        )
+
+        body = request.get_json(silent=True) or {}
+        dry_run = bool(body.get("dry_run", True))
+        final_dir = Path(FINAL_DIR).resolve()
+        out_dir = Path(OUTPUT_DIR).resolve()
+        reup_work_dir = out_dir / "reup_work"
+        api_base = resolve_autopub_api_base()
+        headers = build_drive_auth_headers(final_dir, str(body.get("token") or ""))
+        creator_rt = get_creator_reup_runtime()
+        creator_store = creator_rt.get("store") if isinstance(creator_rt, dict) else None
+        backup_dir = (out_dir / f"_backup_lifecycle_{time.strftime('%Y%m%d_%H%M%S')}") if not dry_run else None
+        res = cleanup_drive_by_lifecycle_policy(
+            final_dir=final_dir,
+            reup_work_dir=reup_work_dir,
+            api_base=api_base,
+            auth_headers=headers,
+            dry_run=dry_run,
+            creator_store=creator_store,
+            backup_dir=backup_dir,
+            sheet_id=body.get("sheet_id") or None,
+            drive_retention_days=body.get("drive_retention_days"),
+            drive_retention_scope=body.get("drive_retention_scope") or None,
+            sync_db=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
+        )
+        plan = res.get("plan") or {}
+        plan_summary = {
+            k: (len(v) if isinstance(v, list) else v)
+            for k, v in plan.items()
+        }
+        return jsonify({
+            "success": True,
+            "dry_run": dry_run,
+            "plan_summary": plan_summary,
+            "plan": plan if bool(body.get("include_plan_details", False)) else None,
+            "execution": res.get("execution") or {},
         })
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
@@ -21199,7 +21263,7 @@ def api_vault_videos_bulk_upload_drive():
     delete_local = bool(body.get("delete_local", False))
     async_mode = bool(body.get("async_mode", True))
     final_dir = Path(FINAL_DIR).resolve()
-    api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+    api_base = gdrive_uploader.resolve_autopub_api_base()
     headers = gdrive_uploader.build_drive_auth_headers(final_dir, auth_token=token)
 
     with _BULK_DRIVE_LOCK:
@@ -21300,7 +21364,7 @@ def api_vault_videos_upload_drive():
     auth_hdr = str(request.headers.get("Authorization") or "").strip()
     token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
     final_dir = Path(FINAL_DIR).resolve()
-    api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+    api_base = gdrive_uploader.resolve_autopub_api_base()
     try:
         headers = gdrive_uploader.build_drive_auth_headers(final_dir, auth_token=token)
         res = gdrive_uploader.upload_studio_video_to_drive(
@@ -21435,7 +21499,7 @@ def api_drive_sync_workspace_meta():
     auth_hdr = str(request.headers.get("Authorization") or "").strip()
     token = str(body.get("token") or (auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr) or "").strip()
     final_dir = Path(FINAL_DIR).resolve()
-    api_base = os.environ.get("AUTOPUB_API_URL", "https://appvideo-production-6d1ac14a.up.railway.app/api").strip()
+    api_base = gdrive_uploader.resolve_autopub_api_base()
     try:
         headers = gdrive_uploader.build_drive_auth_headers(final_dir, auth_token=token)
         res = gdrive_uploader.sync_workspace_metadata_to_drive(
@@ -21552,17 +21616,19 @@ def api_vault_videos_delete():
             errors.append(f"{rel_v or folder_v}: {exc}")
 
     reset_dedup_keys = []
-    if unlock_dedup and (unlocked_keys or candidate_urls):
+    if unlock_dedup:
         try:
             import reup_studio
 
-            for j in reup_studio.list_jobs(limit=200):
+            target_rels = {
+                str(it.get("rel_video") or "").strip().replace("\\", "/")
+                for it in raw_items
+                if isinstance(it, dict) and str(it.get("rel_video") or "").strip()
+            }
+            for j in reup_studio.list_jobs(limit=2000):
                 out_fn = str(j.get("output_filename") or "").strip().replace("\\", "/")
-                if any(
-                    out_fn == str(it.get("rel_video") or "").strip().replace("\\", "/")
-                    for it in raw_items
-                    if isinstance(it, dict)
-                ):
+                if out_fn and out_fn in target_rels:
+                    reup_studio.job_store.update_job(j["job_id"], {"dedup_unlocked": True})
                     cvk = str(j.get("creator_video_key") or "").strip()
                     if cvk:
                         unlocked_keys.append(cvk)
@@ -21985,6 +22051,7 @@ def api_creator_reup_state():
     """Trạng thái tổng quan của Creator Crawler (tách biệt hoàn toàn với Market Intelligence)."""
     rt = get_creator_reup_runtime()
     store = rt["store"]
+    store.reconcile_external_rendered_videos()
     return jsonify({
         "ok": True,
         "summary": store.get_summary(),
@@ -22191,6 +22258,7 @@ def api_creator_reup_reapply_filters():
 def api_creator_reup_videos():
     """Truy vấn danh sách video Creator với lọc theo Profile / Lượt Crawl / Tim / Thời lượng & phân trang."""
     rt = get_creator_reup_runtime()
+    rt["store"].reconcile_external_rendered_videos()
     try:
         page = int(request.args.get("page") or 1)
     except ValueError:
@@ -23605,6 +23673,63 @@ def start_studio(port=5000, auto_open=True):
                     )
         except Exception:
             pass
+
+        def _storage_retention_worker():
+            from pathlib import Path as _Path
+            import time as _time
+            import storage_cleaner
+            from gdrive_uploader import (
+                build_drive_auth_headers,
+                cleanup_drive_by_lifecycle_policy,
+                load_drive_prefs,
+                resolve_autopub_api_base,
+                verify_drive_file_alive,
+            )
+
+            while True:
+                try:
+                    _final_p = _Path(FINAL_DIR).resolve()
+                    _out_p = _final_p.parent
+                    _reup_work_p = _out_p / "reup_work"
+                    _prefs = load_drive_prefs(_final_p)
+                    _mode = str(_prefs.get("retention_mode") or "keep_all").strip().lower()
+                    _api_base = resolve_autopub_api_base()
+                    _hdrs = build_drive_auth_headers(_final_p)
+                    _verify_fn = None
+                    if _mode != "keep_all" and _api_base and _hdrs.get("Authorization"):
+                        _verify_fn = lambda fid: verify_drive_file_alive(fid, api_base=_api_base, auth_headers=_hdrs)
+                    _mp4_res = storage_cleaner.cleanup_uploaded_local_mp4s(
+                        _final_p,
+                        retention_mode=_mode,
+                        verify_drive_fn=_verify_fn,
+                    )
+                    _rw_res = storage_cleaner.cleanup_reup_work_dirs(_reup_work_p)
+                    storage_cleaner.cleanup_temp_render_files(_out_p, max_age_hours=24.0)
+                    if _mp4_res.get("deleted_files"):
+                        print(f"🧹 [Retention Sweep ({_mode})] Đã xóa {len(_mp4_res['deleted_files'])} MP4 cũ đã lên Drive (giải phóng {_mp4_res['freed_mb']} MB)")
+                    if _rw_res.get("deleted_count"):
+                        print(f"🧹 [reup_work Sweep] Đã dọn {_rw_res['deleted_count']} thư mục job cũ (giải phóng {_rw_res['freed_mb']} MB, giữ {_rw_res.get('kept_failed', 0)} failed)")
+                    if _api_base and _hdrs.get("Authorization") and not os.environ.get("PYTEST_CURRENT_TEST"):
+                        try:
+                            _crt = get_creator_reup_runtime()
+                            _cstore = _crt.get("store") if isinstance(_crt, dict) else None
+                            cleanup_drive_by_lifecycle_policy(
+                                final_dir=_final_p,
+                                reup_work_dir=_reup_work_p,
+                                api_base=_api_base,
+                                auth_headers=_hdrs,
+                                dry_run=False,
+                                creator_store=_cstore,
+                                sync_db=True,
+                                log_fn=lambda msg: print(msg),
+                            )
+                        except Exception as _lc_exc:
+                            print(f"⚠️ [Lifecycle Sync Sweep] Chưa đồng bộ được Sheet/Drive: {_lc_exc}")
+                except Exception:
+                    pass
+                _time.sleep(1800)
+
+        threading.Thread(target=_storage_retention_worker, daemon=True, name="StorageRetentionSweep").start()
     if auto_open:
         threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{port}")).start()
     bind_host = os.environ.get("APP_VIDEO_HOST", "127.0.0.1").strip() or "127.0.0.1"

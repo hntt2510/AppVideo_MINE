@@ -24,7 +24,26 @@ CHUNK_SIZE_BYTES = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB required by Dri
 
 _DRIVE_TOKEN_CACHE_LOCK = threading.Lock()
 _DRIVE_TOKEN_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
-_DRIVE_TOKEN_CACHE_TTL_SEC = 35 * 60.0
+_DRIVE_TOKEN_CACHE_TTL_SEC = 10 * 60.0
+_ALLOW_TOKEN_CACHE_IN_TESTS = False
+DEFAULT_AUTOPUB_API_URL = "https://appvideomine-production.up.railway.app/api"
+
+
+def resolve_autopub_api_base(explicit: str = "") -> str:
+    """Resolve active AutoPub API URL consistently across UI, Vault, and Reup workers."""
+    val = str(explicit or "").strip().rstrip("/")
+    if val:
+        return val
+    env_override = os.environ.get("AUTOPUB_API_URL", "").strip().rstrip("/")
+    try:
+        from autopub_proxy import autopub_api_base
+
+        proxied = str(autopub_api_base() or "").strip().rstrip("/")
+        if proxied and (proxied != "http://127.0.0.1:3000/api" or env_override == "http://127.0.0.1:3000/api"):
+            return proxied
+    except Exception:
+        pass
+    return env_override or DEFAULT_AUTOPUB_API_URL
 
 
 def _railway_request_with_retry(
@@ -69,11 +88,11 @@ def _fetch_gdrive_upload_token(
     force_refresh: bool = False,
     error_context: str = "Không lấy được token Google Drive từ AutoPub",
 ) -> Dict[str, Any]:
-    """Fetch Google Drive accessToken/folderId from AutoPub with retry + 35-min session cache."""
+    """Fetch Google Drive accessToken/folderId from AutoPub with retry + 10-min session cache."""
     base = api_base.rstrip("/")
     auth_key = str((auth_headers or {}).get("Authorization") or (auth_headers or {}).get("x-user-id") or "")
     cache_key = (base, auth_key)
-    allow_cache = http is None and not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    allow_cache = http is None and (_ALLOW_TOKEN_CACHE_IN_TESTS or not bool(os.environ.get("PYTEST_CURRENT_TEST")))
     now = time.monotonic()
 
     if allow_cache and not force_refresh:
@@ -98,9 +117,18 @@ def _fetch_gdrive_upload_token(
         raise RuntimeError(f"{error_context} ({tok_resp.status_code}): {err}")
 
     tok_data = tok_resp.json() or {}
-    if allow_cache and (tok_data.get("accessToken") or tok_data.get("access_token")):
-        with _DRIVE_TOKEN_CACHE_LOCK:
-            _DRIVE_TOKEN_CACHE[cache_key] = (time.monotonic() + _DRIVE_TOKEN_CACHE_TTL_SEC, dict(tok_data))
+    access_tok = str(tok_data.get("accessToken") or tok_data.get("access_token") or "").strip()
+    if allow_cache and access_tok:
+        ttl_sec = _DRIVE_TOKEN_CACHE_TTL_SEC
+        raw_exp = tok_data.get("expiresIn") if tok_data.get("expiresIn") is not None else tok_data.get("expires_in")
+        if raw_exp is not None:
+            try:
+                ttl_sec = min(ttl_sec, max(0.0, float(raw_exp) - 120.0))
+            except (TypeError, ValueError):
+                pass
+        if ttl_sec > 0:
+            with _DRIVE_TOKEN_CACHE_LOCK:
+                _DRIVE_TOKEN_CACHE[cache_key] = (time.monotonic() + ttl_sec, dict(tok_data))
     return tok_data
 
 
@@ -112,6 +140,75 @@ def invalidate_gdrive_token_cache(api_base: str = "") -> None:
             base = api_base.rstrip("/")
             for k in [k for k in _DRIVE_TOKEN_CACHE if k[0] == base]:
                 _DRIVE_TOKEN_CACHE.pop(k, None)
+        _SUBFOLDER_CACHE.clear()
+
+
+def _is_drive_auth_or_scope_error(err_text: str) -> bool:
+    low = str(err_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "insufficientpermissions",
+            "insufficient authentication scopes",
+            "permission_denied",
+            "invalid credentials",
+            "invalid_grant",
+            "unauthorized",
+            "(401)",
+            "(403)",
+            "chưa đăng nhập autopub",
+        )
+    )
+
+
+def _format_drive_auth_error(exc: Exception) -> Exception:
+    msg = str(exc)
+    low = msg.lower()
+    if (
+        ("insufficientpermissions" in low or "insufficient authentication scopes" in low or "permission_denied" in low)
+        and "kết nối lại google drive" not in low
+    ):
+        return RuntimeError(
+            f"{msg} — Hãy vào AutoPub → Ngắt kết nối rồi Kết nối lại Google Drive (nhớ tích chọn đầy đủ quyền truy cập Google Drive)."
+        )
+    return exc
+
+
+def _run_with_fresh_drive_token(
+    api_base: str,
+    auth_headers: Dict[str, str],
+    fn,
+    *,
+    http: Any = None,
+    error_context: str = "Không lấy được token Google Drive từ AutoPub",
+):
+    """Run a Drive operation and automatically purge stale cache + retry once on 401/403/auth errors."""
+    tok_data = _fetch_gdrive_upload_token(
+        api_base,
+        auth_headers,
+        http=http,
+        error_context=error_context,
+    )
+    try:
+        return fn(tok_data)
+    except Exception as first_exc:
+        if not _is_drive_auth_or_scope_error(str(first_exc)):
+            raise
+        invalidate_gdrive_token_cache(api_base)
+        try:
+            fresh_tok = _fetch_gdrive_upload_token(
+                api_base,
+                auth_headers,
+                http=http,
+                force_refresh=True,
+                error_context=error_context,
+            )
+            return fn(fresh_tok)
+        except Exception as retry_exc:
+            if _is_drive_auth_or_scope_error(str(retry_exc)):
+                invalidate_gdrive_token_cache(api_base)
+                raise _format_drive_auth_error(retry_exc) from retry_exc
+            raise
 
 AI_WORKSPACE_STAGE_FOLDERS: Dict[str, str] = {
     "approved": "06_Approved",
@@ -362,6 +459,8 @@ def ensure_drive_subfolder(
             headers=headers,
             timeout=15,
         )
+        if r_list.status_code in (401, 403):
+            raise RuntimeError(f"Google Drive folder check failed ({r_list.status_code}): {r_list.text[:240]}")
         if r_list.status_code == 200:
             files = (r_list.json() or {}).get("files") or []
             if files and files[0].get("id"):
@@ -380,13 +479,16 @@ def ensure_drive_subfolder(
             },
             timeout=15,
         )
+        if r_create.status_code in (401, 403):
+            raise RuntimeError(f"Google Drive folder create failed ({r_create.status_code}): {r_create.text[:240]}")
         if r_create.status_code in (200, 201):
             fid = str((r_create.json() or {}).get("id") or "")
             if fid:
                 _SUBFOLDER_CACHE[cache_key] = fid
                 return fid
-    except Exception:
-        pass
+    except Exception as exc:
+        if _is_drive_auth_or_scope_error(str(exc)):
+            raise
     return parent_folder_id
 
 
@@ -429,7 +531,9 @@ def resolve_drive_target_folder(
             prof = vault_manager.get_profile(vault, pslug)
             prof_name = str(prof.get("name") or pslug)
         return ensure_drive_subfolder(access_token, vault_fid, prof_name, session=session)
-    except Exception:
+    except Exception as exc:
+        if _is_drive_auth_or_scope_error(str(exc)):
+            raise
         return root_folder_id
 
 
@@ -554,12 +658,6 @@ def upload_studio_video_to_drive(
         raise FileNotFoundError(f"Video '{safe_name}' đã bị xóa hoặc file rỗng, bỏ qua upload Drive.")
     meta = probe_video_metadata(file_path)
 
-    tok_data = _fetch_gdrive_upload_token(api_base, auth_headers)
-    access_token = tok_data.get("accessToken") or tok_data.get("access_token")
-    root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
-    if not access_token:
-        raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
-
     eff_stage = str(workspace_stage or "approved").strip().lower()
     if eff_stage not in ("approved", "published"):
         eff_stage = "approved"
@@ -570,7 +668,11 @@ def upload_studio_video_to_drive(
         else bool(create_video_subfolder)
     )
 
-    def _run_drive_upload_flow(tok_str: str, root_fid: Optional[str]):
+    def _run_drive_upload_flow(tok_data: Dict[str, Any]):
+        tok_str = tok_data.get("accessToken") or tok_data.get("access_token")
+        root_fid = tok_data.get("folderId") or tok_data.get("folder_id")
+        if not tok_str:
+            raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
         vid_fld_id = ""
         if use_subfolders and root_fid:
             prof_fid = resolve_drive_target_folder(
@@ -594,21 +696,13 @@ def upload_studio_video_to_drive(
             drive_name=disp_name,
             mime_type="video/mp4",
         )
-        return drv_file, fld_id, vid_fld_id, disp_name
+        return tok_str, drv_file, fld_id, vid_fld_id, disp_name
 
-    try:
-        drive_file, folder_id, drive_video_folder_id, drive_display_name = _run_drive_upload_flow(access_token, root_folder_id)
-    except Exception as drv_exc:
-        if "401" in str(drv_exc) or "Invalid Credentials" in str(drv_exc):
-            invalidate_gdrive_token_cache(api_base)
-            tok_data = _fetch_gdrive_upload_token(api_base, auth_headers, force_refresh=True)
-            access_token = tok_data.get("accessToken") or tok_data.get("access_token")
-            root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
-            if not access_token:
-                raise
-            drive_file, folder_id, drive_video_folder_id, drive_display_name = _run_drive_upload_flow(access_token, root_folder_id)
-        else:
-            raise
+    access_token, drive_file, folder_id, drive_video_folder_id, drive_display_name = _run_with_fresh_drive_token(
+        api_base,
+        auth_headers,
+        _run_drive_upload_flow,
+    )
 
     file_id = drive_file.get("id")
     if not file_id:
@@ -847,16 +941,45 @@ def _drive_prefs_path(final_dir: Path) -> Path:
     return final_dir.parent / ".drive_prefs.json"
 
 
+DEFAULT_DRIVE_RETENTION_DAYS = 15
+DEFAULT_DRIVE_RETENTION_SCOPE = "pending_only"
+DEFAULT_LIFECYCLE_SHEET_ID = "1daQT5LFOy4XCo1qEIDDXvtUZxUAqH7o6tbHCyY1YCkA"
+
+
+def _clamp_retention_days(raw: Any, default: int = DEFAULT_DRIVE_RETENTION_DAYS) -> int:
+    try:
+        val = int(raw)
+    except Exception:
+        return default
+    return max(1, min(365, val))
+
+
 def save_drive_prefs(final_dir: Path, prefs: Dict[str, Any]) -> Dict[str, Any]:
     path = _drive_prefs_path(final_dir)
     current = load_drive_prefs(final_dir)
     retention = str(prefs.get("retention_mode", current.get("retention_mode", "keep_all")) or "keep_all").strip().lower()
     if retention not in ("immediate", "keep_latest_5", "keep_24h", "keep_all"):
         retention = "keep_all"
+    drive_retention_days = _clamp_retention_days(
+        prefs.get("drive_retention_days", current.get("drive_retention_days", DEFAULT_DRIVE_RETENTION_DAYS))
+    )
+    drive_retention_scope = str(
+        prefs.get("drive_retention_scope", current.get("drive_retention_scope", DEFAULT_DRIVE_RETENTION_SCOPE))
+        or DEFAULT_DRIVE_RETENTION_SCOPE
+    ).strip().lower()
+    if drive_retention_scope not in ("pending_only", "all"):
+        drive_retention_scope = DEFAULT_DRIVE_RETENTION_SCOPE
+    lifecycle_sheet_id = str(
+        prefs.get("lifecycle_sheet_id", current.get("lifecycle_sheet_id", DEFAULT_LIFECYCLE_SHEET_ID))
+        or DEFAULT_LIFECYCLE_SHEET_ID
+    ).strip()
     merged = {
         "auto_upload": bool(prefs.get("auto_upload", current.get("auto_upload", False))),
         "delete_local": bool(prefs.get("delete_local", current.get("delete_local", False))) or retention == "immediate",
         "retention_mode": retention,
+        "drive_retention_days": drive_retention_days,
+        "drive_retention_scope": drive_retention_scope,
+        "lifecycle_sheet_id": lifecycle_sheet_id,
         "token": str(prefs.get("token", current.get("token", "")) or "").strip(),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -865,29 +988,47 @@ def save_drive_prefs(final_dir: Path, prefs: Dict[str, Any]) -> Dict[str, Any]:
         "auto_upload": merged["auto_upload"],
         "delete_local": merged["delete_local"],
         "retention_mode": merged["retention_mode"],
+        "drive_retention_days": merged["drive_retention_days"],
+        "drive_retention_scope": merged["drive_retention_scope"],
+        "lifecycle_sheet_id": merged["lifecycle_sheet_id"],
         "has_token": bool(merged["token"]),
     }
 
 
 def load_drive_prefs(final_dir: Path) -> Dict[str, Any]:
     path = _drive_prefs_path(final_dir)
+    defaults = {
+        "auto_upload": False,
+        "delete_local": False,
+        "retention_mode": "keep_all",
+        "drive_retention_days": DEFAULT_DRIVE_RETENTION_DAYS,
+        "drive_retention_scope": DEFAULT_DRIVE_RETENTION_SCOPE,
+        "lifecycle_sheet_id": DEFAULT_LIFECYCLE_SHEET_ID,
+        "token": "",
+    }
     if not path.is_file():
-        return {"auto_upload": False, "delete_local": False, "retention_mode": "keep_all", "token": ""}
+        return defaults
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             retention = str(data.get("retention_mode") or ("immediate" if data.get("delete_local") else "keep_all")).strip().lower()
             if retention not in ("immediate", "keep_latest_5", "keep_24h", "keep_all"):
                 retention = "keep_all"
+            scope = str(data.get("drive_retention_scope") or DEFAULT_DRIVE_RETENTION_SCOPE).strip().lower()
+            if scope not in ("pending_only", "all"):
+                scope = DEFAULT_DRIVE_RETENTION_SCOPE
             return {
                 "auto_upload": bool(data.get("auto_upload", False)),
                 "delete_local": bool(data.get("delete_local", False)),
                 "retention_mode": retention,
+                "drive_retention_days": _clamp_retention_days(data.get("drive_retention_days", DEFAULT_DRIVE_RETENTION_DAYS)),
+                "drive_retention_scope": scope,
+                "lifecycle_sheet_id": str(data.get("lifecycle_sheet_id") or DEFAULT_LIFECYCLE_SHEET_ID).strip(),
                 "token": str(data.get("token", "") or "").strip(),
             }
     except Exception:
         pass
-    return {"auto_upload": False, "delete_local": False, "retention_mode": "keep_all", "token": ""}
+    return defaults
 
 
 def build_drive_auth_headers(final_dir: Path, auth_token: str = "") -> Dict[str, str]:
@@ -903,6 +1044,213 @@ def build_drive_auth_headers(final_dir: Path, auth_token: str = "") -> Dict[str,
     return headers
 
 
+def verify_drive_file_alive(
+    file_id: str,
+    *,
+    api_base: str,
+    auth_headers: Dict[str, str],
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Verify via Drive v3 API that `file_id` exists and `trashed == False`. Fail closed on network/auth errors."""
+    fid = str(file_id or "").strip()
+    if not fid:
+        return {"alive": False, "reason": "no_file_id"}
+
+    http = session or requests.Session()
+
+    def _do_check(tok_data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+        if not access_token:
+            return {"alive": False, "reason": "no_access_token", "uncertain": True}
+        resp = http.get(
+            f"https://www.googleapis.com/drive/v3/files/{fid}",
+            params={"fields": "id,trashed", "supportsAllDrives": "true"},
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            trashed = bool(data.get("trashed"))
+            return {"alive": not trashed, "trashed": trashed, "file_id": fid}
+        if resp.status_code == 404:
+            return {"alive": False, "trashed": True, "file_id": fid, "reason": "not_found"}
+        if resp.status_code in (401, 403):
+            raise RuntimeError(f"Drive verify failed ({resp.status_code}): {resp.text[:240]}")
+        return {"alive": False, "uncertain": True, "reason": f"http_{resp.status_code}"}
+
+    try:
+        return _run_with_fresh_drive_token(
+            api_base,
+            auth_headers,
+            _do_check,
+            http=http if session is not None else None,
+            error_context="Không lấy được token Google Drive để kiểm tra file",
+        )
+    except Exception as exc:
+        return {"alive": False, "uncertain": True, "error": str(exc)}
+
+
+def upload_missing_sidecars_to_drive_folder(
+    *,
+    local_dir: Path,
+    video_folder_id: str,
+    api_base: str,
+    auth_headers: Dict[str, str],
+    existing_names: Optional[set] = None,
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Upload missing `thumbnail.jpg`, `caption.txt`, and `meta.json` from `local_dir` into an existing Drive folder."""
+    vfid = str(video_folder_id or "").strip()
+    if not vfid or not local_dir.is_dir():
+        return {"repaired": False, "uploaded": [], "reason": "invalid_args"}
+
+    have = {str(x).lower() for x in (existing_names or set())}
+    http = session or requests.Session()
+
+    def _do_repair(tok_data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+        if not access_token:
+            raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
+
+        uploaded: List[str] = []
+        sidecar_ids: Dict[str, str] = {}
+        for fname, mime in (
+            ("thumbnail.jpg", "image/jpeg"),
+            ("caption.txt", "text/plain; charset=utf-8"),
+        ):
+            fp = local_dir / fname
+            if fname.lower() in have or not fp.is_file():
+                continue
+            up = upload_bytes_to_drive(
+                fp.read_bytes(),
+                drive_name=fname,
+                mime_type=mime,
+                access_token=access_token,
+                folder_id=vfid,
+                session=http,
+            )
+            fid = str((up or {}).get("id") or "").strip()
+            if fid:
+                uploaded.append(fname)
+                sidecar_ids[fname] = fid
+
+        meta_p = local_dir / "meta.json"
+        if "meta.json" not in have and meta_p.is_file():
+            raw_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            if isinstance(raw_meta, dict):
+                raw_meta.setdefault("drive", {})
+                if isinstance(raw_meta["drive"], dict):
+                    raw_meta["drive"]["folder_id"] = vfid
+                    raw_meta["drive"]["folder_url"] = f"https://drive.google.com/drive/folders/{vfid}"
+                    if sidecar_ids.get("thumbnail.jpg"):
+                        raw_meta["drive"]["thumbnail_file_id"] = sidecar_ids["thumbnail.jpg"]
+                    if sidecar_ids.get("caption.txt"):
+                        raw_meta["drive"]["caption_file_id"] = sidecar_ids["caption.txt"]
+                up_m = upload_bytes_to_drive(
+                    json.dumps(raw_meta, ensure_ascii=False, indent=2).encode("utf-8"),
+                    drive_name="meta.json",
+                    mime_type="application/json; charset=utf-8",
+                    access_token=access_token,
+                    folder_id=vfid,
+                    session=http,
+                )
+                mid = str((up_m or {}).get("id") or "").strip()
+                if mid:
+                    uploaded.append("meta.json")
+                    sidecar_ids["meta.json"] = mid
+
+        return {"repaired": bool(uploaded), "uploaded": uploaded, "sidecar_ids": sidecar_ids}
+
+    return _run_with_fresh_drive_token(
+        api_base,
+        auth_headers,
+        _do_repair,
+        http=http if session is not None else None,
+        error_context="Không lấy được token Google Drive để bổ sung file phụ",
+    )
+
+
+def cleanup_drive_by_lifecycle_policy(
+    *,
+    final_dir: Path,
+    reup_work_dir: Optional[Path] = None,
+    api_base: str,
+    auth_headers: Dict[str, str],
+    dry_run: bool = True,
+    creator_store: Any = None,
+    backup_dir: Optional[Path] = None,
+    sheet_id: Optional[str] = None,
+    drive_retention_days: Optional[int] = None,
+    drive_retention_scope: Optional[str] = None,
+    sync_db: bool = True,
+    log_fn=None,
+) -> Dict[str, Any]:
+    """Run Sheet `Lịch đăng` ↔ Drive ↔ Local lifecycle sync & cleanup (trash published immediately, pending after 15d)."""
+    import sheet_lifecycle_sync
+
+    prefs = load_drive_prefs(final_dir)
+    eff_sheet_id = str(sheet_id or prefs.get("lifecycle_sheet_id") or DEFAULT_LIFECYCLE_SHEET_ID).strip()
+    eff_days = _clamp_retention_days(
+        drive_retention_days if drive_retention_days is not None else prefs.get("drive_retention_days", DEFAULT_DRIVE_RETENTION_DAYS)
+    )
+    eff_scope = str(drive_retention_scope or prefs.get("drive_retention_scope") or DEFAULT_DRIVE_RETENTION_SCOPE).strip().lower()
+
+    def _fetch_state(tok_data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+        root_fid = str(tok_data.get("folderId") or tok_data.get("folder_id") or "").strip()
+        if not access_token or not root_fid:
+            raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Google Drive.")
+        s_rows = sheet_lifecycle_sync.fetch_lich_dang_rows(access_token=access_token, sheet_id=eff_sheet_id)
+        d_bundles = sheet_lifecycle_sync.list_drive_reup_bundles(access_token=access_token, root_folder_id=root_fid)
+        return {
+            "sheet_rows": s_rows,
+            "drive_bundles": d_bundles,
+            "plan": sheet_lifecycle_sync.build_lifecycle_cleanup_plan(
+                final_dir=final_dir,
+                reup_work_dir=reup_work_dir,
+                sheet_rows=s_rows,
+                drive_bundles=d_bundles,
+                drive_retention_days=eff_days,
+                drive_retention_scope=eff_scope,
+                drive_meta_fetcher=lambda mfid: sheet_lifecycle_sync.fetch_drive_json_file(mfid, access_token),
+            ),
+        }
+
+    fetched = _run_with_fresh_drive_token(
+        api_base,
+        auth_headers,
+        _fetch_state,
+        error_context="Không lấy được token Google Drive để đồng bộ vòng đời",
+    )
+    plan = fetched["plan"]
+
+    def _repair_fn(item: Dict[str, Any]) -> Dict[str, Any]:
+        ldir = Path(str(item.get("local_dir") or ""))
+        exist_names = {str(f.get("name") or "") for f in (item.get("files") or [])}
+        return upload_missing_sidecars_to_drive_folder(
+            local_dir=ldir,
+            video_folder_id=str(item.get("folder_id") or ""),
+            api_base=api_base,
+            auth_headers=auth_headers,
+            existing_names=exist_names,
+        )
+
+    exec_res = sheet_lifecycle_sync.execute_lifecycle_cleanup_plan(
+        plan,
+        final_dir=final_dir,
+        reup_work_dir=reup_work_dir,
+        api_base=api_base,
+        auth_headers=auth_headers,
+        dry_run=dry_run,
+        creator_store=creator_store,
+        backup_dir=backup_dir,
+        sync_db=sync_db,
+        repair_fn=_repair_fn,
+        log_fn=log_fn,
+    )
+    return {"plan": plan, "execution": exec_res}
+
+
 def trash_drive_file(
     *,
     file_id: str,
@@ -916,30 +1264,34 @@ def trash_drive_file(
         return {"trashed": False, "skipped": True, "reason": "no_file_id"}
 
     http = session or requests.Session()
-    tok_data = _fetch_gdrive_upload_token(
+
+    def _do_trash(tok_data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+        if not access_token:
+            raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
+
+        patch_resp = http.patch(
+            f"https://www.googleapis.com/drive/v3/files/{fid}?supportsAllDrives=true",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json={"trashed": True},
+            timeout=20,
+        )
+        if patch_resp.status_code in (200, 204):
+            return {"trashed": True, "file_id": fid, "already_missing": False}
+        if patch_resp.status_code == 404:
+            return {"trashed": True, "file_id": fid, "already_missing": True}
+        raise RuntimeError(f"Google Drive trash failed ({patch_resp.status_code}): {patch_resp.text[:240]}")
+
+    return _run_with_fresh_drive_token(
         api_base,
         auth_headers,
+        _do_trash,
         http=http if session is not None else None,
         error_context="Không lấy được token Google Drive để xóa",
     )
-    access_token = tok_data.get("accessToken") or tok_data.get("access_token")
-    if not access_token:
-        raise RuntimeError("AutoPub không trả về Google Drive accessToken.")
-
-    patch_resp = http.patch(
-        f"https://www.googleapis.com/drive/v3/files/{fid}?supportsAllDrives=true",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-        },
-        json={"trashed": True},
-        timeout=20,
-    )
-    if patch_resp.status_code in (200, 204):
-        return {"trashed": True, "file_id": fid, "already_missing": False}
-    if patch_resp.status_code == 404:
-        return {"trashed": True, "file_id": fid, "already_missing": True}
-    raise RuntimeError(f"Google Drive trash failed ({patch_resp.status_code}): {patch_resp.text[:240]}")
 
 
 def move_drive_folder_to_stage(
@@ -960,55 +1312,61 @@ def move_drive_folder_to_stage(
         return {"moved": False, "reason": "invalid_args"}
 
     http = session or requests
-    tok_data = _fetch_gdrive_upload_token(
+
+    def _do_move(tok_data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+        eff_root = str(root_folder_id or tok_data.get("folderId") or tok_data.get("folder_id") or "").strip()
+        if not access_token or not eff_root:
+            raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Drive.")
+
+        stage_fld_name = AI_WORKSPACE_STAGE_FOLDERS[stage_key]
+        stage_fid = ensure_drive_subfolder(access_token, eff_root, stage_fld_name, session=http)
+        vault_name = "Reup" if str(vault or "").strip().lower() == "reup" else "Threads"
+        vault_fid = ensure_drive_subfolder(access_token, stage_fid, vault_name, session=http)
+        prof_fid = ensure_drive_subfolder(access_token, vault_fid, str(profile_name or "Default").strip() or "Default", session=http)
+
+        meta_resp = http.get(
+            f"https://www.googleapis.com/drive/v3/files/{vfid}",
+            params={"fields": "id,parents", "supportsAllDrives": "true"},
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        if meta_resp.status_code in (401, 403):
+            raise RuntimeError(f"Đọc thông tin thư mục Drive thất bại ({meta_resp.status_code}): {meta_resp.text[:240]}")
+        old_parents = []
+        if meta_resp.status_code == 200:
+            old_parents = [str(p) for p in ((meta_resp.json() or {}).get("parents") or []) if p and str(p) != str(prof_fid)]
+
+        patch_params: Dict[str, Any] = {"addParents": prof_fid, "supportsAllDrives": "true"}
+        if old_parents:
+            patch_params["removeParents"] = ",".join(old_parents)
+
+        patch_resp = http.patch(
+            f"https://www.googleapis.com/drive/v3/files/{vfid}",
+            params=patch_params,
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={},
+            timeout=20,
+        )
+        if patch_resp.status_code not in (200, 204):
+            raise RuntimeError(f"Chuyển thư mục Drive thất bại ({patch_resp.status_code}): {patch_resp.text[:240]}")
+
+        return {
+            "moved": True,
+            "video_folder_id": vfid,
+            "target_stage": stage_key,
+            "stage_folder": stage_fld_name,
+            "new_parent_id": prof_fid,
+            "folder_url": f"https://drive.google.com/drive/folders/{vfid}",
+        }
+
+    return _run_with_fresh_drive_token(
         api_base,
         auth_headers,
+        _do_move,
         http=session,
         error_context="Không lấy được token Google Drive",
     )
-    access_token = tok_data.get("accessToken") or tok_data.get("access_token")
-    eff_root = str(root_folder_id or tok_data.get("folderId") or tok_data.get("folder_id") or "").strip()
-    if not access_token or not eff_root:
-        raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Drive.")
-
-    stage_fld_name = AI_WORKSPACE_STAGE_FOLDERS[stage_key]
-    stage_fid = ensure_drive_subfolder(access_token, eff_root, stage_fld_name, session=http)
-    vault_name = "Reup" if str(vault or "").strip().lower() == "reup" else "Threads"
-    vault_fid = ensure_drive_subfolder(access_token, stage_fid, vault_name, session=http)
-    prof_fid = ensure_drive_subfolder(access_token, vault_fid, str(profile_name or "Default").strip() or "Default", session=http)
-
-    meta_resp = http.get(
-        f"https://www.googleapis.com/drive/v3/files/{vfid}",
-        params={"fields": "id,parents", "supportsAllDrives": "true"},
-        headers={"Authorization": f"Bearer {access_token}"},
-        timeout=15,
-    )
-    old_parents = []
-    if meta_resp.status_code == 200:
-        old_parents = [str(p) for p in ((meta_resp.json() or {}).get("parents") or []) if p and str(p) != str(prof_fid)]
-
-    patch_params: Dict[str, Any] = {"addParents": prof_fid, "supportsAllDrives": "true"}
-    if old_parents:
-        patch_params["removeParents"] = ",".join(old_parents)
-
-    patch_resp = http.patch(
-        f"https://www.googleapis.com/drive/v3/files/{vfid}",
-        params=patch_params,
-        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
-        json={},
-        timeout=20,
-    )
-    if patch_resp.status_code not in (200, 204):
-        raise RuntimeError(f"Chuyển thư mục Drive thất bại ({patch_resp.status_code}): {patch_resp.text[:240]}")
-
-    return {
-        "moved": True,
-        "video_folder_id": vfid,
-        "target_stage": stage_key,
-        "stage_folder": stage_fld_name,
-        "new_parent_id": prof_fid,
-        "folder_url": f"https://drive.google.com/drive/folders/{vfid}",
-    }
 
 
 def upsert_json_file_in_drive_folder(
@@ -1038,11 +1396,15 @@ def upsert_json_file_in_drive_folder(
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=15,
         )
+        if r_list.status_code in (401, 403):
+            raise RuntimeError(f"List Drive JSON failed ({r_list.status_code}): {r_list.text[:240]}")
         if r_list.status_code == 200:
             files = (r_list.json() or {}).get("files") or []
             if files and files[0].get("id"):
                 existing_id = str(files[0]["id"])
-    except Exception:
+    except Exception as exc:
+        if _is_drive_auth_or_scope_error(str(exc)):
+            raise
         existing_id = ""
 
     if existing_id:
@@ -1106,43 +1468,8 @@ def sync_workspace_metadata_to_drive(
     import vault_manager
 
     http = session or requests
-    tok_data = _fetch_gdrive_upload_token(
-        api_base,
-        auth_headers,
-        http=session,
-        error_context="Không lấy được token Google Drive",
-    )
-    access_token = tok_data.get("accessToken") or tok_data.get("access_token")
-    root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
-    if not access_token or not root_folder_id:
-        raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Drive.")
-
-    synced_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-    # 1. 09_Page_Profiles/profiles_registry.json
-    profiles_folder_id = ensure_drive_subfolder(
-        access_token, root_folder_id, AI_WORKSPACE_STAGE_FOLDERS["profiles"], session=http
-    )
     raw_profiles = vault_manager.load_profiles()
     raw_reup_cfg = reup_settings.list_profile_reup_settings()
-    profiles_payload = {
-        "schema_version": "1.0",
-        "updated_at": synced_at,
-        "vault_profiles": _strip_secrets(raw_profiles),
-        "reup_profile_settings": _strip_secrets(raw_reup_cfg),
-    }
-    prof_res = upsert_json_file_in_drive_folder(
-        folder_id=profiles_folder_id,
-        file_name="profiles_registry.json",
-        payload=profiles_payload,
-        access_token=access_token,
-        session=http,
-    )
-
-    # 2. 08_Analytics/workspace_inventory_snapshot.json
-    analytics_folder_id = ensure_drive_subfolder(
-        access_token, root_folder_id, AI_WORKSPACE_STAGE_FOLDERS["analytics"], session=http
-    )
     videos = vault_manager.scan_vault_videos(final_dir, vault="all", limit=500, include_lifecycle=True)
     runway = vault_manager.compute_profile_runway(videos, raw_profiles)
     on_drive = [v for v in videos if v.get("drive_url")]
@@ -1151,48 +1478,86 @@ def sync_workspace_metadata_to_drive(
     cloud_only = [v for v in videos if v.get("local_deleted") and v.get("drive_url")]
     local_mb = round(sum(int(v.get("file_size") or 0) for v in videos if not v.get("local_deleted")) / (1024 * 1024), 2)
 
-    analytics_payload = {
-        "schema_version": "1.0",
-        "updated_at": synced_at,
-        "summary": {
-            "total_videos": len(videos),
-            "on_drive_count": len(on_drive),
-            "published_count": len(published),
-            "local_only_count": len(local_only),
-            "cloud_only_light_pc_count": len(cloud_only),
-            "local_disk_mb": local_mb,
-        },
-        "profile_runway": _strip_secrets(runway),
-        "approved_inventory": [
-            {
-                "vault": v.get("vault"),
-                "profile_slug": v.get("profile_slug"),
-                "profile_name": v.get("profile_name"),
-                "title": v.get("title"),
-                "rel_video": v.get("rel_video"),
-                "drive_stage": v.get("drive_stage") or ("published" if v.get("lifecycle_status") == "published" else ("approved" if v.get("drive_url") else "local")),
-                "drive_folder_url": v.get("drive_folder_url") or "",
-                "drive_url": v.get("drive_url") or "",
-                "lifecycle_status": v.get("lifecycle_status") or "",
-            }
-            for v in on_drive
-        ],
-    }
-    analytics_res = upsert_json_file_in_drive_folder(
-        folder_id=analytics_folder_id,
-        file_name="workspace_inventory_snapshot.json",
-        payload=analytics_payload,
-        access_token=access_token,
-        session=http,
-    )
+    def _do_sync_meta(tok_data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+        root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
+        if not access_token or not root_folder_id:
+            raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Drive.")
 
-    return {
-        "updated_at": synced_at,
-        "profiles_folder_id": profiles_folder_id,
-        "profiles_file": prof_res,
-        "analytics_folder_id": analytics_folder_id,
-        "analytics_file": analytics_res,
-    }
+        synced_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        # 1. 09_Page_Profiles/profiles_registry.json
+        profiles_folder_id = ensure_drive_subfolder(
+            access_token, root_folder_id, AI_WORKSPACE_STAGE_FOLDERS["profiles"], session=http
+        )
+        profiles_payload = {
+            "schema_version": "1.0",
+            "updated_at": synced_at,
+            "vault_profiles": _strip_secrets(raw_profiles),
+            "reup_profile_settings": _strip_secrets(raw_reup_cfg),
+        }
+        prof_res = upsert_json_file_in_drive_folder(
+            folder_id=profiles_folder_id,
+            file_name="profiles_registry.json",
+            payload=profiles_payload,
+            access_token=access_token,
+            session=http,
+        )
+
+        # 2. 08_Analytics/workspace_inventory_snapshot.json
+        analytics_folder_id = ensure_drive_subfolder(
+            access_token, root_folder_id, AI_WORKSPACE_STAGE_FOLDERS["analytics"], session=http
+        )
+        analytics_payload = {
+            "schema_version": "1.0",
+            "updated_at": synced_at,
+            "summary": {
+                "total_videos": len(videos),
+                "on_drive_count": len(on_drive),
+                "published_count": len(published),
+                "local_only_count": len(local_only),
+                "cloud_only_light_pc_count": len(cloud_only),
+                "local_disk_mb": local_mb,
+            },
+            "profile_runway": _strip_secrets(runway),
+            "approved_inventory": [
+                {
+                    "vault": v.get("vault"),
+                    "profile_slug": v.get("profile_slug"),
+                    "profile_name": v.get("profile_name"),
+                    "title": v.get("title"),
+                    "rel_video": v.get("rel_video"),
+                    "drive_stage": v.get("drive_stage") or ("published" if v.get("lifecycle_status") == "published" else ("approved" if v.get("drive_url") else "local")),
+                    "drive_folder_url": v.get("drive_folder_url") or "",
+                    "drive_url": v.get("drive_url") or "",
+                    "lifecycle_status": v.get("lifecycle_status") or "",
+                }
+                for v in on_drive
+            ],
+        }
+        analytics_res = upsert_json_file_in_drive_folder(
+            folder_id=analytics_folder_id,
+            file_name="workspace_inventory_snapshot.json",
+            payload=analytics_payload,
+            access_token=access_token,
+            session=http,
+        )
+
+        return {
+            "updated_at": synced_at,
+            "profiles_folder_id": profiles_folder_id,
+            "profiles_file": prof_res,
+            "analytics_folder_id": analytics_folder_id,
+            "analytics_file": analytics_res,
+        }
+
+    return _run_with_fresh_drive_token(
+        api_base,
+        auth_headers,
+        _do_sync_meta,
+        http=session,
+        error_context="Không lấy được token Google Drive",
+    )
 
 
 def upload_insights_snapshot_to_drive(
@@ -1204,53 +1569,40 @@ def upload_insights_snapshot_to_drive(
 ) -> Dict[str, Any]:
     """Đẩy `insights_snapshot.json` vào thư mục `08_Analytics` trên AI_WORKSPACE Drive."""
     http = session or requests
-    tok_data = _fetch_gdrive_upload_token(
-        api_base,
-        auth_headers,
-        http=session,
-        error_context="Không lấy được token Google Drive",
-    )
-    access_token = tok_data.get("accessToken") or tok_data.get("access_token")
-    root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
-    if not access_token or not root_folder_id:
-        raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Drive.")
-
-    synced_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    analytics_folder_id = ensure_drive_subfolder(
-        access_token, root_folder_id, AI_WORKSPACE_STAGE_FOLDERS["analytics"], session=http
-    )
     sanitized = _strip_secrets(dict(snapshot_payload or {}))
     sanitized.setdefault("schema_version", "1.0")
-    sanitized["exported_at"] = synced_at
-    file_res = upsert_json_file_in_drive_folder(
-        folder_id=analytics_folder_id,
-        file_name="insights_snapshot.json",
-        payload=sanitized,
-        access_token=access_token,
-        session=http,
-    )
-    return {
-        "analytics_folder_id": analytics_folder_id,
-        "file_id": file_res.get("id") or "",
-        "file_name": file_res.get("name") or "insights_snapshot.json",
-        "updated_at": synced_at,
-    }
 
+    def _do_upload_insights(tok_data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = tok_data.get("accessToken") or tok_data.get("access_token")
+        root_folder_id = tok_data.get("folderId") or tok_data.get("folder_id")
+        if not access_token or not root_folder_id:
+            raise RuntimeError("Thiếu accessToken hoặc folderId gốc của Drive.")
 
-def _is_drive_auth_or_scope_error(err_text: str) -> bool:
-    low = str(err_text or "").lower()
-    return any(
-        tok in low
-        for tok in (
-            "insufficientpermissions",
-            "insufficient authentication scopes",
-            "permission_denied",
-            "(401)",
-            "(403)",
-            "unauthorized",
-            "invalid_grant",
-            "chưa đăng nhập autopub",
+        synced_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        analytics_folder_id = ensure_drive_subfolder(
+            access_token, root_folder_id, AI_WORKSPACE_STAGE_FOLDERS["analytics"], session=http
         )
+        sanitized_copy = {**sanitized, "exported_at": synced_at}
+        file_res = upsert_json_file_in_drive_folder(
+            folder_id=analytics_folder_id,
+            file_name="insights_snapshot.json",
+            payload=sanitized_copy,
+            access_token=access_token,
+            session=http,
+        )
+        return {
+            "analytics_folder_id": analytics_folder_id,
+            "file_id": file_res.get("id") or "",
+            "file_name": file_res.get("name") or "insights_snapshot.json",
+            "updated_at": synced_at,
+        }
+
+    return _run_with_fresh_drive_token(
+        api_base,
+        auth_headers,
+        _do_upload_insights,
+        http=session,
+        error_context="Không lấy được token Google Drive",
     )
 
 
@@ -1386,6 +1738,30 @@ def bulk_upload_studio_videos_to_drive(
     }
 
 
+def _run_retention_cleanup(final_dir: Path, retention_mode: str, *, api_base: str = "", log_fn=None) -> None:
+    try:
+        import storage_cleaner
+
+        verify_fn = None
+        if api_base and retention_mode != "keep_all":
+            headers = build_drive_auth_headers(final_dir)
+            if headers.get("Authorization"):
+                verify_fn = lambda fid: verify_drive_file_alive(fid, api_base=api_base, auth_headers=headers)
+        clean_res = storage_cleaner.cleanup_uploaded_local_mp4s(
+            final_dir,
+            retention_mode=retention_mode,
+            verify_drive_fn=verify_fn,
+        )
+        storage_cleaner.cleanup_reup_work_dirs(final_dir.parent / "reup_work")
+        storage_cleaner.cleanup_temp_render_files(final_dir.parent, max_age_hours=24.0)
+        if clean_res.get("deleted_files") and log_fn:
+            log_fn(
+                f"🧹 Đã dọn {len(clean_res['deleted_files'])} MP4 cũ đã lên Drive (giải phóng {clean_res['freed_mb']} MB)"
+            )
+    except Exception:
+        pass
+
+
 def maybe_auto_upload_rendered_video(
     *,
     final_dir: Path,
@@ -1393,16 +1769,21 @@ def maybe_auto_upload_rendered_video(
     api_base: str,
     log_fn=None,
 ) -> Optional[Dict[str, Any]]:
+    prefs = load_drive_prefs(final_dir)
+    retention_mode = prefs.get("retention_mode", "keep_all")
     if not file_name:
+        _run_retention_cleanup(final_dir, retention_mode, api_base=api_base, log_fn=log_fn)
         return None
     try:
         _sn, _target_p = resolve_safe_studio_mp4(final_dir, file_name)
         if not _target_p.is_file() or _target_p.stat().st_size <= 0:
+            _run_retention_cleanup(final_dir, retention_mode, api_base=api_base, log_fn=log_fn)
             return None
     except Exception:
+        _run_retention_cleanup(final_dir, retention_mode, api_base=api_base, log_fn=log_fn)
         return None
-    prefs = load_drive_prefs(final_dir)
     if not prefs.get("auto_upload"):
+        _run_retention_cleanup(final_dir, retention_mode, api_base=api_base, log_fn=log_fn)
         return None
     headers: Dict[str, str] = {"x-user-id": "demo-user-id-00000000-0000-0000"}
     if prefs.get("token"):
@@ -1410,7 +1791,6 @@ def maybe_auto_upload_rendered_video(
     try:
         if log_fn:
             log_fn(f"☁️ Đang tự động đẩy {file_name} lên Google Drive...")
-        retention_mode = prefs.get("retention_mode", "keep_all")
         delete_now = bool(prefs.get("delete_local")) or retention_mode == "immediate"
         res = upload_studio_video_to_drive(
             file_name=file_name,
@@ -1420,14 +1800,6 @@ def maybe_auto_upload_rendered_video(
             auth_headers=headers,
             delete_local=delete_now,
         )
-        try:
-            import storage_cleaner
-            clean_res = storage_cleaner.cleanup_uploaded_local_mp4s(final_dir, retention_mode=retention_mode)
-            storage_cleaner.cleanup_temp_render_files(final_dir.parent, max_age_hours=24.0)
-            if clean_res.get("deleted_files") and log_fn:
-                log_fn(f"🧹 Đã dọn {len(clean_res['deleted_files'])} MP4 cũ đã lên Drive (giải phóng {clean_res['freed_mb']} MB)")
-        except Exception:
-            pass
         if log_fn:
             suffix = " (đã xóa bản local)" if res.get("deletedLocal") else ""
             log_fn(f"☁️ Đã lưu lên Google Drive thành công: {res.get('driveFileId')}{suffix}")
@@ -1436,3 +1808,5 @@ def maybe_auto_upload_rendered_video(
         if log_fn:
             log_fn(f"⚠️ Chưa tự đẩy lên Google Drive được: {exc}", level="WARN")
         return None
+    finally:
+        _run_retention_cleanup(final_dir, retention_mode, api_base=api_base, log_fn=log_fn)

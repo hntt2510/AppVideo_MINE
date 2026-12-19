@@ -5,9 +5,11 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 import uuid
 import os
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from .filters import evaluate_video_filters, sort_and_filter_videos
 from .models import (
@@ -23,6 +25,7 @@ from .models import (
     verify_local_mp4_output,
 )
 from .parser import CreatorParseError, is_acceptance_sample, normalize_item_metrics, parse_creator_crawl_payload
+from .rendered_index import collect_durable_rendered_refs, extract_source_ref
 
 
 class CreatorRequestCorrelationError(ValueError):
@@ -54,8 +57,10 @@ class CreatorReupStore:
     and syncs compressed snapshots to Supabase Storage without keeping `.db` files on disk.
     """
 
-    def __init__(self, data_dir: Optional[str] = None):
+    def __init__(self, data_dir: Optional[str] = None, *, output_dir: Optional[str] = None):
         explicit_dir = data_dir
+        self._explicit_data_dir = explicit_dir
+        self._explicit_output_dir = Path(output_dir).resolve() if output_dir else None
         if data_dir is None:
             base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             data_dir = os.path.join(base_dir, "data", "creator_reup")
@@ -65,6 +70,7 @@ class CreatorReupStore:
         self._mem_conn: Optional[sqlite3.Connection] = None
         self._hydrated_workspace: Optional[str] = None
         self._cloud_hydrated_cleanly: bool = not self._in_memory
+        self._last_reconcile_ts: float = 0.0
 
         if self._in_memory:
             self.db_path = ":memory:"
@@ -86,6 +92,7 @@ class CreatorReupStore:
             self.db_path = os.path.join(self.data_dir, "creator_reup.db")
 
         self._init_schema()
+        self.reconcile_external_rendered_videos(force=True)
 
     def _serialize_snapshot(self) -> Optional[bytes]:
         with self._lock:
@@ -179,6 +186,7 @@ class CreatorReupStore:
             except Exception:
                 pass
             self._init_schema()
+            self.reconcile_external_rendered_videos(force=True)
 
     @contextmanager
     def _connect(self, *, manual_tx: bool = False) -> Iterator[sqlite3.Connection]:
@@ -401,6 +409,25 @@ class CreatorReupStore:
             self._ensure_column(conn, "creator_raw_files", "result_json", "TEXT")
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS creator_rendered_tombstones (
+                    video_key TEXT PRIMARY KEY,
+                    secondary_video_key TEXT,
+                    canonical_url TEXT,
+                    source_platform TEXT,
+                    source_video_id TEXT,
+                    profile_slug TEXT,
+                    reel_url TEXT,
+                    published_at TEXT,
+                    reason TEXT NOT NULL DEFAULT 'rendered',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_crt_canonical_url
+                    ON creator_rendered_tombstones (canonical_url);
+                CREATE INDEX IF NOT EXISTS idx_crt_source_video_id
+                    ON creator_rendered_tombstones (source_video_id);
+                CREATE INDEX IF NOT EXISTS idx_crt_secondary_key
+                    ON creator_rendered_tombstones (secondary_video_key);
+
                 CREATE INDEX IF NOT EXISTS idx_cv_platform_filter
                     ON creator_videos (source_platform, filter_status, rights_status, dedup_status);
                 CREATE INDEX IF NOT EXISTS idx_cv_creator
@@ -765,6 +792,131 @@ class CreatorReupStore:
             (*keys, *keys, *urls),
         ).fetchone()
 
+    def _upsert_tombstone_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        video_key: str,
+        secondary_video_key: Optional[str] = None,
+        canonical_url: Optional[str] = None,
+        source_platform: Optional[str] = None,
+        source_video_id: Optional[str] = None,
+        profile_slug: Optional[str] = None,
+        reel_url: Optional[str] = None,
+        published_at: Optional[str] = None,
+        reason: str = "rendered",
+        now: Optional[str] = None,
+    ) -> None:
+        vk = str(video_key or "").strip()
+        if not vk:
+            return
+        eff_now = now or utc_now_iso()
+        plat = str(source_platform or "").strip().lower()
+        sid = str(source_video_id or "").strip()
+        if not (plat and sid):
+            ep, es = extract_source_ref(vk or canonical_url or "")
+            plat = plat or ep
+            sid = sid or es
+        canon = str(canonical_url or "").strip()
+        if not canon and plat and sid:
+            canon = canonicalize_video_url("", platform=plat, video_id=sid) or ""
+        conn.execute(
+            """
+            INSERT INTO creator_rendered_tombstones (
+                video_key, secondary_video_key, canonical_url, source_platform,
+                source_video_id, profile_slug, reel_url, published_at, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(video_key) DO UPDATE SET
+                secondary_video_key = COALESCE(NULLIF(excluded.secondary_video_key, ''), creator_rendered_tombstones.secondary_video_key),
+                canonical_url = COALESCE(NULLIF(excluded.canonical_url, ''), creator_rendered_tombstones.canonical_url),
+                source_platform = COALESCE(NULLIF(excluded.source_platform, ''), creator_rendered_tombstones.source_platform),
+                source_video_id = COALESCE(NULLIF(excluded.source_video_id, ''), creator_rendered_tombstones.source_video_id),
+                profile_slug = COALESCE(NULLIF(excluded.profile_slug, ''), creator_rendered_tombstones.profile_slug),
+                reel_url = COALESCE(NULLIF(excluded.reel_url, ''), creator_rendered_tombstones.reel_url),
+                published_at = COALESCE(NULLIF(excluded.published_at, ''), creator_rendered_tombstones.published_at),
+                reason = CASE WHEN excluded.reason IN ('published', 'sheet_deleted') THEN excluded.reason ELSE creator_rendered_tombstones.reason END
+            """,
+            (
+                vk,
+                str(secondary_video_key or "").strip() or None,
+                canon or None,
+                plat or None,
+                sid or None,
+                str(profile_slug or "").strip() or None,
+                str(reel_url or "").strip() or None,
+                str(published_at or "").strip() or None,
+                str(reason or "rendered").strip() or "rendered",
+                eff_now,
+            ),
+        )
+
+    def _load_tombstone_sets_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        output_dir: Optional[Path] = None,
+    ) -> Dict[str, Set[str]]:
+        vkeys: Set[str] = set()
+        curls: Set[str] = set()
+        sids: Set[str] = set()
+        for r in conn.execute(
+            "SELECT video_key, secondary_video_key, canonical_url, source_video_id FROM creator_rendered_tombstones"
+        ).fetchall():
+            for fk in ("video_key", "secondary_video_key"):
+                val = str(r[fk] or "").strip()
+                if val:
+                    vkeys.add(val)
+            cu = str(r["canonical_url"] or "").strip()
+            if cu:
+                curls.add(cu)
+            sid = str(r["source_video_id"] or "").strip()
+            if sid:
+                sids.add(sid)
+        target_out = self._resolve_durable_output_dir(output_dir)
+        if target_out is not None and target_out.is_dir():
+            vlc_path = target_out / "video_lifecycle_registry.json"
+            if vlc_path.is_file():
+                try:
+                    import video_lifecycle_store
+                    vlc_tombs = video_lifecycle_store.get_all_dedup_tombstones(vlc_path, sync_db=False)
+                    vkeys.update(vlc_tombs.get("video_keys") or set())
+                    curls.update(vlc_tombs.get("canonical_urls") or set())
+                    sids.update(vlc_tombs.get("source_ids") or set())
+                except Exception:
+                    pass
+        return {"video_keys": vkeys, "canonical_urls": curls, "source_ids": sids}
+
+    @staticmethod
+    def _matches_tombstone_sets(
+        tomb_sets: Dict[str, Set[str]],
+        *,
+        video_key: str = "",
+        secondary_video_key: Optional[str] = None,
+        canonical_url: str = "",
+        source_platform: str = "",
+        source_video_id: str = "",
+        alias_keys: Iterable[str] = (),
+        alias_urls: Iterable[str] = (),
+    ) -> bool:
+        vk_set = tomb_sets.get("video_keys") or set()
+        cu_set = tomb_sets.get("canonical_urls") or set()
+        sid_set = tomb_sets.get("source_ids") or set()
+        if not (vk_set or cu_set or sid_set):
+            return False
+        for k in (video_key, secondary_video_key or "", *alias_keys):
+            kk = str(k or "").strip()
+            if kk and kk in vk_set:
+                return True
+        if source_platform and source_video_id and f"{source_platform}:{source_video_id}" in vk_set:
+            return True
+        if source_video_id and str(source_video_id).strip() in sid_set:
+            return True
+        for u in (canonical_url, *alias_urls):
+            uu = str(u or "").strip()
+            if uu and uu in cu_set:
+                return True
+        return False
+
     def _find_competing_job_conn(
         self,
         conn: sqlite3.Connection,
@@ -1039,9 +1191,11 @@ class CreatorReupStore:
 
                 videos_inserted = 0
                 videos_deduped = 0
+                skipped_tombstones = 0
                 passed_count = 0
                 needs_verification_count = 0
                 qualified_keys = set()
+                tomb_sets = self._load_tombstone_sets_conn(conn)
 
                 for item in bundle["items"]:
                     evaluated = evaluate_video_filters(
@@ -1071,6 +1225,24 @@ class CreatorReupStore:
                         secondary_video_key=sec_key,
                         platform=platform,
                     )
+
+                    if self._matches_tombstone_sets(
+                        tomb_sets,
+                        video_key=vkey,
+                        secondary_video_key=sec_key,
+                        canonical_url=canonical,
+                        source_platform=platform,
+                        source_video_id=str(evaluated.get("source_video_id") or ""),
+                        alias_keys=alias_keys,
+                        alias_urls=alias_urls,
+                    ):
+                        skipped_tombstones += 1
+                        videos_deduped += 1
+                        conn.execute(
+                            "DELETE FROM creator_videos WHERE video_key = ? OR canonical_url = ?",
+                            (vkey, canonical),
+                        )
+                        continue
 
                     existing_video = self._find_existing_video_conn(conn, keys=alias_keys, urls=alias_urls)
                     job_row = self._find_competing_job_conn(conn, keys=alias_keys, urls=alias_urls)
@@ -1342,6 +1514,7 @@ class CreatorReupStore:
                         (bool(result_is_terminal), matched_req["request_id"], now, matched_req["request_id"]),
                     )
 
+            self.reconcile_external_rendered_videos(force=True)
             return {
                 **result_meta,
                 "idempotent_skip": False,
@@ -1358,6 +1531,7 @@ class CreatorReupStore:
                 "invalid_excluded": bundle["stats"]["invalid_excluded"],
                 "videos_inserted": videos_inserted,
                 "videos_deduped": videos_deduped,
+                "skipped_tombstones": skipped_tombstones,
                 "passed_count": passed_count,
                 "needs_verification_count": needs_verification_count,
                 "creators": bundle["creators"],
@@ -1792,6 +1966,20 @@ class CreatorReupStore:
             secondary_video_key=vid.get("secondary_video_key"),
             platform=vid["source_platform"],
         )
+        if not force_reprocess:
+            tomb_sets = self._load_tombstone_sets_conn(conn)
+            if self._matches_tombstone_sets(
+                tomb_sets,
+                video_key=vk,
+                secondary_video_key=vid.get("secondary_video_key"),
+                canonical_url=vid["canonical_url"],
+                source_platform=vid["source_platform"],
+                source_video_id=vid["source_video_id"],
+                alias_keys=alias_keys,
+                alias_urls=alias_urls,
+            ):
+                return None, {"video_key": vk, "reason": "already_processed"}
+
         job_row = self._find_competing_job_conn(
             conn,
             keys=alias_keys,
@@ -1899,6 +2087,9 @@ class CreatorReupStore:
             cfg_dict["bypass_filter"] = True
         safe_cfg_json = json.dumps(cfg_dict, ensure_ascii=False)
         now = utc_now_iso()
+
+        if not force_reprocess:
+            self.reconcile_external_rendered_videos(force=True)
 
         with self._lock, self._connect(manual_tx=True) as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -2411,15 +2602,22 @@ class CreatorReupStore:
                 ),
             )
             if target_status == "completed":
-                conn.execute(
-                    """
-                    UPDATE creator_videos SET
-                        dedup_status = 'duplicate_processed',
-                        matched_job_id = ?
-                    WHERE video_key = ?
-                    """,
-                    (job_id, row["video_key"]),
+                vrow = conn.execute(
+                    "SELECT secondary_video_key, canonical_url, source_platform, source_video_id, target_profile_slug FROM creator_videos WHERE video_key = ?",
+                    (row["video_key"],),
+                ).fetchone()
+                self._upsert_tombstone_conn(
+                    conn,
+                    video_key=row["video_key"],
+                    secondary_video_key=(vrow["secondary_video_key"] if vrow else row["secondary_video_key"]),
+                    canonical_url=(vrow["canonical_url"] if vrow else row["canonical_url"]),
+                    source_platform=(vrow["source_platform"] if vrow else row["source_platform"]),
+                    source_video_id=(vrow["source_video_id"] if vrow else row["source_video_id"]),
+                    profile_slug=(vrow["target_profile_slug"] if vrow else ""),
+                    reason="rendered",
+                    now=now,
                 )
+                conn.execute("DELETE FROM creator_videos WHERE video_key = ?", (row["video_key"],))
             elif target_status in ("failed", "cancelled", "interrupted"):
                 conn.execute(
                     """
@@ -2590,7 +2788,7 @@ class CreatorReupStore:
             return [dict(r) for r in rows]
 
     def reset_video_dedup_status(self, video_keys: List[str]) -> Dict[str, Any]:
-        """Reset processed videos back to `new` (skipping active queued/running jobs)."""
+        """Reset processed videos back to `new` and remove matching tombstones (skipping active queued/running jobs)."""
         clean_keys = [str(k).strip() for k in (video_keys or []) if str(k).strip()]
         if not clean_keys:
             return {"reset_count": 0, "reset_keys": [], "skipped_active": []}
@@ -2601,8 +2799,21 @@ class CreatorReupStore:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 for vk in clean_keys:
+                    plat_hint, sid_hint = extract_source_ref(vk)
                     row = conn.execute("SELECT * FROM creator_videos WHERE video_key = ?", (vk,)).fetchone()
                     if not row:
+                        # Still remove any matching tombstone if the video row was already pruned!
+                        t_clauses = ["video_key = ?", "secondary_video_key = ?"]
+                        t_params: List[Any] = [vk, vk]
+                        if sid_hint:
+                            t_clauses.append("source_video_id = ?")
+                            t_params.append(sid_hint)
+                        del_cur = conn.execute(
+                            f"DELETE FROM creator_rendered_tombstones WHERE {' OR '.join(t_clauses)}",
+                            tuple(t_params),
+                        )
+                        if (del_cur.rowcount or 0) > 0:
+                            reset_keys.append(vk)
                         continue
                     vid = self._row_to_video(row)
                     ak, au = self._alias_keys_for_item(
@@ -2616,12 +2827,308 @@ class CreatorReupStore:
                         skipped_active.append(vk)
                         continue
                     self._supersede_completed_jobs_conn(conn, alias_keys=ak, alias_urls=au, video_key=vk, now=now)
+                    t_clauses = ["video_key = ?", "secondary_video_key = ?"]
+                    t_params = [vk, vk]
+                    if vid.get("source_video_id"):
+                        t_clauses.append("source_video_id = ?")
+                        t_params.append(vid["source_video_id"])
+                    if vid.get("canonical_url"):
+                        t_clauses.append("canonical_url = ?")
+                        t_params.append(vid["canonical_url"])
+                    conn.execute(
+                        f"DELETE FROM creator_rendered_tombstones WHERE {' OR '.join(t_clauses)}",
+                        tuple(t_params),
+                    )
                     reset_keys.append(vk)
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
         return {"reset_count": len(reset_keys), "reset_keys": reset_keys, "skipped_active": skipped_active}
+
+    def archive_and_prune_rendered_videos(
+        self,
+        tombstones: Optional[List[Dict[str, Any]]] = None,
+        *,
+        delete_rows: bool = True,
+        output_dir: Optional[Path] = None,
+    ) -> Dict[str, int]:
+        """Persist rendered/published tombstones and optionally delete matching `creator_videos` rows + queued jobs."""
+        now = utc_now_iso()
+        pruned_videos = 0
+        cancelled_queued = 0
+        tombstones_saved = 0
+
+        target_out = self._resolve_durable_output_dir(output_dir)
+        ext_refs: Dict[str, Set[str]] = {"video_keys": set(), "canonical_urls": set(), "source_ids": set()}
+        if target_out is not None and target_out.is_dir():
+            ext_refs = collect_durable_rendered_refs(target_out)
+
+        with self._lock, self._connect() as conn:
+            # 1. Persist incoming tombstones
+            published_vks: Set[str] = set()
+            published_sids: Set[str] = set()
+            for item in tombstones or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_vk = str(item.get("video_key") or item.get("source_post_id") or item.get("post_url") or "").strip()
+                plat, sid = extract_source_ref(raw_vk)
+                vk = f"{plat}:{sid}" if (plat and sid) else (raw_vk if ":" in raw_vk and not raw_vk.startswith("http") else "")
+                if not vk:
+                    continue
+                st = str(item.get("status") or "").strip().lower()
+                sh_st = str(item.get("sheet_status") or "").strip()
+                reason = "published" if (st == "published" or sh_st == "Đã đăng") else ("sheet_deleted" if sh_st == "Đã xóa" else str(item.get("reason") or "rendered"))
+                self._upsert_tombstone_conn(
+                    conn,
+                    video_key=vk,
+                    secondary_video_key=item.get("secondary_video_key"),
+                    canonical_url=item.get("canonical_url") or item.get("post_url"),
+                    source_platform=plat or item.get("source_platform"),
+                    source_video_id=sid or item.get("source_video_id"),
+                    profile_slug=item.get("profile_slug"),
+                    reel_url=item.get("reel_url"),
+                    published_at=item.get("published_at"),
+                    reason=reason,
+                    now=now,
+                )
+                tombstones_saved += 1
+                if reason in ("published", "sheet_deleted"):
+                    published_vks.add(vk)
+                    if sid:
+                        published_sids.add(sid)
+
+            # 2. Persist tombstones from external durable refs (disk final/, lifecycle registry, reup_work)
+            for vk in ext_refs.get("video_keys") or set():
+                plat, sid = extract_source_ref(vk)
+                self._upsert_tombstone_conn(
+                    conn,
+                    video_key=vk,
+                    source_platform=plat,
+                    source_video_id=sid,
+                    reason="rendered",
+                    now=now,
+                )
+                tombstones_saved += 1
+
+            # 3. Also archive any creator_videos already flagged duplicate_processed or having completed job
+            proc_rows = conn.execute(
+                """
+                SELECT video_key, secondary_video_key, canonical_url, source_platform, source_video_id, target_profile_slug
+                FROM creator_videos
+                WHERE dedup_status = 'duplicate_processed'
+                   OR video_key IN (SELECT video_key FROM creator_reup_jobs WHERE status = 'completed')
+                """
+            ).fetchall()
+            for r in proc_rows:
+                self._upsert_tombstone_conn(
+                    conn,
+                    video_key=r["video_key"],
+                    secondary_video_key=r["secondary_video_key"],
+                    canonical_url=r["canonical_url"],
+                    source_platform=r["source_platform"],
+                    source_video_id=r["source_video_id"],
+                    profile_slug=r["target_profile_slug"],
+                    reason="rendered",
+                    now=now,
+                )
+                tombstones_saved += 1
+
+            if delete_rows:
+                tomb_sets = self._load_tombstone_sets_conn(conn, output_dir=target_out)
+                all_rows = conn.execute(
+                    "SELECT video_key, secondary_video_key, canonical_url, source_platform, source_video_id, dedup_status FROM creator_videos"
+                ).fetchall()
+                to_delete: List[str] = []
+                for r in all_rows:
+                    if r["dedup_status"] == "duplicate_processed" or self._matches_tombstone_sets(
+                        tomb_sets,
+                        video_key=str(r["video_key"] or ""),
+                        secondary_video_key=r["secondary_video_key"],
+                        canonical_url=str(r["canonical_url"] or ""),
+                        source_platform=str(r["source_platform"] or ""),
+                        source_video_id=str(r["source_video_id"] or ""),
+                    ):
+                        to_delete.append(str(r["video_key"]))
+                if to_delete:
+                    ph = ",".join("?" for _ in to_delete)
+                    cur = conn.execute(f"DELETE FROM creator_videos WHERE video_key IN ({ph})", tuple(to_delete))
+                    pruned_videos = int(cur.rowcount or 0)
+
+                # Cancel any queued jobs whose source video is already published/deleted on Sheet
+                if published_vks or published_sids:
+                    q_clauses: List[str] = []
+                    q_params: List[Any] = []
+                    if published_vks:
+                        ph_v = ",".join("?" for _ in published_vks)
+                        q_clauses.append(f"video_key IN ({ph_v})")
+                        q_params.extend(published_vks)
+                    if published_sids:
+                        ph_s = ",".join("?" for _ in published_sids)
+                        q_clauses.append(f"source_video_id IN ({ph_s})")
+                        q_params.extend(published_sids)
+                    cur_q = conn.execute(
+                        f"""
+                        UPDATE creator_reup_jobs SET
+                            status = 'cancelled',
+                            error_message = 'Bài đã đăng/đã xóa trên Sheet Lịch đăng.',
+                            updated_at = ?
+                        WHERE status = 'queued' AND ({' OR '.join(q_clauses)})
+                        """,
+                        (now, *q_params),
+                    )
+                    cancelled_queued = int(cur_q.rowcount or 0)
+
+        return {
+            "tombstones_saved": tombstones_saved,
+            "pruned_videos": pruned_videos,
+            "cancelled_queued": cancelled_queued,
+        }
+
+    def list_tombstones(self, limit: int = 500) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM creator_rendered_tombstones ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(int(limit), 5000)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def _resolve_durable_output_dir(self, output_dir: Optional[Path] = None) -> Optional[Path]:
+        if output_dir is not None:
+            return Path(output_dir).resolve()
+        if self._explicit_output_dir is not None:
+            return self._explicit_output_dir
+        if self._explicit_data_dir is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+            return (Path(self.data_dir).resolve().parent.parent / "output").resolve()
+        return None
+
+    def reconcile_external_rendered_videos(
+        self,
+        *,
+        output_dir: Optional[Path] = None,
+        force: bool = False,
+    ) -> Dict[str, int]:
+        """Record tombstones & prune any `creator_videos` row already rendered/backed on disk or tombstoned."""
+        target_out = self._resolve_durable_output_dir(output_dir)
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_reconcile_ts) < 3.0:
+            return {"updated": 0, "pruned": 0}
+        self._last_reconcile_ts = now_mono
+
+        refs: Dict[str, Set[str]] = {"video_keys": set(), "canonical_urls": set(), "source_ids": set()}
+        if target_out is not None and target_out.is_dir():
+            refs = collect_durable_rendered_refs(target_out)
+        vkeys: Set[str] = set(refs.get("video_keys") or set())
+        curls: Set[str] = set(refs.get("canonical_urls") or set())
+        sids: Set[str] = set(refs.get("source_ids") or set())
+
+        matched_rows: List[sqlite3.Row] = []
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            tomb_sets = self._load_tombstone_sets_conn(conn, output_dir=target_out)
+            vkeys.update(tomb_sets.get("video_keys") or set())
+            curls.update(tomb_sets.get("canonical_urls") or set())
+            sids.update(tomb_sets.get("source_ids") or set())
+            if not vkeys and not curls and not sids:
+                return {"updated": 0, "pruned": 0}
+
+            rows = conn.execute(
+                """
+                SELECT video_key, secondary_video_key, canonical_url, source_platform, source_video_id, target_profile_slug
+                FROM creator_videos
+                """
+            ).fetchall()
+            for r in rows:
+                vk = str(r["video_key"] or "").strip()
+                sk = str(r["secondary_video_key"] or "").strip()
+                cu = str(r["canonical_url"] or "").strip()
+                sp = str(r["source_platform"] or "").strip().lower()
+                sid = str(r["source_video_id"] or "").strip()
+                cand_key = f"{sp}:{sid}" if (sp and sid) else ""
+                if (
+                    (vk and vk in vkeys)
+                    or (sk and sk in vkeys)
+                    or (cand_key and cand_key in vkeys)
+                    or (cu and cu in curls)
+                    or (sid and sid in sids)
+                ):
+                    matched_rows.append(r)
+
+            if matched_rows:
+                for r in matched_rows:
+                    self._upsert_tombstone_conn(
+                        conn,
+                        video_key=r["video_key"],
+                        secondary_video_key=r["secondary_video_key"],
+                        canonical_url=r["canonical_url"],
+                        source_platform=r["source_platform"],
+                        source_video_id=r["source_video_id"],
+                        profile_slug=r["target_profile_slug"],
+                        reason="rendered",
+                        now=now,
+                    )
+                ph = ",".join("?" for _ in matched_rows)
+                conn.execute(
+                    f"DELETE FROM creator_videos WHERE video_key IN ({ph})",
+                    tuple(r["video_key"] for r in matched_rows),
+                )
+        return {"updated": len(matched_rows), "pruned": len(matched_rows)}
+
+    def mark_video_processed_by_source(
+        self,
+        *,
+        video_key: str = "",
+        source_url: str = "",
+    ) -> int:
+        """Persist tombstone & remove matching `creator_videos` row even without a linked crjob_id."""
+        plat, sid = extract_source_ref(video_key or source_url)
+        vkey = f"{plat}:{sid}" if (plat and sid) else str(video_key or "").strip()
+        canon = canonicalize_video_url(source_url, platform=plat or None, video_id=sid or None) if (source_url or (plat and sid)) else ""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if vkey:
+            clauses.append("video_key = ? OR secondary_video_key = ?")
+            params.extend([vkey, vkey])
+        if sid:
+            clauses.append("source_video_id = ?")
+            params.append(sid)
+        if canon:
+            clauses.append("canonical_url = ?")
+            params.append(canon)
+        if not vkey and not clauses:
+            return 0
+        with self._lock, self._connect() as conn:
+            if vkey:
+                self._upsert_tombstone_conn(
+                    conn,
+                    video_key=vkey,
+                    canonical_url=canon,
+                    source_platform=plat,
+                    source_video_id=sid,
+                    reason="rendered",
+                )
+            if not clauses:
+                return 0
+            matched = conn.execute(
+                f"SELECT video_key, secondary_video_key, canonical_url, source_platform, source_video_id, target_profile_slug FROM creator_videos WHERE {' OR '.join(clauses)}",
+                tuple(params),
+            ).fetchall()
+            for r in matched:
+                self._upsert_tombstone_conn(
+                    conn,
+                    video_key=r["video_key"],
+                    secondary_video_key=r["secondary_video_key"],
+                    canonical_url=r["canonical_url"],
+                    source_platform=r["source_platform"],
+                    source_video_id=r["source_video_id"],
+                    profile_slug=r["target_profile_slug"],
+                    reason="rendered",
+                )
+            cur = conn.execute(
+                f"DELETE FROM creator_videos WHERE {' OR '.join(clauses)}",
+                tuple(params),
+            )
+            return int(cur.rowcount or 0)
 
     def get_summary(self, *, profile_slug: Optional[str] = None) -> Dict[str, Any]:
         pslug = str(profile_slug or "").strip()

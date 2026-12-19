@@ -22,7 +22,17 @@ def set_runtime_api_base(origin_or_api_url: str) -> str:
     if clean and not clean.lower().endswith("/api"):
         clean = f"{clean}/api"
     _RUNTIME_API_BASE = clean
+    _invalidate_local_drive_cache(clean)
     return _RUNTIME_API_BASE
+
+
+def _invalidate_local_drive_cache(api_url: str = "") -> None:
+    try:
+        import gdrive_uploader
+
+        gdrive_uploader.invalidate_gdrive_token_cache(api_url)
+    except Exception:
+        pass
 
 
 def _read_env_var(env_path: Path, key: str) -> str:
@@ -244,6 +254,19 @@ def api_autopub_proxy(subpath: str):
                 pass
 
         ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
+        sub_norm = subpath.strip("/").lower()
+        if sub_norm.startswith("media/gdrive/"):
+            if sub_norm in ("media/gdrive/disconnect", "media/gdrive/connect", "media/gdrive/config") or request.method != "GET":
+                _invalidate_local_drive_cache(api_url)
+            elif sub_norm == "media/gdrive/status" and resp.status_code < 400 and resp.content:
+                try:
+                    import json as _json
+
+                    st_obj = _json.loads(resp.content.decode("utf-8", errors="replace"))
+                    if isinstance(st_obj, dict) and not st_obj.get("connected"):
+                        _invalidate_local_drive_cache(api_url)
+                except Exception:
+                    pass
         if resp.status_code < 400 and resp.content and "json" in ct.lower():
             normalized_bytes = _normalize_autopub_response_urls(resp.content)
             if normalized_bytes is not None:
@@ -417,6 +440,19 @@ def api_autopub_upload_studio_video_direct():
                 pass
 
         ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
+        sub_norm = subpath.strip("/").lower()
+        if sub_norm.startswith("media/gdrive/"):
+            if sub_norm in ("media/gdrive/disconnect", "media/gdrive/connect", "media/gdrive/config") or request.method != "GET":
+                _invalidate_local_drive_cache(api_url)
+            elif sub_norm == "media/gdrive/status" and resp.status_code < 400 and resp.content:
+                try:
+                    import json as _json
+
+                    st_obj = _json.loads(resp.content.decode("utf-8", errors="replace"))
+                    if isinstance(st_obj, dict) and not st_obj.get("connected"):
+                        _invalidate_local_drive_cache(api_url)
+                except Exception:
+                    pass
         if resp.status_code < 400 and resp.content and "json" in ct.lower():
             normalized_bytes = _normalize_autopub_response_urls(resp.content)
             if normalized_bytes is not None:
@@ -464,10 +500,14 @@ def api_autopub_local_drive_prefs():
             "auto_upload": p["auto_upload"],
             "delete_local": p["delete_local"],
             "retention_mode": p.get("retention_mode", "keep_latest_5"),
+            "drive_retention_days": p.get("drive_retention_days", 15),
+            "drive_retention_scope": p.get("drive_retention_scope", "pending_only"),
+            "lifecycle_sheet_id": p.get("lifecycle_sheet_id", ""),
             "has_token": bool(p["token"]),
         })
     body = request.get_json(silent=True) or {}
     saved = save_drive_prefs(final_dir, body)
+    _invalidate_local_drive_cache(autopub_api_base())
     return jsonify({"success": True, **saved})
 
 
@@ -502,6 +542,7 @@ def serve_output_final(subpath: str):
 
 @autopub_bp.route("/accounts", methods=["GET"])
 def autopub_oauth_callback_landing():
+    _invalidate_local_drive_cache(autopub_api_base())
     qs = request.query_string.decode("utf-8", errors="ignore")
     dest = "/?tab=autopub&subtab=accounts"
     if qs:
